@@ -37,6 +37,8 @@ pub(crate) struct Shared {
     /// 全局共享的 ASCII 模式状态；`Some` 表示所有应用共用同一模式，`None` 表示各应用独立维护。
     pub global_ascii: Cell<Option<bool>>,
     pub allow_rime_in_secure_fields: bool,
+    /// 是否在内联 preedit 位置预览候选上屏文本，而非原始输入编码。
+    pub previews_commit: bool,
     pub indicator_policy: InputModeIndicatorPolicy,
     pub settings: Option<ConfigSnapshot>,
     pub renderer: RendererPublisher,

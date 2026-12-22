@@ -140,11 +140,21 @@ impl RimeIme {
         }
     }
 
+    fn inline_preview(&self) -> Option<String> {
+        self.shared
+            .previews_commit
+            .then(|| self.session.commit_preview())
+            .flatten()
+    }
+
     fn current_composition(&self) -> Option<Composition> {
         self.view.composing.then(|| {
             let raw_input = self.view.raw_input.clone().unwrap_or_default();
             let (preedit, cursor_utf16) = if self.shows_preedit_in_renderer() {
                 (String::new(), 0)
+            } else if let Some(preview) = self.inline_preview() {
+                let end = preview.encode_utf16().count() as u32;
+                (preview, end)
             } else {
                 (self.view.composition.clone(), self.view.composition_cursor)
             };

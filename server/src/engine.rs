@@ -50,6 +50,22 @@ pub(crate) enum InputModeIndicatorPolicy {
     Never,
 }
 
+/// 判断配置项 `preedit_type` 是否为 `preview`；无效或缺失时按默认值 `composition` 回退。
+fn previews_commit(settings: &weasel_common::settings::ConfigSnapshot) -> bool {
+    match settings.required::<String>(".preedit_type").as_deref() {
+        Ok("preview") => true,
+        Ok("composition") => false,
+        Ok(value) => {
+            tracing::error!(value, "invalid preedit_type; using composition");
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "invalid preedit_type; using composition");
+            false
+        }
+    }
+}
+
 impl InputModeIndicatorPolicy {
     /// 从配置快照读取策略；非法值按发布默认值 `switch_only` 回退。
     fn from_settings(settings: Option<&weasel_common::settings::ConfigSnapshot>) -> Self {
@@ -387,6 +403,7 @@ impl Engine {
         let shared = Rc::new(Shared {
             global_ascii: Cell::new(global_ascii),
             allow_rime_in_secure_fields,
+            previews_commit: settings.as_ref().is_some_and(previews_commit),
             indicator_policy,
             settings,
             renderer,

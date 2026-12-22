@@ -297,6 +297,20 @@ impl RimeSession {
         }
     }
 
+    /// 获取当前状态下直接上屏将得到的预览文本；未处于 composition 状态或 librime 未提供时返回 `None`。
+    pub fn commit_preview(&self) -> Option<String> {
+        let (get_context, free) = (self.api.api.get_context?, self.api.api.free_context?);
+        unsafe {
+            let mut value: raw::RimeContext = std::mem::zeroed();
+            value.data_size = struct_data_size::<raw::RimeContext>();
+            if get_context(self.id, &mut value) != RIME_TRUE {
+                return None;
+            }
+            let context = Output { value, free };
+            Some(c_string(context.value.commit_text_preview)).filter(|text| !text.is_empty())
+        }
+    }
+
     /// 重置当前会话的编码与按键状态并丢弃产生的文本；`held` 为当前仍处于按下状态的键码列表。
     pub fn reset(&mut self, held: impl IntoIterator<Item = i32>) {
         // clear_composition 不会清除 librime 内部残留的按键状态。先发送一个携带 Alt 修饰的
@@ -586,6 +600,27 @@ mod input_mode_tests {
         assert_eq!(response.commit_text, "committed");
         assert!(response.candidates.is_empty());
         FREES.with(|frees| assert_eq!(*frees.borrow(), [1, 1, 1]));
+    }
+
+    #[test]
+    fn commit_preview_is_copied_and_freed() {
+        unsafe extern "C" fn context(_: raw::RimeSessionId, output: *mut raw::RimeContext) -> i32 {
+            unsafe {
+                (*output).commit_text_preview = c"你好".as_ptr().cast_mut();
+            }
+            1
+        }
+        FREES.with(|frees| *frees.borrow_mut() = [0; 3]);
+        let mut table: raw::RimeApi = unsafe { std::mem::zeroed() };
+        table.free_context = Some(free_context);
+        table.get_context = Some(context);
+        let session = fake_engine(table).new_session().unwrap();
+        assert_eq!(session.commit_preview().as_deref(), Some("你好"));
+
+        table.get_context = Some(invalid_context);
+        let session = fake_engine(table).new_session().unwrap();
+        assert_eq!(session.commit_preview(), None);
+        FREES.with(|frees| assert_eq!(*frees.borrow(), [0, 2, 0]));
     }
 
     #[test]

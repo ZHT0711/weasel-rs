@@ -67,7 +67,7 @@
       "default": true
     },
     "preedit_type": {
-      "description": "外部预编辑显示内容：composition 为编码，preview 为当前有效候选文本",
+      "description": "预编辑显示内容：composition 为编码，preview 为当前有效候选文本；外部显示时需要主题支持",
       "type": "string",
       "enum": [
         "composition",

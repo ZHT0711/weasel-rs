@@ -299,6 +299,7 @@ fn start(base: PathBuf, user: PathBuf) -> (Worker<Ideal>, Arc<Hub>) {
         let shared = Rc::new(Shared {
             global_ascii: Default::default(),
             allow_rime_in_secure_fields: false,
+            previews_commit: false,
             indicator_policy: InputModeIndicatorPolicy::Never,
             settings: None,
             renderer,
