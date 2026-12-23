@@ -346,6 +346,10 @@ impl TextService {
         let Ok(Some(mut leftover)) = self.take_leftover(composition) else {
             return;
         };
+        // 停用后已无 client ID，无法重新申请 edit session
+        if !self.activated.load(Ordering::Acquire) {
+            return;
+        }
         leftover.is_requested = false;
         leftover.attempts = leftover.attempts.saturating_add(1);
         if leftover.attempts < FINISH_ATTEMPTS {

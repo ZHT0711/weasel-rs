@@ -4,7 +4,12 @@
 mod host;
 mod server;
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use weasel_ipc_core::keyboard::{GIVE_UP, INSPECT_INTERVAL, WAIT};
 
@@ -920,4 +925,46 @@ fn a_termination_before_the_finish_writes_the_result() {
         desk.pump();
         assert_eq!(desk.text(0), "NI");
     }
+}
+
+#[test]
+fn a_finish_approved_after_deactivation_still_ends_the_composition() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.store().set_editing(Editing::Postponed);
+    unsafe { desk.processor.Deactivate() }.unwrap();
+    assert!(desk.is_composing());
+    desk.store().set_editing(Editing::Allowed);
+    assert!(!desk.is_composing());
+    assert_eq!(desk.text(0), "ni");
+}
+
+#[test]
+fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
+    let desk = Desk::new();
+    let released = Rc::new(Cell::new(None));
+    desk.store().on_next_selection({
+        let service = desk.service.clone();
+        let processor = desk.processor.clone();
+        let released = released.clone();
+        move || {
+            unsafe { processor.Deactivate() }.unwrap();
+            released.set(Some(
+                service.thread_mgr.try_lock().unwrap().is_none()
+                    && service.keystroke_mgr.try_lock().unwrap().is_none()
+                    && service.language_bar.try_lock().unwrap().is_none(),
+            ));
+        }
+    });
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("n");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for("编辑中停用", || released.get().is_some());
+    assert_eq!(released.get(), Some(true));
+    desk.wait_for("完成清理", || {
+        !desk.service.teardown_pending.load(Ordering::Acquire)
+    });
+    desk.wait_for("结束组字", || !desk.is_composing());
 }

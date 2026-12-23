@@ -76,6 +76,14 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                 }
                 _ => {}
             }
+            // 即使 TIP 已停用或重新激活，仍需完成残留 composition 的收尾，否则它会一直卡在宿主中
+            if let Work::Finish(composition) = &work {
+                if let Some(leftover) = service.take_leftover(composition)? {
+                    service.finish(leftover, ec, false)?;
+                }
+                service.wake();
+                return Ok(());
+            }
             if !service.activated.load(Ordering::Acquire)
                 || service.generation.load(Ordering::Acquire) != self.generation
             {
@@ -85,11 +93,7 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                 Work::Scheduled(state) | Work::Immediate(state) => {
                     service.write(&state, ec, &self.owner)?;
                 }
-                Work::Finish(composition) => {
-                    if let Some(leftover) = service.take_leftover(&composition)? {
-                        service.finish(leftover, ec, false)?;
-                    }
-                }
+                Work::Finish(_) => {}
                 Work::RememberCaret { state, visit } => {
                     if state.is_same_visit(visit) && service.is_focused(&state)? {
                         // 宿主当前没有有效选区时跳过记录，待后续回调再试

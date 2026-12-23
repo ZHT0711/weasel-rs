@@ -158,14 +158,52 @@ impl TextService {
         self.focus_document(document, owner)
     }
 
+    /// 注销语言栏和各类 sink，并立即释放线程管理器引用。
+    ///
+    /// TSF 要求在 `Deactivate` 返回前释放这些 COM 对象，不能等待进行中的编辑结束。
+    fn release_thread_manager(&self) {
+        use boundary::{cleanup, try_teardown};
+        let bar = try_teardown(&self.language_bar).and_then(|mut bar| bar.take());
+        cleanup(|| {
+            if let Some(bar) = bar {
+                bar.detach();
+            }
+        });
+        let keys = try_teardown(&self.keystroke_mgr).and_then(|mut keys| keys.take());
+        let tid = try_teardown(&self.keystroke_client_id).and_then(|mut tid| tid.take());
+        cleanup(|| {
+            if let (Some(keys), Some(tid)) = (keys, tid) {
+                unsafe {
+                    let _ = keys.UnadviseKeyEventSink(tid);
+                }
+            }
+        });
+        let manager = try_teardown(&self.thread_mgr).and_then(|mut manager| manager.take());
+        let cookies = [
+            &self.thread_mgr_event_sink_cookie,
+            &self.thread_focus_sink_cookie,
+        ]
+        .map(|cookie| try_teardown(cookie).and_then(|mut cookie| cookie.take()));
+        cleanup(|| {
+            if let Some(source) = manager.and_then(|manager| manager.cast::<ITfSource>().ok()) {
+                for cookie in cookies.into_iter().flatten() {
+                    unsafe {
+                        let _ = source.UnadviseSink(cookie);
+                    }
+                }
+            }
+        });
+    }
+
     /// 使回调失效并释放本次激活持有的 TSF、连接、上下文和窗口资源。
     ///
-    /// 可能从 TSF 回调或更新窗口重入，因此以原子标志阻止并行清理。先停止全部上下文，
-    /// 再一次性尝试取得清理所需的锁；任何锁冲突都会保留全部资源并返回，以便更新窗口重试。
-    /// 外部注销和析构操作逐项隔离，单项失败不妨碍其余清理。
+    /// 可能从 TSF 回调或更新窗口重入，因此用原子标志防止并发清理。线程管理器会在入口处立即释放；
+    /// 其余资源在停止全部上下文后一次性尝试加锁提取，若发生锁冲突则保持原位，留待更新窗口重试。
+    /// 外部注销和析构逐项隔离，单项失败不影响其余清理。
     pub(super) fn deactivate_internal(&self) {
         // 在任何可能触发同步重入的外部调用前，使服务回调失效。
         self.activated.store(false, Ordering::Release);
+        self.release_thread_manager();
         if self.tearing_down.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -193,7 +231,6 @@ impl TextService {
         // 先取得全部服务锁再提取资源；重入导致锁不可用时，所有资源仍由服务持有，
         // 后续由 TSF  compartment 定时窗口重试。
         let extracted = (|| {
-            let mut bar = try_teardown(&self.language_bar)?;
             let mut session = try_teardown(&self.session)?;
             let mut window = try_teardown(&self.update_window)?;
             let mut tested = try_teardown(&self.tested_key)?;
@@ -201,68 +238,28 @@ impl TextService {
             let mut atom = try_teardown(&self.display_attribute_atom)?;
             let mut focus = try_teardown(&self.focused_context)?;
             let mut contexts = try_teardown(&self.contexts)?;
-            let mut keys = try_teardown(&self.keystroke_mgr)?;
-            let mut tid = try_teardown(&self.keystroke_client_id)?;
-            let mut cookie = try_teardown(&self.thread_mgr_event_sink_cookie)?;
-            let mut focus_cookie = try_teardown(&self.thread_focus_sink_cookie)?;
-            let mut manager = try_teardown(&self.thread_mgr)?;
             tested.take();
             atom.take();
             focus.take();
             Some((
-                bar.take(),
                 std::mem::replace(&mut *session, Session::new(None)),
                 window.take(),
-                std::mem::take(&mut *leftovers),
+                // 已提交给宿主的收尾请求在停用后仍可能回调执行，保留在队列中
+                leftovers
+                    .extract_if(.., |leftover| !leftover.is_requested)
+                    .collect::<Vec<_>>(),
                 std::mem::take(&mut *contexts),
-                keys.take(),
-                tid.take(),
-                cookie.take(),
-                focus_cookie.take(),
-                manager.take(),
             ))
         })();
-        let Some((
-            bar,
-            mut session,
-            window,
-            leftovers,
-            contexts,
-            keys,
-            tid,
-            cookie,
-            focus_cookie,
-            manager,
-        )) = extracted
-        else {
+        let Some((mut session, window, leftovers, contexts)) = extracted else {
             return;
         };
-        cleanup(|| drop(bar));
         cleanup(|| {
             session.detach();
             drop(session);
         });
         cleanup(|| drop(leftovers));
         cleanup(|| drop(contexts));
-        cleanup(|| {
-            if let (Some(keys), Some(tid)) = (keys, tid) {
-                unsafe {
-                    let _ = keys.UnadviseKeyEventSink(tid);
-                }
-            }
-        });
-        cleanup(|| {
-            if let (Some(manager), Some(cookie)) = (manager, cookie) {
-                if let Ok(source) = manager.cast::<ITfSource>() {
-                    unsafe {
-                        let _ = source.UnadviseSink(cookie);
-                        if let Some(focus_cookie) = focus_cookie {
-                            let _ = source.UnadviseSink(focus_cookie);
-                        }
-                    }
-                }
-            }
-        });
         self.teardown_pending.store(false, Ordering::Release);
         self.faulted.set_window(0);
         cleanup(|| drop(window));

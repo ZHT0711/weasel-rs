@@ -14,11 +14,13 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         })
     }
 
-    /// 停用 TIP；内部清理可因重入延后到 compartment 更新窗口重试。
+    /// 停用 TIP：返回前必须先释放线程管理器，其余清理若遇重入则延后到更新窗口重试。
     fn Deactivate(&self) -> Result<()> {
         boundary::guard(None, || {
             // 停用前尽力将当前未提交的 preedit 文本保留在输入框中，即使失败也不阻塞停用流程
-            let _ = self.focus_context(None, &self.to_interface());
+            let owner = self.to_interface();
+            let _ = self.focus_context(None, &owner);
+            let _ = self.finish_leftovers(&owner);
             self.deactivate_internal();
             Ok(())
         })

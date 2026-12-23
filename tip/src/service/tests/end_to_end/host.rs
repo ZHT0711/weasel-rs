@@ -44,6 +44,8 @@ pub struct TextStore {
     is_scope_requested: Cell<bool>,
     text_refusals: Cell<u32>,
     selection_refusals: Cell<u32>,
+    /// 下次 `SetSelection` 时触发的一次性回调，用于模拟宿主重入。
+    on_selection: RefCell<Option<Box<dyn FnOnce()>>>,
     lock: Cell<u32>,
     postponed: Cell<u32>,
     /// 记录最近一次进入 composition 时文档中已有的文本内容。
@@ -63,6 +65,7 @@ impl TextStore {
             is_scope_requested: Cell::new(false),
             text_refusals: Cell::new(0),
             selection_refusals: Cell::new(0),
+            on_selection: RefCell::default(),
             lock: Cell::new(0),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
@@ -125,6 +128,10 @@ impl TextStore {
     /// 让接下来 `times` 次选区更新失败。
     pub fn refuse_selection(&self, times: u32) {
         self.selection_refusals.set(times);
+    }
+
+    pub fn on_next_selection(&self, action: impl FnOnce() + 'static) {
+        *self.on_selection.borrow_mut() = Some(Box::new(action));
     }
 
     pub fn set_password(&self, is_password: bool) {
@@ -319,6 +326,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     fn SetSelection(&self, _: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
         self.check_lock(TS_LF_READWRITE)?;
         refuse(&self.selection_refusals)?;
+        let action = self.on_selection.take();
+        if let Some(action) = action {
+            action();
+        }
         let selection = unsafe { &*selection };
         self.selection.set((selection.acpStart, selection.acpEnd));
         Ok(())
