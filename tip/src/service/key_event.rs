@@ -73,6 +73,7 @@ impl TextService {
             self.refresh_language_bar()?;
             return Ok(false);
         }
+        let key = key.with_privacy(!callback.released && self.is_private_field(&state));
 
         let passes = if callback.released {
             self.lock(&self.session)?.key_up(key)

@@ -781,6 +781,23 @@ fn a_password_scope_set_before_the_code_is_written_drops_the_code() {
     assert_eq!(desk.server.keys(), 2);
 }
 
+/// 对应 Chromium 的普通窗口与无痕窗口：两者共用一个 context，切换时先清除焦点再重新设置。
+#[test]
+fn keys_from_a_private_field_are_marked() {
+    let mut desk = Desk::new();
+    desk.type_keys("n ");
+    desk.wait_for_text(0, "N");
+    assert_eq!(desk.server.private_keys(), 0);
+    for (is_private, text) in [(true, "NN"), (false, "NNN")] {
+        desk.focus_at_once(1);
+        desk.documents[0].store.set_private(is_private);
+        desk.focus_at_once(0);
+        desk.type_keys("n ");
+        desk.wait_for_text(0, text);
+        assert_eq!(desk.server.private_keys(), 2);
+    }
+}
+
 #[test]
 fn a_write_granted_after_the_field_turns_into_a_password_field_is_dropped() {
     let desk = Desk::new();

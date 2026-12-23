@@ -39,6 +39,8 @@ pub struct Server {
 struct Control {
     /// 累计收到的按键输入数量。
     keys: AtomicUsize,
+    /// 其中标记为来自隐私输入框的按键数量。
+    private_keys: AtomicUsize,
     /// 模拟服务端挂起：收到客户端消息后暂停处理。
     hangs: AtomicBool,
     /// 模拟服务端重启的计数信号：每次递增都会清空全部会话并断开当前管道。
@@ -102,6 +104,10 @@ impl Server {
 
     pub fn keys(&self) -> usize {
         self.control.keys.load(Ordering::Acquire)
+    }
+
+    pub fn private_keys(&self) -> usize {
+        self.control.private_keys.load(Ordering::Acquire)
     }
 
     pub fn has_anchor(&self) -> bool {
@@ -195,8 +201,11 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                 _ => continue,
             };
             if let ToServer::Input(input) = &message
-                && matches!(input.action, Action::Key(_))
+                && let Action::Key(key) = input.action
             {
+                if key.is_private {
+                    control.private_keys.fetch_add(1, Ordering::AcqRel);
+                }
                 control.keys.fetch_add(1, Ordering::AcqRel);
             }
             let replies =

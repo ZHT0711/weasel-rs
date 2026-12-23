@@ -37,14 +37,14 @@ fn candidate_action() -> impl Strategy<Value = proto::CandidateAction> {
 }
 
 fn action() -> impl Strategy<Value = Action> {
-    let key =
-        (any::<i32>(), any::<i32>(), any::<bool>()).prop_map(|(keycode, modifiers, released)| {
-            Key {
-                keycode,
-                modifiers,
-                released,
-            }
-        });
+    let key = (any::<i32>(), any::<i32>(), any::<bool>(), any::<bool>()).prop_map(
+        |(keycode, modifiers, released, is_private)| Key {
+            keycode,
+            modifiers,
+            released,
+            is_private,
+        },
+    );
     prop_oneof![
         key.prop_map(Action::Key),
         candidate_action().prop_map(Action::Candidate),
@@ -265,6 +265,7 @@ fn debug_output_never_contains_the_key() {
         keycode: 0x61,
         modifiers: 0,
         released: false,
+        is_private: false,
     };
     assert_eq!(format!("{key:?}"), "Key { released: false, .. }");
 }

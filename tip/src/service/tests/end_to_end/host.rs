@@ -138,6 +138,10 @@ impl TextStore {
         self.scope.set(is_password.then_some(IS_PASSWORD));
     }
 
+    pub fn set_private(&self, is_private: bool) {
+        self.scope.set(is_private.then_some(IS_PRIVATE));
+    }
+
     /// 指定持续失败的读取操作，`None` 表示恢复正常。
     pub fn set_failing_read(&self, read: Option<FailingRead>) {
         self.failing_read.set(read);

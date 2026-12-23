@@ -33,6 +33,8 @@ pub(crate) struct RimeIme {
     shared: Rc<Shared>,
     inline_preedit: bool,
     held: Vec<i32>,
+    /// 处于隐私输入框时，记录进入前的 `private_mode`，离开后恢复，避免覆盖用户自己的设置。
+    outer_private_mode: Option<bool>,
     /// 最近一次从 librime 读取的完整输入状态，用于生成候选窗渲染快照。
     view: KeyEventResponse,
     indicator: Option<PendingIndicator>,
@@ -52,6 +54,7 @@ impl RimeIme {
             shared,
             inline_preedit,
             held: Vec::new(),
+            outer_private_mode: None,
             view: KeyEventResponse::default(),
             indicator: None,
             reported: None,
@@ -92,12 +95,27 @@ impl RimeIme {
         self.view.composing && !self.inline_preedit && self.shared.renderer.supports_preedit()
     }
 
+    /// 按输入框的要求切换 `private_mode`；始于隐私输入框的 composition 在结束前始终保持开启。
+    fn follow_privacy(&mut self, is_private: bool) {
+        match self.outer_private_mode {
+            None if is_private => {
+                self.outer_private_mode = Some(self.session.set_private_mode(true));
+            }
+            Some(outer) if !is_private && !self.view.composing => {
+                self.session.set_private_mode(outer);
+                self.outer_private_mode = None;
+            }
+            _ => {}
+        }
+    }
+
     fn key(&mut self, key: proto::Key) -> KeyEventResponse {
         self.held.retain(|&held| held != key.keycode);
         let mut modifiers = key.modifiers;
         if key.released {
             modifiers |= RELEASE_MASK;
         } else {
+            self.follow_privacy(key.is_private);
             if self.held.len() == MAX_HELD_KEYS {
                 self.held.remove(0);
             }

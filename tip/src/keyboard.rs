@@ -125,8 +125,15 @@ impl Key {
                     .unwrap_or(VOID_SYMBOL),
                 modifiers,
                 released,
+                is_private: false,
             },
         }
+    }
+
+    /// 标记该按键是否来自要求不记录输入内容的输入框。
+    pub fn with_privacy(mut self, is_private: bool) -> Self {
+        self.event.is_private = is_private;
+        self
     }
 
     /// 判断该按键是否为单独按下的修饰键（Shift、Ctrl、Alt、CapsLock、Win 等）。

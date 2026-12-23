@@ -3,8 +3,8 @@ use super::*;
 use crate::bindings::{
     CoTaskMemFree, E_NOTIMPL, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD,
-    IS_NUMERIC_PIN, IS_PASSWORD, ITfCompartmentMgr, InputScopeManual, TF_DEFAULT_SELECTION,
-    VariantClear,
+    IS_NUMERIC_PIN, IS_PASSWORD, IS_PRIVATE, ITfCompartmentMgr, InputScopeManual,
+    TF_DEFAULT_SELECTION, VariantClear,
 };
 
 /// 宿主未提供、尚未准备好或暂时无法读取 InputScope。
@@ -13,6 +13,8 @@ pub(super) const UNAVAILABLE: u8 = 0;
 const NORMAL: u8 = 1;
 /// 已探测为密码或数字密码字段。
 const SECURE: u8 = 2;
+/// 已探测为要求不记录输入内容的字段，例如浏览器无痕窗口中的输入框。
+const PRIVATE: u8 = 3;
 /// 输入范围数组超过此上限时视为无效的宿主返回值。
 const MAX_INPUT_SCOPES: u32 = 64;
 
@@ -110,6 +112,7 @@ enum SecureFieldState {
     Unavailable,
     Normal,
     Secure,
+    Private,
 }
 
 impl SecureFieldState {
@@ -118,6 +121,7 @@ impl SecureFieldState {
             Self::Unavailable => UNAVAILABLE,
             Self::Normal => NORMAL,
             Self::Secure => SECURE,
+            Self::Private => PRIVATE,
         }
     }
 }
@@ -170,6 +174,8 @@ fn query_secure_field(context: &ITfContext, ec: TfEditCookie) -> Result<Option<S
     };
     Ok(Some(if values.iter().copied().any(is_password_scope) {
         SecureFieldState::Secure
+    } else if values.contains(&IS_PRIVATE) {
+        SecureFieldState::Private
     } else {
         SecureFieldState::Normal
     }))
@@ -333,12 +339,7 @@ impl TextService {
         owner: &IUnknown,
     ) -> Result<bool> {
         let is_stale = || state.secure_field_stale.load(Ordering::Acquire);
-        if !is_stale()
-            || self
-                .lock(&self.session)?
-                .policy()
-                .allow_rime_in_secure_fields
-        {
+        if !is_stale() {
             return Ok(true);
         }
         let ticket = self.lock(&state.secure_probe)?.supersede();
@@ -347,6 +348,13 @@ impl TextService {
             return Ok(true);
         }
         self.queue_secure_field_probe(state)?;
+        if self
+            .lock(&self.session)?
+            .policy()
+            .allow_rime_in_secure_fields
+        {
+            return Ok(true);
+        }
         let is_composing = self.lock(&state.composition)?.is_some();
         if is_composing || !self.lock(&self.session)?.is_settled() {
             // 待写入的内容也要放弃，否则之后会写进密码框
@@ -404,6 +412,13 @@ impl TextService {
         }
         state.secure_user_override.store(false, Ordering::Release);
         self.wake();
+    }
+
+    /// 判断 Rime 是否不应从当前输入框学习用户词；探测结果过期时按隐私输入框处理。
+    pub(super) fn is_private_field(&self, state: &ContextState) -> bool {
+        self.secure_mode.load(Ordering::Acquire)
+            || state.secure_field_stale.load(Ordering::Acquire)
+            || matches!(state.secure_field.load(Ordering::Acquire), SECURE | PRIVATE)
     }
 
     /// 判断安全策略是否要求绕过 Rime。
