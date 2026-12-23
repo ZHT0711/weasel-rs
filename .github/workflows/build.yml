@@ -6,6 +6,7 @@ on:
       - master
     tags:
       - '**'
+      - '!latest'
   pull_request:
   workflow_dispatch:
 
@@ -101,6 +102,40 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
+  latest:
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    steps:
+      - name: Download installers and checksums
+        uses: actions/download-artifact@v7
+        with:
+          pattern: Weasel-RS-*
+          merge-multiple: true
+          path: assets
+
+      - name: Replace the latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::master has moved on; keeping the current prerelease."
+            exit 0
+          fi
+          if gh release view latest --json id > /dev/null; then
+            gh release delete latest --cleanup-tag --yes
+          fi
+          gh release create latest assets/* --prerelease --target "$GITHUB_SHA" \
+            --title latest --notes "Automated build of $GITHUB_SHA."
 
   release:
     needs: build
