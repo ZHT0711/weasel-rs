@@ -45,6 +45,7 @@ pub(crate) struct Key {
     pub code: Code,
     virtual_key: u32,
     kind: KeyKind,
+    repeated: bool,
     character: Option<char>,
     event: proto::Key,
 }
@@ -59,6 +60,10 @@ impl keyboard::Key for Key {
 
     fn kind(&self) -> KeyKind {
         self.kind
+    }
+
+    fn is_repeat(&self) -> bool {
+        self.repeated
     }
 
     fn text(&self) -> String {
@@ -116,6 +121,7 @@ impl Key {
             },
             virtual_key,
             kind,
+            repeated: !released && lparam & REPEATED != 0,
             character,
             event: proto::Key {
                 keycode: special
@@ -138,11 +144,6 @@ impl Key {
     pub fn is_modifier(&self) -> bool {
         matches!(self.event.keycode, 0xffe1..=0xffee)
     }
-}
-
-/// 判断本次按键事件是否由长按触发的自动重复产生。
-pub(crate) fn is_repeat(lparam: i64) -> bool {
-    lparam & REPEATED != 0
 }
 
 // ---------------------------------------------------------------- 按键注入

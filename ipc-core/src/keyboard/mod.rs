@@ -42,6 +42,8 @@ pub const INSPECT_INTERVAL: Duration = Duration::from_secs(5);
 pub const PROBE_LIMIT: Duration = WORK_LIMIT.saturating_mul(3);
 /// 待写入宿主的队列容量上限；必须大于 [`WINDOW`]，确保输出队列为空时总能接纳新按键。
 pub const OUTPUT_CAPACITY: usize = 2 * WINDOW;
+/// 长按字母自动重复时在 [`WINDOW`] 中预留的空位，用于容纳本键释放和下一个按键的按下、释放。
+const REPEAT_RESERVE: usize = 3;
 
 /// 以调用方选定起点为准的单调时间戳。
 pub type Time = Duration;
@@ -78,6 +80,8 @@ pub trait Key: Clone {
 
     fn code(&self) -> Self::Code;
     fn kind(&self) -> KeyKind;
+    /// 本次按下是否为系统自动重复。
+    fn is_repeat(&self) -> bool;
     /// 该按键不经输入法转换、直接上屏时对应的原始文本。
     fn text(&self) -> Self::Text;
 }
@@ -352,7 +356,7 @@ impl<Host: Types> Keyboard<Host> {
             .give_up_deadline()
             .is_some_and(|deadline| deadline <= now);
         let blocked = hand.as_ref().is_some_and(|key| {
-            let stuck = self.client.is_full() && self.has_pending();
+            let stuck = self.client.is_full() && self.has_pending() && !self.throttle_repeat(key);
             let pick_is_lost =
                 key.kind() == KeyKind::Pick && self.is_composing() && !self.has_room();
             !self.bypass && stuck || pick_is_lost
@@ -371,8 +375,7 @@ impl<Host: Types> Keyboard<Host> {
         self.last_key = now;
         self.client.outdate_probe();
         self.pairs.down(key.code(), false);
-        if !self.has_room() {
-            // 输出队列已满，直接吞掉该按键（类似键盘缓冲区溢出保护）
+        if self.throttle_repeat(&key) || !self.has_room() {
             return Verdict::Eat;
         }
         if self.bypass {
@@ -878,6 +881,15 @@ impl<Host: Types> Keyboard<Host> {
     /// 判断当前是否处于组合状态，或队列中存在可能产生文本输出的待处理按键。
     fn is_composing(&self) -> bool {
         self.preedit.is_some() || self.client.pending().any(Entry::is_key)
+    }
+
+    /// 判断是否应丢弃本次自动重复的字母键，避免在 composition 期间挤满 [`WINDOW`]。
+    fn throttle_repeat(&self, key: &Host::Key) -> bool {
+        key.is_repeat()
+            && key.kind() == KeyKind::Letter
+            && !self.bypass
+            && self.client.remaining_slots() <= REPEAT_RESERVE
+            && (self.preedit.is_some() || self.client.pending().any(|p| p.input.is_letter()))
     }
 
     /// 判断再接纳一个按键后，无论引擎返回何种结果，待输出队列都不会超过 [`OUTPUT_CAPACITY`]。

@@ -119,7 +119,11 @@ where
 
     /// 判断未确认输入数是否已达 [`WINDOW`] 上限；返回 `true` 时不能再调用 [`Self::queue`] 或 [`Self::pass`]。
     pub fn is_full(&self) -> bool {
-        self.pending.len() + self.void.len() >= WINDOW
+        self.remaining_slots() == 0
+    }
+
+    pub(crate) fn remaining_slots(&self) -> usize {
+        WINDOW.saturating_sub(self.pending.len() + self.void.len())
     }
 
     /// 判断 Server 确认的取消水位是否仍落后于本地最新的取消水位。

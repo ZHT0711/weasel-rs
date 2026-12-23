@@ -648,6 +648,29 @@ fn a_late_approval_from_the_previous_document_writes_nothing() {
 }
 
 #[test]
+fn a_repeating_letter_leaves_room_for_release_and_commit() {
+    use weasel_ipc_core::message::WINDOW;
+
+    let desk = Desk::new();
+    let key = u16::from(b'A');
+    let flags = LPARAM(crate::keyboard::REPEATED as isize);
+    desk.server.set_hangs(true);
+    assert!(desk.key_event(key, false, 0));
+    for _ in 0..WINDOW {
+        assert!(desk.callback(key, false, true, flags));
+        assert!(desk.callback(key, false, false, flags));
+    }
+    let tail = [(key, true), (SPACE, false), (SPACE, true)];
+    for (key, released) in tail {
+        assert!(desk.key_event(key, released, 0));
+    }
+    desk.server.set_hangs(false);
+    desk.wait_for("按键送达", || desk.server.keys() == WINDOW);
+    desk.wait_for_text(0, &"A".repeat(WINDOW - tail.len()));
+    assert!(!desk.is_composing());
+}
+
+#[test]
 fn a_hung_server_blocks_the_host_only_briefly() {
     for floods in [false, true] {
         check_hung_server(floods);

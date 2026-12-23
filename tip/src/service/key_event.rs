@@ -2,7 +2,7 @@
 use super::*;
 use crate::keyboard::{self, Code, Injected, Key};
 use std::time::Instant;
-use weasel_ipc_core::keyboard::{Verdict, WAIT};
+use weasel_ipc_core::keyboard::{Key as _, Verdict, WAIT};
 
 /// 记录已在 `OnTestKey*` 阶段决定拦截的按键，避免紧随其后的 `OnKey*` 回调重复送入状态机。
 #[derive(Clone, Copy)]
@@ -46,7 +46,7 @@ impl TextService {
             callback.lparam.0 as i64,
             callback.released,
         );
-        let repeated = !callback.released && keyboard::is_repeat(callback.lparam.0 as i64);
+        let repeated = key.is_repeat();
         // `OnTestKey*` 已消费的按键不能因为后面的 `confirm_field` 等检查又放行给宿主，否则会输入两次
         if let Some(tested) = tested
             && tested.code == key.code
