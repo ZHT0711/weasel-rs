@@ -7,8 +7,8 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $destination = Join-Path $projectRoot 'artifacts\librime'
-$downloadUrl = 'https://github.com/rime/librime/releases/download/1.17.0/rime-33e7814-Windows-msvc-x64.7z'
-$expectedSha256 = '7478c7caa4ff6b37de86daba1f7ce4a994a4f5ba24872a820fb2b3a9b01fed15'
+$downloadUrl = 'https://github.com/rime/librime/releases/download/1.19.0/rime-1.19.0-Windows-msvc-x64.7z'
+$expectedSha256 = 'bbe49f598d85f6877637ddc912eb2915cc9e0d3901cf0853d64296ae6606e124'
 $archivePath = Join-Path ([IO.Path]::GetTempPath()) (
     'weasel-rs-librime-{0}.7z' -f [Guid]::NewGuid().ToString('N')
 )
@@ -40,7 +40,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "7-Zip extraction failed (exit code $LASTEXITCODE)."
     }
-    Write-Host 'librime 1.17.0 (MSVC x64) download completed.'
+    Write-Host 'librime 1.19.0 (MSVC x64) download completed.'
 } catch {
     Write-Error -ErrorRecord $_ -ErrorAction Continue
     exit 1
