@@ -38,6 +38,10 @@ pub(super) struct ContextState {
     pub editing: AtomicBool,
     /// 安全输入策略探测结果；取值定义于 `secure_input` 模块。
     pub secure_field: AtomicU8,
+    /// 上次安全字段探测结果是否已过期；为 `true` 时需重新探测后才能把按键交给 Rime。
+    pub secure_field_stale: AtomicBool,
+    /// 本次聚焦期间是否已成功读取过输入框类型。
+    pub secure_field_known: AtomicBool,
     /// 此上下文安全输入属性的探测计划。
     pub secure_probe: Mutex<secure_input::SecureProbeSchedule>,
     /// 当前是否已启用安全输入绕过策略。
@@ -152,6 +156,8 @@ impl TextService {
             layout: Mutex::default(),
             editing: AtomicBool::new(false),
             secure_field: AtomicU8::new(secure_input::UNAVAILABLE),
+            secure_field_stale: AtomicBool::new(true),
+            secure_field_known: AtomicBool::new(false),
             secure_probe: Mutex::default(),
             secure_bypass_active: AtomicBool::new(false),
             secure_user_override: AtomicBool::new(false),
@@ -203,6 +209,8 @@ impl TextService {
         self.lock(&self.tested_key)?.take();
         if let Some(state) = next {
             state.secure_user_override.store(false, Ordering::Release);
+            state.secure_field_stale.store(true, Ordering::Release);
+            state.secure_field_known.store(false, Ordering::Release);
             self.lock(&state.caret)?.take();
             self.request_caret(&state, owner)?;
         }

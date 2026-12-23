@@ -18,7 +18,10 @@ use weasel_common::{
     },
     pipe::{PipeAccess, PipeListener},
 };
-use weasel_ipc_core::server::{Engine, Reaction, Sessions, Work};
+use weasel_ipc_core::{
+    message::ToServer,
+    server::{Engine, Reaction, Sessions, Work},
+};
 
 /// X11 键码 `XK_Return`。
 const RETURN: i32 = 0xff0d;
@@ -32,6 +35,8 @@ pub struct Server {
 
 #[derive(Default)]
 struct Control {
+    /// 累计收到的按键输入数量。
+    keys: AtomicUsize,
     /// 模拟服务端挂起：收到客户端消息后暂停处理。
     hangs: AtomicBool,
     /// 模拟服务端重启的计数信号：每次递增都会清空全部会话并断开当前管道。
@@ -87,6 +92,10 @@ impl Server {
 
     pub fn focus_gains(&self) -> usize {
         self.control.focus_gains.load(Ordering::Acquire)
+    }
+
+    pub fn keys(&self) -> usize {
+        self.control.keys.load(Ordering::Acquire)
     }
 
     pub fn located(&self) -> usize {
@@ -168,6 +177,11 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                 }
                 _ => continue,
             };
+            if let ToServer::Input(input) = &message
+                && matches!(input.action, Action::Key(_))
+            {
+                control.keys.fetch_add(1, Ordering::AcqRel);
+            }
             let replies =
                 sessions.receive(connection, Work::Message(message), Duration::ZERO, || {
                     let refusals = &control.refusals;

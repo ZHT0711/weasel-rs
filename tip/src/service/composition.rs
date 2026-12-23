@@ -22,6 +22,8 @@ pub(super) enum Uncommitted {
     Keep,
     /// 宿主或用户已主动删除 composition 内容，收尾时不应将其重新写回。
     Deleted,
+    /// 输入框已变成密码框：保留已显示的文字，丢弃尚未写入的 preedit 和上屏文本。
+    Discard,
 }
 
 impl TextService {
@@ -86,6 +88,9 @@ impl TextService {
     ) -> Result<()> {
         if !self.is_focused(state)? || self.leave_if_caret_moved(state, ec)? {
             return Ok(());
+        }
+        if self.lock(&self.session)?.needs_edit() && !self.accepts_output(state, ec)? {
+            return self.leave(Uncommitted::Discard);
         }
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
@@ -197,6 +202,7 @@ impl TextService {
             return Ok(());
         };
         state.visit.fetch_add(1, Ordering::AcqRel);
+        state.secure_field_stale.store(true, Ordering::Release);
         self.lock(&state.layout)?.clear_point_anchor();
         self.lock(&state.layout)?.cancel_indicator();
         let composition = self.lock(&state.composition)?.take();

@@ -146,6 +146,7 @@ fn main() {
             "Windows.Win32.ITextStoreACP",
             "Windows.Win32.ITextStoreACPSink",
             "Windows.Win32.ITfContextOwnerCompositionSink",
+            "Windows.Win32.CoTaskMemAlloc",
             "Windows.Win32.SetMessageExtraInfo",
             "Windows.Win32.PeekMessageW",
             "Windows.Win32.DispatchMessageW",
@@ -169,6 +170,7 @@ fn main() {
             "Windows.Win32.ITfComposition",
             "Windows.Win32.ITfRange",
             "Windows.Win32.ITfEditRecord",
+            "Windows.Win32.IEnumTfRanges",
             "Windows.Win32.TF_DEFAULT_SELECTION",
             "Windows.Win32.ITfProperty",
             "Windows.Win32.ITfReadOnlyProperty",
@@ -345,6 +347,7 @@ fn main() {
             "Windows.Win32.S_FALSE",
         ])
         .implements([
+            "Windows.Win32.ITfInputScope",
             "Windows.Win32.ITfContextOwnerCompositionSink",
             "Windows.Win32.ITfLangBarItem",
             "Windows.Win32.ITfLangBarItemButton",

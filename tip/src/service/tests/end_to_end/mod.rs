@@ -12,7 +12,7 @@ use weasel_common::{comrt::ComApartment, input::Mode};
 use windows_core::{ComObject, GUID, IUnknown, Interface};
 
 use self::{
-    host::{Editing, TextStore},
+    host::{Editing, FailingRead, TextStore},
     server::Server,
 };
 use crate::{
@@ -91,6 +91,15 @@ impl Desk {
         self.focused = document;
         self.focus_document();
         self.pump();
+    }
+
+    /// 切换焦点并直接调用 `OnSetFocus`（不泵窗口消息）；测试进程无前台窗口时 TSF 不会自动发焦点通知。
+    fn focus_at_once(&mut self, document: usize) {
+        let previous = std::mem::replace(&mut self.focused, document);
+        self.focus_document();
+        let events: ITfThreadMgrEventSink = self.service.to_interface();
+        let manager = |index: usize| &self.documents[index].manager;
+        unsafe { events.OnSetFocus(manager(document), manager(previous)) }.unwrap();
     }
 
     fn focus_document(&self) {
@@ -173,6 +182,20 @@ impl Desk {
             self.store().type_natively(&text);
         }
         unsafe { SetMessageExtraInfo(LPARAM(0)) };
+    }
+
+    /// 只调用 `OnTestKeyDown` 或 `OnKeyDown`，返回 TIP 是否拦截。
+    fn key_down_callback(&self, virtual_key: u16, is_test: bool) -> bool {
+        let context = &self.documents[self.focused].context;
+        let wparam = WPARAM(virtual_key.into());
+        let eaten = unsafe {
+            if is_test {
+                self.keys.OnTestKeyDown(context, wparam, LPARAM(0))
+            } else {
+                self.keys.OnKeyDown(context, wparam, LPARAM(0))
+            }
+        };
+        eaten.unwrap().as_bool()
     }
 
     // ------------------------------------------------------------ 系统
@@ -585,4 +608,233 @@ fn a_restarted_server_keeps_the_code_and_works_again() {
     assert_eq!(desk.text(0), "ni");
     desk.type_keys("hao ");
     desk.wait_for_text(0, "niHAO");
+}
+
+#[test]
+fn the_first_key_in_a_password_field_never_reaches_the_server() {
+    let mut desk = Desk::new();
+    desk.documents[1].store.set_password(true);
+    desk.focus_at_once(1);
+    desk.type_keys("ni");
+    assert_eq!(desk.text(1), "ni");
+    assert_eq!(desk.server.keys(), 0);
+}
+
+#[test]
+fn a_field_turning_into_a_password_field_is_noticed_by_the_next_key() {
+    let desk = Desk::new();
+    desk.type_keys("ni ");
+    desk.wait_for_text(0, "NI");
+    let before = desk.server.keys();
+    desk.store().set_password(true);
+    desk.store().move_caret(0);
+    desk.type_keys("a");
+    assert_eq!(desk.text(0), "aNI");
+    assert_eq!(desk.server.keys(), before);
+}
+
+#[test]
+fn keys_stay_with_the_host_until_the_field_can_be_read() {
+    let mut desk = Desk::new();
+    desk.documents[1].store.set_password(true);
+    desk.documents[1].store.set_editing(Editing::Refused);
+    desk.focus_at_once(1);
+    desk.type_keys("ni");
+    assert_eq!(desk.text(1), "ni");
+    assert_eq!(desk.server.keys(), 0);
+}
+
+/// 宿主提供了 `ITfInputScope` 但读取失败时无法排除密码框，不能把按键交给 Rime。
+#[test]
+fn keys_stay_with_the_host_when_the_scope_cannot_be_read() {
+    let mut desk = Desk::new();
+    desk.documents[1].store.set_password(true);
+    desk.focus_at_once(1);
+    desk.store().refuse_scope();
+    desk.type_keys("n");
+    let state = desk.service.focused_state().unwrap().unwrap();
+    desk.wait_for("识别密码框", || {
+        desk.service.should_bypass_secure_field(&state).unwrap()
+    });
+    desk.store().move_caret(0);
+    desk.store().refuse_scope();
+    desk.type_keys("i");
+    assert_eq!(desk.text(1), "in");
+    assert_eq!(desk.server.keys(), 0);
+}
+
+/// 读取失败时不能丢掉已确认的密码框状态。首次读取属性就失败时与未提供 InputScope 无法区分，不在此列。
+#[test]
+fn keys_stay_with_the_host_when_a_password_field_cannot_be_read() {
+    for (read, is_known) in [
+        (FailingRead::Selection, false),
+        (FailingRead::Selection, true),
+        (FailingRead::Attributes, true),
+    ] {
+        let mut desk = Desk::new();
+        desk.documents[1].store.set_password(true);
+        desk.focus_at_once(1);
+        if is_known {
+            let state = desk.service.focused_state().unwrap().unwrap();
+            desk.wait_for("识别密码框", || {
+                desk.service.should_bypass_secure_field(&state).unwrap()
+            });
+            desk.store().move_caret(0);
+        }
+        desk.store().set_failing_read(Some(read));
+        desk.type_keys("n");
+        assert_eq!(desk.text(1), "n");
+        assert_eq!(desk.server.keys(), 0);
+    }
+}
+
+/// 组字期间宿主移动光标后，输入框可能已变成密码框；无法读取时也不能把按键交给 Rime。
+#[test]
+fn a_field_turning_into_a_password_field_while_composing_is_noticed_by_the_next_key() {
+    for editing in [Editing::Allowed, Editing::Refused] {
+        let desk = Desk::new();
+        desk.type_keys("ni");
+        desk.wait_for_text(0, "ni");
+        desk.wait_for("处理完按键", || {
+            desk.service.session.try_lock().unwrap().is_settled()
+        });
+        let before = desk.server.keys();
+        desk.store().set_password(true);
+        desk.store().move_caret(1);
+        desk.store().set_editing(editing);
+        assert!(!desk.key_down_callback(b'X'.into(), true));
+        if editing == Editing::Allowed {
+            desk.wait_for("结束组字", || !desk.is_composing());
+        }
+        assert_eq!(desk.text(0), "ni");
+        assert_eq!(desk.server.keys(), before);
+    }
+}
+
+#[test]
+fn a_password_scope_set_without_moving_the_caret_is_noticed_by_the_next_key() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.wait_for("处理完按键", || {
+        desk.server.keys() == 4 && desk.service.session.try_lock().unwrap().is_settled()
+    });
+    desk.store().turn_into_password();
+    assert!(!desk.key_down_callback(b'X'.into(), true));
+    desk.wait_for("结束组字", || !desk.is_composing());
+    assert_eq!(desk.text(0), "ni");
+    assert_eq!(desk.server.keys(), 4);
+}
+
+/// 对应尚未建立 composition、preedit 仍在等待写入的时刻：已有结果也不能再写进密码框。
+#[test]
+fn a_password_scope_set_before_the_code_is_written_drops_the_code() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("n");
+    desk.wait_for("得到结果", || {
+        desk.has_text_to_write() && desk.server.keys() == 2
+    });
+    desk.store().turn_into_password();
+    desk.store().set_editing(Editing::Refused);
+    assert!(!desk.key_down_callback(b'X'.into(), true));
+    desk.store().set_editing(Editing::Allowed);
+    desk.pump();
+    assert_eq!(desk.text(0), "");
+    assert_eq!(desk.server.keys(), 2);
+}
+
+#[test]
+fn a_write_granted_after_the_field_turns_into_a_password_field_is_dropped() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("n");
+    desk.wait_for("得到结果", || {
+        desk.has_text_to_write() && desk.server.keys() == 2
+    });
+    desk.store().turn_into_password();
+    desk.store().set_editing(Editing::Allowed);
+    desk.pump();
+    assert_eq!(desk.text(0), "");
+    assert!(!desk.is_composing());
+}
+
+/// 已显示的文字留在原处，尚未写入的 preedit 或上屏文本不能再写进密码框。
+#[test]
+fn a_composition_keeps_only_its_shown_text_when_the_field_turns_into_a_password_field() {
+    for (keys, presses_key) in [("i", false), ("i ", false), ("i", true)] {
+        let desk = Desk::new();
+        desk.type_keys("n");
+        desk.wait_for_text(0, "n");
+        desk.store().set_editing(Editing::Postponed);
+        desk.type_keys(keys);
+        desk.wait_for("得到结果", || {
+            desk.has_text_to_write() && desk.server.keys() == 2 + 2 * keys.len()
+        });
+        desk.store().turn_into_password();
+        if presses_key {
+            desk.store().set_editing(Editing::Refused);
+            assert!(!desk.key_down_callback(b'X'.into(), true));
+        }
+        desk.store().set_editing(Editing::Allowed);
+        desk.wait_for("结束组字", || !desk.is_composing());
+        desk.pump();
+        assert_eq!(desk.text(0), "n");
+    }
+}
+
+#[test]
+fn refused_reads_do_not_interrupt_a_composition_whose_caret_stays() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.store().set_editing(Editing::Refused);
+    assert!(desk.key_down_callback(b'H'.into(), true));
+    desk.store().set_editing(Editing::Allowed);
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NIH");
+}
+
+/// `OnTestKeyDown` 已经上屏的按键，即使宿主随后拒绝读取，`OnKeyDown` 也不能放行。
+#[test]
+fn a_key_eaten_in_the_test_is_still_eaten_when_the_host_refuses_reads() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.wait_for("处理完按键", || {
+        desk.service.session.try_lock().unwrap().is_settled()
+    });
+    assert!(desk.key_down_callback(SPACE, true));
+    assert_eq!(desk.text(0), "NI");
+    desk.store().set_editing(Editing::Refused);
+    assert!(desk.key_down_callback(SPACE, false));
+    desk.store().set_editing(Editing::Allowed);
+    desk.pump();
+    assert_eq!(desk.text(0), "NI");
+}
+
+/// Word 会对同一按键多次调用 `OnTestKeyDown`，引擎只应处理一次。
+#[test]
+fn a_key_tested_twice_is_processed_once() {
+    let desk = Desk::new();
+    assert!(desk.key_down_callback(b'N'.into(), true));
+    assert!(desk.key_down_callback(b'N'.into(), true));
+    assert!(desk.key_down_callback(b'N'.into(), false));
+    desk.wait_for_text(0, "n");
+    assert_eq!(desk.server.keys(), 1);
+}
+
+/// 预检与 `OnKeyDown` 之间探测到密码框时，已消费的按键不能再交给宿主，之后的按键才放行。
+#[test]
+fn a_key_eaten_in_the_test_is_still_eaten_when_the_field_becomes_secure() {
+    let desk = Desk::new();
+    assert!(desk.key_down_callback(b'N'.into(), true));
+    desk.store().set_password(true);
+    desk.store().move_caret(0);
+    let state = desk.service.focused_state().unwrap().unwrap();
+    desk.wait_for("探测到密码框", || {
+        desk.service.should_bypass_secure_field(&state).unwrap()
+    });
+    assert!(desk.key_down_callback(b'N'.into(), false));
+    assert!(!desk.key_down_callback(b'I'.into(), true));
 }

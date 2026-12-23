@@ -1,6 +1,9 @@
 //! 用于端到端测试的真实 TSF 宿主实现（`ITextStoreACP`），允许测试代码精确控制编辑锁的批准时机。
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use windows_core::{ComObject, IUnknown, Interface, Ref, Result, implement};
 
@@ -18,6 +21,13 @@ pub enum Editing {
     Refused,
 }
 
+/// 模拟失败的宿主读取操作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FailingRead {
+    Selection,
+    Attributes,
+}
+
 /// 模拟单个输入框的文本存储与选区状态。
 #[implement(ITextStoreACP, ITfContextOwnerCompositionSink)]
 pub struct TextStore {
@@ -25,6 +35,13 @@ pub struct TextStore {
     selection: Cell<(i32, i32)>,
     sink: RefCell<Option<ITextStoreACPSink>>,
     editing: Cell<Editing>,
+    /// 模拟密码框（向 TSF 返回 `IS_PASSWORD`）。
+    scope: Cell<Option<InputScopeManual>>,
+    /// 下一次 `GetInputScopes` 是否失败。
+    fails_scope: Rc<Cell<bool>>,
+    failing_read: Cell<Option<FailingRead>>,
+    /// 标记 TSF 已请求 InputScope，待 `RetrieveRequestedAttrs` 取走。
+    is_scope_requested: Cell<bool>,
     lock: Cell<u32>,
     postponed: Cell<u32>,
     /// 记录最近一次进入 composition 时文档中已有的文本内容。
@@ -38,6 +55,10 @@ impl TextStore {
             selection: Cell::default(),
             sink: RefCell::default(),
             editing: Cell::new(Editing::Allowed),
+            scope: Cell::new(None),
+            fails_scope: Rc::default(),
+            failing_read: Cell::default(),
+            is_scope_requested: Cell::new(false),
             lock: Cell::new(0),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
@@ -83,6 +104,41 @@ impl TextStore {
         if let Some(sink) = self.sink() {
             let _ = unsafe { sink.OnSelectionChange() };
         }
+    }
+
+    pub fn set_password(&self, is_password: bool) {
+        self.scope.set(is_password.then_some(IS_PASSWORD));
+    }
+
+    /// 指定持续失败的读取操作，`None` 表示恢复正常。
+    pub fn set_failing_read(&self, read: Option<FailingRead>) {
+        self.failing_read.set(read);
+    }
+
+    fn check_read(&self, read: FailingRead) -> Result<()> {
+        if self.failing_read.get() == Some(read) {
+            return fail(E_FAIL.0);
+        }
+        Ok(())
+    }
+
+    /// 让下一次 `GetInputScopes` 失败。
+    pub fn refuse_scope(&self) {
+        self.fails_scope.set(true);
+    }
+
+    /// 在光标不动的情况下将输入框变为密码框，并通知 TSF。
+    pub fn turn_into_password(&self) {
+        self.set_password(true);
+        if let Some(sink) = self.sink() {
+            let _ = unsafe { sink.OnAttrsChange(0, self.end(), 1, &GUID_PROP_INPUTSCOPE) };
+        }
+    }
+
+    fn request_scope(&self, count: u32, attributes: *const TS_ATTRID) {
+        let is_scope = |index| unsafe { *attributes.add(index as usize) } == GUID_PROP_INPUTSCOPE;
+        self.is_scope_requested
+            .set(self.scope.get().is_some() && !attributes.is_null() && (0..count).any(is_scope));
     }
 
     fn sink(&self) -> Option<ITextStoreACPSink> {
@@ -215,6 +271,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         selection: *mut TS_SELECTION_ACP,
         fetched: *mut u32,
     ) -> Result<()> {
+        self.check_read(FailingRead::Selection)?;
         self.check_lock(TS_LF_READ)?;
         let (start, end) = self.selection.get();
         unsafe {
@@ -410,11 +467,19 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         Err(E_NOTIMPL.into())
     }
 
-    fn RequestSupportedAttrs(&self, _: u32, _: u32, _: *const TS_ATTRID) -> Result<()> {
+    fn RequestSupportedAttrs(&self, _: u32, count: u32, attrs: *const TS_ATTRID) -> Result<()> {
+        self.request_scope(count, attrs);
         Ok(())
     }
 
-    fn RequestAttrsAtPosition(&self, _: i32, _: u32, _: *const TS_ATTRID, _: u32) -> Result<()> {
+    fn RequestAttrsAtPosition(
+        &self,
+        _: i32,
+        count: u32,
+        attrs: *const TS_ATTRID,
+        _: u32,
+    ) -> Result<()> {
+        self.request_scope(count, attrs);
         Ok(())
     }
 
@@ -447,8 +512,59 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         Ok(())
     }
 
-    fn RetrieveRequestedAttrs(&self, _: u32, _: *mut TS_ATTRVAL, fetched: *mut u32) -> Result<()> {
+    fn RetrieveRequestedAttrs(
+        &self,
+        count: u32,
+        attr: *mut TS_ATTRVAL,
+        fetched: *mut u32,
+    ) -> Result<()> {
+        self.check_read(FailingRead::Attributes)?;
+        if count > 0
+            && self.is_scope_requested.take()
+            && let Some(scope) = self.scope.get()
+        {
+            let scope: IUnknown = Scope {
+                scope,
+                fails: self.fails_scope.clone(),
+            }
+            .into();
+            unsafe {
+                let mut value = TS_ATTRVAL {
+                    idAttr: GUID_PROP_INPUTSCOPE,
+                    ..Default::default()
+                };
+                let inner = &mut *value.varValue.Anonymous.Anonymous;
+                inner.vt = VARTYPE(VT_UNKNOWN as u16);
+                inner.Anonymous.punkVal = std::mem::ManuallyDrop::new(Some(scope));
+                attr.write(value);
+                *fetched = 1;
+            }
+            return Ok(());
+        }
         unsafe { *fetched = 0 };
+        Ok(())
+    }
+}
+
+#[implement(ITfInputScope)]
+struct Scope {
+    scope: InputScopeManual,
+    fails: Rc<Cell<bool>>,
+}
+
+impl ITfInputScope_Impl for Scope_Impl {
+    fn GetInputScopes(&self, scopes: *mut *mut InputScopeManual, count: *mut u32) -> Result<()> {
+        if self.fails.take() {
+            return fail(E_FAIL.0);
+        }
+        unsafe {
+            *scopes = CoTaskMemAlloc(size_of::<InputScopeManual>()).cast();
+            if (*scopes).is_null() {
+                return fail(E_FAIL.0);
+            }
+            **scopes = self.scope;
+            *count = 1;
+        }
         Ok(())
     }
 }

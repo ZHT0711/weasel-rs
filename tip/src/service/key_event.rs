@@ -5,7 +5,7 @@ use std::time::Instant;
 use weasel_ipc_core::keyboard::{Verdict, WAIT};
 
 /// 记录已在 `OnTestKey*` 阶段决定拦截的按键，避免紧随其后的 `OnKey*` 回调重复送入状态机。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) struct TestedKey {
     context: u64,
     code: Code,
@@ -40,6 +40,24 @@ impl TextService {
         let Some(context) = context.to_owned() else {
             return Ok(false);
         };
+        let key = Key::read(
+            callback.virtual_key.0 as u32,
+            callback.lparam.0 as i64,
+            callback.released,
+        );
+        // `OnTestKey*` 已消费的按键不能因为后面的 `confirm_field` 等检查又放行给宿主，否则会输入两次
+        if let Some(tested) = tested
+            && tested.code == key.code
+            && tested.released == callback.released
+            && let Some(state) = self.find_context(&context)?
+            && state.id == tested.context
+            && self.is_focused(&state)?
+        {
+            if callback.is_test {
+                *self.lock(&self.tested_key)? = Some(tested);
+            }
+            return Ok(true);
+        }
         // 同一个上下文可能对应网页中不可编辑的部分，随后又变为可编辑
         if !context_is_writable(unsafe { context.GetStatus() }) {
             return Ok(false);
@@ -47,41 +65,33 @@ impl TextService {
         let state = self.ensure_context(context, &owner)?;
         self.focus_context(Some(state.clone()), &owner)?;
         self.request_caret(&state, &owner)?;
+        if !callback.released && !self.confirm_field(&state, &owner)? {
+            return Ok(false);
+        }
         if self.should_bypass_secure_field(&state)? {
             self.reconcile_secure_field(&owner)?;
             self.refresh_language_bar()?;
             return Ok(false);
         }
 
-        let key = Key::read(
-            callback.virtual_key.0 as u32,
-            callback.lparam.0 as i64,
-            callback.released,
-        );
-        let this = TestedKey {
-            context: state.id,
-            code: key.code,
-            released: callback.released,
-        };
-        let eaten = if tested == Some(this) {
+        let passes = if callback.released {
+            self.lock(&self.session)?.key_up(key)
+        } else if key.is_modifier() {
+            let is_repeat = keyboard::is_repeat(callback.lparam.0 as i64);
+            self.lock(&self.session)?.modifier_down(key, is_repeat);
             true
         } else {
-            let passes = if callback.released {
-                self.lock(&self.session)?.key_up(key)
-            } else if key.is_modifier() {
-                let is_repeat = keyboard::is_repeat(callback.lparam.0 as i64);
-                self.lock(&self.session)?.modifier_down(key, is_repeat);
-                true
-            } else {
-                self.key_down(&state, key, &owner)?
-            };
-            self.after_callback(&owner)?;
-            !passes
+            self.key_down(&state, key, &owner)?
         };
-        if eaten && callback.is_test {
-            *self.lock(&self.tested_key)? = Some(this);
+        self.after_callback(&owner)?;
+        if !passes && callback.is_test {
+            *self.lock(&self.tested_key)? = Some(TestedKey {
+                context: state.id,
+                code: key.code,
+                released: callback.released,
+            });
         }
-        Ok(eaten)
+        Ok(!passes)
     }
 
     /// 处理非修饰键按下事件，返回 `true` 表示放行给宿主，返回 `false` 表示由 TIP 拦截。
