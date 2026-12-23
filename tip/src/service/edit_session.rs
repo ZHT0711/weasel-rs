@@ -127,7 +127,7 @@ impl ITfEditSession_Impl for HostEdit_Impl {
             }
             match work {
                 Work::Scheduled { state, visit } | Work::Immediate { state, visit } => {
-                    service.write(&state, ec, &self.owner, visit)?;
+                    service.write(&state, ec, &self.owner, visit, self.generation)?;
                 }
                 Work::Finish(_) => {}
                 Work::RememberCaret { state, visit } => {

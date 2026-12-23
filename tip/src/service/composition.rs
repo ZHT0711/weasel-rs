@@ -106,6 +106,7 @@ impl TextService {
         ec: TfEditCookie,
         owner: &IUnknown,
         visit: u64,
+        generation: u64,
     ) -> Result<()> {
         if !state.is_same_visit(visit) || !self.is_focused(state)? {
             return Ok(());
@@ -144,6 +145,15 @@ impl TextService {
                 return Err(error);
             }
             state.start_refused.store(false, Ordering::Release);
+        }
+        // StartComposition 期间可能发生重入，取走待写输出前重新确认服务、焦点和 composition 仍有效。
+        if !self.activated.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) != generation
+            || !state.is_same_visit(visit)
+            || !self.is_focused(state)?
+            || self.lock(&state.composition)?.is_none()
+        {
+            return Ok(());
         }
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
