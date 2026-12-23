@@ -1,608 +1,312 @@
-//! 管理 TSF 编辑会话中的组合文本生命周期。
+//! 在 TSF edit session 中执行 [`Session`] 产出的文本写入操作，对应规约 `HostText.tla` 中的宿主侧状态转移。
 //!
-//! 本模块将异步引擎响应转换为针对指定 `ITfContext` 的编辑步骤，并在 TSF
-//! 授予的编辑 Cookie 有效期间更新、提交或结束组合。编辑请求可能经由宿主
-//! 回调重入，因此每一步都要重新核对上下文令牌和当前组合，不能把旧响应
-//! 应用到已失效或已被替换的编辑状态。
+//! 每次 `Edit` 都会在同一个 edit session 中完整应用，确保宿主不会观察到撕裂的中间状态。
+//! 调用 TSF 接口期间宿主可能发生同步重入，因此调用时不持有内部锁，返回后也会重新校验当前 composition 是否仍有效。
 use super::*;
-use crate::bindings::TF_E_READONLY;
+use crate::rpc_diagnostics::report;
+use crate::session::Preedit;
+use weasel_ipc_core::keyboard::Edit;
 
-/// 描述预编辑文本从显示到提交的生命周期阶段。
-#[derive(Default)]
-enum CompositionPhase {
-    /// 文本仍是可撤销的预编辑内容。
-    #[default]
-    Preedit,
-    /// 正在调用宿主文本接口提交；此时不再保留可恢复的原始输入。
-    Committing,
-    /// 提交调用完成，等待 TSF 结束组合。
-    Committed,
+/// 已退出输入焦点或已移出光标区域的残留 composition，等待宿主批准 edit session 后收尾。
+pub(super) struct Leftover {
+    pub state: Arc<ContextState>,
+    pub composition: ITfComposition,
+    /// 结束 composition 时用于替换其范围的文本；为 `None` 时保留宿主文档中的现有内容不变。
+    pub text: Option<String>,
 }
 
-/// 与当前组合文本绑定的元数据，不随最新排队响应而转移。
-///
-/// 特别是 `raw` 只属于它所描述的预编辑文本；宿主在提交期间或提交后终止
-/// 组合时，不得将旧原始输入重新解释为尚未提交的文本。
-#[derive(Default)]
-pub(super) struct CompositionContent {
-    /// 原始输入是否仍可作为当前预编辑内容恢复。
-    phase: CompositionPhase,
-    /// 生成当前预编辑文本的原始输入；旧引擎响应缺少该信息时保持为空。
-    raw: Option<String>,
-}
-
-impl CompositionContent {
-    /// 创建一份属于新预编辑内容的元数据。
-    pub(super) fn preedit(raw: Option<String>) -> Self {
-        Self {
-            phase: CompositionPhase::Preedit,
-            raw,
-        }
-    }
-
-    /// 开始向 TSF 写入提交文本，并立即放弃恢复原始输入的资格。
-    ///
-    /// `SetText` 可能重入宿主代码，也可能以失败结束；两种情况下提交结果
-    /// 都可能不确定，因此调用后都不能把内容回滚为原始输入。
-    fn begin_commit(&mut self) {
-        // SetText can reenter the host. Never roll back an in-flight or
-        // uncertain commit to raw input, including when SetText fails.
-        self.phase = CompositionPhase::Committing;
-        self.raw = None;
-    }
-
-    /// 结束当前组合元数据，并取出仍可恢复的预编辑原始输入。
-    ///
-    /// 只有尚未开始提交的预编辑内容会返回原始输入；提交中、已提交或缺少
-    /// 原始输入时均返回 `None`。无论结果如何，本对象都会重置为默认状态。
-    pub(super) fn finish(&mut self) -> Option<String> {
-        let previous = std::mem::take(self);
-        match previous.phase {
-            CompositionPhase::Preedit => previous.raw,
-            CompositionPhase::Committing | CompositionPhase::Committed => None,
-        }
-    }
+/// 退出当前 composition 时，对尚未 commit 的 preedit 文本的处理策略。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Uncommitted {
+    /// 保留未提交的原始文本（详见 [`Session::leave`]）。
+    Keep,
+    /// 宿主或用户已主动删除 composition 内容，收尾时不应将其重新写回。
+    Deleted,
 }
 
 impl TextService {
-    /// 校验并排队一个针对指定 TSF 上下文的编辑步骤。
-    ///
-    /// 普通响应必须匹配上下文令牌；断连清理步骤例外，因为它负责处理已
-    /// 失效连接留下的组合。队列有界，清理步骤优先于普通响应。此方法只请求
-    /// TSF 编辑会话，不在调用线程直接修改宿主文本。
-    pub(super) fn request_edit_session(
-        &self,
-        context: ITfContext,
-        response: KeyEventResponse,
-        step: EditStep,
-        session: IUnknown,
-    ) -> Result<()> {
-        if response::validate(&response).is_err() {
-            if let Some(state) = self.find_context(&context)? {
-                self.quarantine(&state, "response.invalid", response.revision);
-            }
-            return Ok(());
-        }
-        let Some(state) = self.find_context(&context)? else {
-            return Ok(());
-        };
-        if !matches!(step, EditStep::DisconnectComposition)
-            && !state.matches(response.token.as_ref())?
+    /// 向宿主请求读写 edit session 以写入待提交/待显示的文本；宿主可能同步执行，也可能异步延后执行。
+    pub(super) fn request_edit(&self, state: &Arc<ContextState>, owner: &IUnknown) -> Result<()> {
+        if !self.lock(&self.session)?.needs_edit()
+            || state.edit_requested.swap(true, Ordering::AcqRel)
         {
             return Ok(());
         }
-        let pending = PendingEdit {
-            state,
-            context,
-            response,
-            step,
-            session,
-        };
-        {
-            let mut queue = self.lock(&self.pending_edit)?;
-            if queue.len() >= 64 {
-                self.quarantine(&pending.state, "edit.queue_full", queue.len() as u64);
-                return Ok(());
-            }
-            if matches!(step, EditStep::ApplyResponse) {
-                queue.push_back(pending);
-            } else {
-                queue.push_front(pending);
-            }
-        }
-        self.schedule_edit()?;
-        Ok(())
+        let work = edit_session::Work::Scheduled(state.clone());
+        self.run_edit(state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)
     }
 
-    /// 从待处理队列取出仍有效的编辑，并向 TSF 请求异步可写编辑会话。
-    ///
-    /// 预留 ticket 与服务代次用于识别请求期间发生的失效或重入。拒绝写入、
-    /// 请求失败及会话失败分别执行恢复或隔离处理；成功时由编辑会话接管
-    /// 预留状态。
-    pub(super) fn schedule_edit(&self) -> Result<()> {
-        if !self.activated.load(Ordering::Acquire) || self.faulted.load(Ordering::Acquire) {
+    /// 向宿主请求同步（`TF_ES_SYNC`）读写 edit session 立即写入待写文本；若宿主拒绝，内容继续保留在队列中。
+    pub(super) fn edit_now(&self, state: &Arc<ContextState>, owner: &IUnknown) -> Result<()> {
+        if !self.lock(&self.session)?.needs_edit() {
             return Ok(());
         }
-        if self.edit_requested.swap(true, Ordering::AcqRel) {
+        let work = edit_session::Work::Immediate(state.clone());
+        self.run_edit(state, work, TF_ES_SYNC | TF_ES_READWRITE, owner)
+    }
+
+    /// 在尚未记录当前插入点位置时请求只读 edit session 读取选区；由于宿主可能临时拒绝，可在后续回调中重复调用。
+    pub(super) fn request_caret(&self, state: &Arc<ContextState>, owner: &IUnknown) -> Result<()> {
+        if self.lock(&state.caret)?.is_some() || state.caret_requested.swap(true, Ordering::AcqRel)
+        {
             return Ok(());
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        let ticket = self.edit_ticket.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut reservation = safety::EditReservation::new(self, ticket, generation);
-        let pending = loop {
-            let next = self.lock(&self.pending_edit)?.pop_front();
-            let Some(pending) = next else {
-                self.edit_requested.store(false, Ordering::Release);
-                return Ok(());
-            };
-            let matches = match pending.matches() {
-                Ok(matches) => matches,
-                Err(error) => {
-                    self.quarantine(
-                        &pending.state,
-                        "edit.prepare_failed",
-                        error.code().0 as u32 as u64,
-                    );
-                    return Err(error);
-                }
-            };
-            if matches {
-                break pending;
-            }
-            if matches!(pending.step, EditStep::FinishRawComposition) {
-                pending.state.finishing_raw.store(false, Ordering::Release);
-            }
+        let work = edit_session::Work::RememberCaret {
+            state: state.clone(),
+            visit: state.visit.load(Ordering::Acquire),
         };
+        self.run_edit(state, work, TF_ES_ASYNCDONTCARE | TF_ES_READ, owner)
+    }
+
+    /// 向 TSF 提交 edit session 请求；宿主拒绝本次请求不视为致命故障，待写内容会留在队列中等待下次机会或超时。
+    fn run_edit(
+        &self,
+        state: &ContextState,
+        work: edit_session::Work,
+        flags: u32,
+        owner: &IUnknown,
+    ) -> Result<()> {
         let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
-            let discarded = std::mem::take(&mut *self.lock(&self.pending_edit)?);
-            drop(discarded);
-            self.edit_requested.store(false, Ordering::Release);
-            self.lock(&self.rpc)?
-                .log("warn", "key response could not be edited: no TSF client id");
             return Ok(());
         };
-
-        let context = pending.context.clone();
-        let step = pending.step;
-        let state = pending.state.clone();
-        self.active_edit_context
-            .store(pending.state.id, Ordering::Release);
-        let session: ITfEditSession =
-            edit_session::ResponseEdit::new(self, pending, generation, ticket).into();
-        let request = unsafe {
-            context.RequestEditSession(tid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)
-        };
-        if self.edit_ticket.load(Ordering::Acquire) != ticket
-            || self.generation.load(Ordering::Acquire) != generation
-        {
-            return Ok(());
-        }
-        match request {
-            Ok(hr) if hr.0 == TF_E_READONLY => {
-                self.reject_readonly_edit(&state)?;
-            }
-            Err(ref error) if error.code().0 == TF_E_READONLY => {
-                self.reject_readonly_edit(&state)?;
-            }
-            Err(error) => {
-                self.quarantine(&state, "edit.request_failed", error.code().0 as u32 as u64);
-                self.discard_context_edits(state.id)?;
-                self.edit_requested.store(false, Ordering::Release);
-                self.lock(&self.rpc)?.log(
-                    "error",
-                    format!(
-                        "RequestEditSession call failed step={} hr={error:?}",
-                        step.name()
-                    ),
-                );
-            }
-            Ok(hr) if hr.is_err() => {
-                self.quarantine(&state, "edit.session_failed", hr.0 as u32 as u64);
-                self.discard_context_edits(state.id)?;
-                self.edit_requested.store(false, Ordering::Release);
-                self.lock(&self.rpc)?.log(
-                    "error",
-                    format!(
-                        "edit session returned failure step={} hr={hr:?}",
-                        step.name()
-                    ),
-                );
-            }
-            Ok(_) => reservation.hand_off(),
+        let session: ITfEditSession = edit_session::HostEdit::new(self, work, owner).into();
+        let requested = unsafe { state.context.RequestEditSession(tid, &session, flags) };
+        if let Err(error) = requested.and_then(|result| result.ok()) {
+            report("edit-request", None, error);
         }
         Ok(())
     }
 
-    /// 在当前 TSF 编辑会话中建立组合范围并初始化预编辑状态。
-    ///
-    /// 通过上下文令牌确认响应仍属于当前会话后，使用 `ITfInsertAtSelection`
-    /// 查询插入位置，再由 `ITfContextComposition` 建立组合。后续文本更新或
-    /// 提交会排入独立编辑步骤，避免在同一宿主回调中混用旧响应。
-    pub(super) fn start_composition(
+    /// 在宿主批准的 edit session 回调中，将队列中的编辑操作写入文档。
+    pub(super) fn write(
         &self,
-        context: &ITfContext,
-        response: &KeyEventResponse,
+        state: &Arc<ContextState>,
         ec: TfEditCookie,
-        sink: &ITfCompositionSink,
-        session: &IUnknown,
+        owner: &IUnknown,
     ) -> Result<()> {
-        let state = self
-            .find_context(context)?
-            .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
-        if !state.matches(response.token.as_ref())? {
+        if !self.is_focused(state)? || self.leave_if_caret_moved(state, ec)? {
             return Ok(());
         }
+        let Some(edit) = self.lock(&self.session)?.edit() else {
+            return Ok(());
+        };
+        state.editing.store(true, Ordering::Release);
+        let written = self.apply(state, edit, ec, owner);
+        let _ = self.remember_caret(state, ec);
+        state.editing.store(false, Ordering::Release);
+        if let Err(error) = written {
+            // 写入中途失败时无法确定宿主实际接收了多少字符，放弃重试以免造成文本重复
+            report("edit-write", None, error);
+            self.leave(Uncommitted::Deleted)?;
+        }
+        Ok(())
+    }
 
-        let insert: ITfInsertAtSelection = context.cast()?;
-        let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, ptr::null(), 0)? };
-        let context_composition: ITfContextComposition = context.cast()?;
-        self.edit_mutated.store(true, Ordering::Release);
-        let composition = unsafe { context_composition.StartComposition(ec, &range, sink)? };
-        let previous = self.lock(&state.composition)?.replace(composition);
+    fn apply(
+        &self,
+        state: &Arc<ContextState>,
+        edit: Edit<String, Preedit>,
+        ec: TfEditCookie,
+        owner: &IUnknown,
+    ) -> Result<()> {
+        let has_composition = self.lock(&state.composition)?.is_some();
+        if !edit.text.is_empty() || (has_composition && edit.preedit.is_none()) {
+            self.commit(state, &edit.text, ec, owner)?;
+        }
+        if let Some(preedit) = edit.preedit {
+            self.show(state, &preedit, ec, owner)?;
+            // 此时若暂时无法获取文本几何，后续收到 TSF 布局变更通知时会再次查询
+            let _ = self.request_composition_layout(state);
+        }
+        Ok(())
+    }
+
+    /// 用 `text` 替换当前 composition 范围并结束本次 composition。
+    ///
+    /// 即使当前尚未处于 composition 中，也会先启动一个临时 composition 再写入并结束：
+    /// 部分通过 IMM32 兼容层接入的宿主（例如 WezTerm）仅将 composition 结束时的文本视为正常上屏内容，
+    /// 若直接插入文本，它们会将其误当作普通键盘按键处理。
+    fn commit(
+        &self,
+        state: &ContextState,
+        text: &str,
+        ec: TfEditCookie,
+        owner: &IUnknown,
+    ) -> Result<()> {
+        let active = self.composition(state, ec, owner)?;
+        // 提前清空本地 composition 引用，避免写入过程中宿主触发 OnCompositionTerminated 造成重复收尾
+        *self.lock(&state.composition)? = None;
         self.lock(&state.layout)?.clear_point_anchor();
-        *self.lock(&state.composition_content)? = CompositionContent::preedit(
-            response
-                .commit_text
-                .is_empty()
-                .then(|| response.raw_input.clone())
-                .flatten(),
-        );
-        state.composition_epoch.store(
-            response.token.as_ref().map_or(0, |t| t.connection_epoch),
-            Ordering::Release,
-        );
-        state.applied_layout_revision.store(0, Ordering::Release);
-        self.lock(&state.rpc)?.reset_layout();
-        drop(previous);
-        self.lock(&state.composition_text)?.clear();
-        *self.lock(&state.composition_cursor)? = 0;
-        self.set_selection(context, ec, &range, 0)?;
-
-        let next = if !response.commit_text.is_empty() {
-            EditStep::CommitComposition
-        } else {
-            EditStep::UpdateComposition
-        };
-        self.request_edit_session(context.clone(), response.clone(), next, session.clone())?;
+        let range = unsafe { active.GetRange()? };
+        self.clear_display_attribute_best_effort(&state.context, ec, &range);
+        set_range_text(&range, ec, text)?;
+        collapse_end(&range, ec)?;
+        set_selection(&state.context, ec, &range, 0)?;
+        // 宿主可能在写入期间已自行结束该 composition，此处忽略 EndComposition 的错误
+        let _ = unsafe { active.EndComposition(ec) };
         Ok(())
     }
 
-    /// 将引擎响应中的预编辑文本、光标和可选显示属性应用到现有组合。
-    ///
-    /// 只在上下文令牌有效且 TSF 组合仍存在时修改范围。显示属性与布局通知
-    /// 属于尽力处理；它们失败时不应回放或否定已经成功的文本编辑。
-    pub(super) fn update_composition(
+    /// 在宿主文档中显示 `preedit` 文本并设置显示属性和光标位置，必要时自动启动 composition。
+    fn show(
         &self,
-        context: &ITfContext,
-        response: &KeyEventResponse,
+        state: &ContextState,
+        preedit: &Preedit,
         ec: TfEditCookie,
-        _session: &IUnknown,
+        owner: &IUnknown,
     ) -> Result<()> {
-        let state = self
-            .find_context(context)?
-            .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
-        if !state.matches(response.token.as_ref())? {
-            return Ok(());
-        }
-
-        let active = self
-            .lock(&state.composition)?
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        let context = &state.context;
+        let active = self.composition(state, ec, owner)?;
         let range = unsafe { active.GetRange()? };
-        *self.lock(&state.composition_content)? =
-            CompositionContent::preedit(response.raw_input.clone());
-        self.set_range_text(&range, ec, &response.composition)?;
-        // Display attributes are optional.  Continue the edit session when
-        // the host does not expose a writable attribute property.
-        self.set_display_attribute_best_effort(context, ec, &range);
-        self.set_selection(context, ec, &range, response.composition_cursor as usize)?;
-        *self.lock(&state.composition_text)? = response.composition.clone();
-        *self.lock(&state.composition_cursor)? = response.composition_cursor as usize;
         state
-            .applied_layout_revision
-            .store(response.revision, Ordering::Release);
-        // Geometry failure must not fault or replay a successful text edit.
-        // Layout notifications can still supply the position later.
-        let _ = self.request_composition_layout(&state);
-        Ok(())
+            .shows_text
+            .store(!preedit.text.is_empty(), Ordering::Release);
+        set_range_text(&range, ec, &preedit.text)?;
+        self.set_display_attribute_best_effort(context, ec, &range);
+        set_selection(context, ec, &range, preedit.cursor_utf16)
     }
 
-    /// 在当前选择处插入非组合提交文本，并按响应要求继续建立组合。
-    ///
-    /// 插入由 TSF 编辑 Cookie 授权；插入后折叠范围到末尾并设置选择。若引擎
-    /// 同时要求继续组合，则排队新的组合启动步骤。
-    pub(super) fn insert_commit(
+    /// 获取当前活跃的 composition；若尚不存在，则在当前插入点新建一个。
+    fn composition(
         &self,
-        context: &ITfContext,
-        response: &KeyEventResponse,
+        state: &ContextState,
         ec: TfEditCookie,
-        session: &IUnknown,
-    ) -> Result<()> {
-        let state = self
-            .find_context(context)?
-            .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
-        if !state.matches(response.token.as_ref())? {
-            return Ok(());
+        owner: &IUnknown,
+    ) -> Result<ITfComposition> {
+        if let Some(active) = self.lock(&state.composition)?.clone() {
+            return Ok(active);
         }
-
-        let insert: ITfInsertAtSelection = context.cast()?;
-        let utf16: Vec<u16> = response.commit_text.encode_utf16().collect();
-        self.edit_mutated.store(true, Ordering::Release);
-        let range = unsafe {
-            insert.InsertTextAtSelection(
-                ec,
-                0,
-                utf16.as_ptr(),
-                utf16.len().try_into().unwrap_or(i32::MAX),
-            )?
-        };
-        self.collapse_end(&range, ec)?;
-        self.set_selection(context, ec, &range, 0)?;
-        if response.composing {
-            let mut response = response.clone();
-            response.commit_text.clear();
-            self.request_edit_session(
-                context.clone(),
-                response,
-                EditStep::StartComposition,
-                session.clone(),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// 将现有组合范围替换为提交文本，并排队结束组合步骤。
-    ///
-    /// 在清除显示属性、写入文本及调整选择前后反复核对令牌和组合对象，
-    /// 因为 `SetText` 等宿主调用可能触发终止回调并使当前代次失效。开始
-    /// 写入前先标记提交阶段，避免重入时恢复已经提交或状态不确定的原始输入。
-    pub(super) fn commit_composition(
-        &self,
-        context: &ITfContext,
-        response: &KeyEventResponse,
-        ec: TfEditCookie,
-        session: &IUnknown,
-    ) -> Result<()> {
-        let state = self
-            .find_context(context)?
-            .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
-        if !state.matches(response.token.as_ref())? {
-            return Ok(());
-        }
-
-        let active = self
-            .lock(&state.composition)?
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
-        let range = unsafe { active.GetRange()? };
-        self.clear_display_attribute_best_effort(context, ec, &range);
-        if !state.matches(response.token.as_ref())?
-            || self.lock(&state.composition)?.as_ref() != Some(&active)
-        {
-            return Ok(());
-        }
-        self.lock(&state.composition_content)?.begin_commit();
-        self.set_range_text(&range, ec, &response.commit_text)?;
-        // A host termination callback may already have taken this composition
-        // and invalidated its generation while SetText was executing.
-        if !state.matches(response.token.as_ref())?
-            || self.lock(&state.composition)?.as_ref() != Some(&active)
-        {
-            return Ok(());
-        }
-        self.lock(&state.composition_content)?.phase = CompositionPhase::Committed;
-        self.collapse_end(&range, ec)?;
-        self.set_selection(context, ec, &range, 0)?;
-        if !state.matches(response.token.as_ref())?
-            || self.lock(&state.composition)?.as_ref() != Some(&active)
-        {
-            return Ok(());
-        }
-        self.request_edit_session(
-            context.clone(),
-            response.clone(),
-            EditStep::EndComposition {
-                clear: false,
-                restart: response.composing,
-            },
-            session.clone(),
-        )?;
-        Ok(())
-    }
-
-    /// 结束当前 TSF 组合，可选清除范围，并按需排队后续组合。
-    ///
-    /// 先从上下文状态中取出组合，令重入的宿主回调无法再次操作同一组合；
-    /// 清理显示属性、文本及保存的宿主选择后调用 `EndComposition`。恢复选择
-    /// 只适用于仍保存的有效选择，重启则作为新的编辑请求处理。
-    pub(super) fn end_composition(
-        &self,
-        context: &ITfContext,
-        response: &KeyEventResponse,
-        ec: TfEditCookie,
-        clear: bool,
-        restart: bool,
-        session: &IUnknown,
-    ) -> Result<()> {
-        let state = self
-            .find_context(context)?
-            .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
-        if !state.matches(response.token.as_ref())? {
-            return Ok(());
-        }
-
-        let active = self.lock(&state.composition)?.take();
+        let insert: ITfInsertAtSelection = state.context.cast()?;
+        let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, ptr::null(), 0)? };
+        let compositions: ITfContextComposition = state.context.cast()?;
+        let sink: ITfCompositionSink = owner.cast()?;
+        let started = unsafe { compositions.StartComposition(ec, &range, &sink)? };
+        *self.lock(&state.composition)? = Some(started.clone());
         self.lock(&state.layout)?.clear_point_anchor();
-        let _ = self.lock(&state.composition_content)?.finish();
-        if let Some(active) = active {
-            let range = unsafe { active.GetRange()? };
-            self.clear_display_attribute_best_effort(context, ec, &range);
-            if clear {
-                self.set_range_text(&range, ec, "")?;
-            }
-            self.lock(&state.composition_text)?.clear();
-            *self.lock(&state.composition_cursor)? = 0;
-            self.edit_mutated.store(true, Ordering::Release);
-            let hr = unsafe { active.EndComposition(ec) };
-            if hr.is_err() {
-                return Err(Error::from_hresult(hr));
-            }
-            let saved = self.lock(&state.host_selection)?.take();
-            if let Some((range, style)) = saved {
-                self.restore_selection(context, ec, range, style)?;
-            }
-        }
-        if restart {
-            let mut response = response.clone();
-            response.commit_text.clear();
-            self.request_edit_session(
-                context.clone(),
-                response,
-                EditStep::StartComposition,
-                session.clone(),
-            )?;
+        Ok(started)
+    }
+
+    // ------------------------------------------------------------ 退出 composition
+
+    /// 退出当前上下文的输入状态，并将残留的 composition 放入待收尾队列。
+    ///
+    /// 实际的结束操作延迟到 [`Self::finish_leftovers`] 执行，因为部分调用方（如 `OnEndEdit`）无权直接请求新的 edit session。
+    pub(super) fn leave(&self, uncommitted: Uncommitted) -> Result<()> {
+        let text = self.lock(&self.session)?.leave();
+        let Some(state) = self.focused_state()? else {
+            return Ok(());
+        };
+        state.visit.fetch_add(1, Ordering::AcqRel);
+        self.lock(&state.layout)?.clear_point_anchor();
+        self.lock(&state.layout)?.cancel_indicator();
+        let composition = self.lock(&state.composition)?.take();
+        if let Some(composition) = composition {
+            let text = text.filter(|_| uncommitted == Uncommitted::Keep);
+            self.lock(&self.leftovers)?.push(Leftover {
+                state,
+                composition,
+                text,
+            });
+            self.wake();
         }
         Ok(())
     }
 
-    /// 在 TSF 授予的编辑 Cookie 下执行一个已排队步骤。
-    ///
-    /// `ApplyResponse` 会根据提交文本、组合状态及响应标志展开为具体步骤。
-    /// 断连步骤保留现有预编辑文本并结束 TSF 组合，不采纳候选、不删除宿主
-    /// 文本，也不恢复可能过期的选择。调用的 TSF 接口可能触发宿主回调，故
-    /// 具体操作仍须自行复查令牌与组合状态。
-    pub(super) fn apply_edit(&self, pending: PendingEdit, ec: TfEditCookie) -> Result<()> {
-        let PendingEdit {
-            state,
-            context,
-            response,
-            step,
-            session,
-        } = pending;
-        match step {
-            EditStep::FinishRawComposition => {
-                let result = self.finish_raw_composition(&state, ec, false);
-                state.finishing_raw.store(false, Ordering::Release);
-                result
-            }
-            EditStep::ApplyResponse => {
-                if !response::has_edit_payload(&response) {
-                    return Ok(());
-                }
-                let has_composition = self.lock(&state.composition)?.is_some();
-                let step = if !response.commit_text.is_empty() {
-                    if has_composition {
-                        EditStep::CommitComposition
-                    } else {
-                        EditStep::InsertCommit
-                    }
-                } else if !response.composing {
-                    EditStep::EndComposition {
-                        clear: true,
-                        restart: false,
-                    }
-                } else if has_composition {
-                    EditStep::UpdateComposition
-                } else {
-                    EditStep::StartComposition
-                };
-                self.apply_edit(
-                    PendingEdit {
-                        state,
-                        context,
-                        response,
-                        step,
-                        session,
-                    },
-                    ec,
-                )
-            }
-            EditStep::StartComposition => {
-                let sink: ITfCompositionSink = session.cast()?;
-                self.start_composition(&context, &response, ec, &sink, &session)
-            }
-            EditStep::UpdateComposition => {
-                self.update_composition(&context, &response, ec, &session)
-            }
-            EditStep::CommitComposition => {
-                self.commit_composition(&context, &response, ec, &session)
-            }
-            EditStep::InsertCommit => self.insert_commit(&context, &response, ec, &session),
-            EditStep::DisconnectComposition => {
-                struct Reset<'a>(&'a AtomicBool);
-                impl Drop for Reset<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _reset = Reset(&state.disconnect_requested);
-                // Preserve preedit as plain text, without committing a candidate,
-                // deleting host text, or restoring an obsolete selection.
-                let active = self.lock(&state.composition)?.clone();
-                if let Some(active) = active {
-                    let range = unsafe { active.GetRange()? };
-                    let owned = self.lock(&state.composition)?.take();
-                    self.lock(&state.layout)?.clear_point_anchor();
-                    let _ = self.lock(&state.composition_content)?.finish();
-                    drop(owned);
-                    self.clear_display_attribute_best_effort(&context, ec, &range);
-                    self.edit_mutated.store(true, Ordering::Release);
-                    unsafe {
-                        active.EndComposition(ec).ok()?;
-                    }
-                }
-                self.lock(&state.composition_text)?.clear();
-                *self.lock(&state.composition_cursor)? = 0;
-                let saved = self.lock(&state.host_selection)?.take();
-                drop(saved);
-                state.composition_epoch.store(0, Ordering::Release);
-                Ok(())
-            }
-            EditStep::EndComposition { clear, restart } => {
-                self.end_composition(&context, &response, ec, clear, restart, &session)?;
-                if response.open_emoji_panel {
-                    if let Some(window) = self.lock(&self.update_window)?.as_ref() {
-                        window.open_emoji_after_edit();
-                    }
-                }
-                Ok(())
-            }
+    /// 为所有已退出但尚未结束的残留 composition 请求异步读写 edit session 进行收尾。
+    pub(super) fn finish_leftovers(&self, owner: &IUnknown) -> Result<()> {
+        let leftovers = std::mem::take(&mut *self.lock(&self.leftovers)?);
+        for leftover in leftovers {
+            let state = leftover.state.clone();
+            let work = edit_session::Work::Finish(leftover);
+            self.run_edit(&state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)?;
         }
+        Ok(())
+    }
+
+    /// 在 edit session 中收尾一个残留的 composition，同时尽量保持用户当前的选区不变。
+    pub(super) fn finish(
+        &self,
+        leftover: Leftover,
+        ec: TfEditCookie,
+        ended_by_host: bool,
+    ) -> Result<()> {
+        let Leftover {
+            state,
+            composition,
+            text,
+        } = leftover;
+        let range = unsafe { composition.GetRange()? };
+        let selection = selection(&state.context, ec);
+        self.clear_display_attribute_best_effort(&state.context, ec, &range);
+        if let Some(text) = text
+            && !is_deleted_by_host(&state, &range, ec)?
+        {
+            set_range_text(&range, ec, &text)?;
+        }
+        if !ended_by_host {
+            let _ = unsafe { composition.EndComposition(ec) };
+        }
+        if let Ok(Some((range, style))) = selection {
+            restore_selection(&state.context, ec, range, style)?;
+        }
+        Ok(())
+    }
+
+    /// 记录当前插入点位置，并返回它相较于上次记录是否发生了位移；若此前尚无记录，同样返回 `true`。
+    ///
+    /// 利用正向 gravity（`TF_GRAVITY_FORWARD`），宿主在原插入点处追加文字（例如执行先前放行的 Enter）时，
+    /// 旧标记会随插入文本向后移动，因此不会被误判为用户移动了光标。
+    pub(super) fn remember_caret(&self, state: &ContextState, ec: TfEditCookie) -> Result<bool> {
+        let Some((caret, _)) = selection(&state.context, ec)? else {
+            return Ok(false);
+        };
+        unsafe {
+            caret.SetGravity(
+                ec,
+                bindings::TF_GRAVITY_FORWARD,
+                bindings::TF_GRAVITY_FORWARD,
+            )
+        }
+        .ok()?;
+        let previous = self.lock(&state.caret)?.replace(caret.clone());
+        match previous {
+            Some(previous) => {
+                Ok(is_outside(&caret, &previous, ec)? || is_outside(&previous, &caret, ec)?)
+            }
+            None => Ok(true),
+        }
+    }
+
+    /// 若检测到用户已将选区或光标移出当前 composition 范围，则先退出该 composition 并返回 `true`。
+    fn leave_if_caret_moved(&self, state: &Arc<ContextState>, ec: TfEditCookie) -> Result<bool> {
+        let Some(active) = self.lock(&state.composition)?.clone() else {
+            return Ok(false);
+        };
+        let range = unsafe { active.GetRange()? };
+        let moved = matches!(
+            selection(&state.context, ec),
+            Ok(Some((selected, _))) if is_outside(&selected, &range, ec)?
+        );
+        if moved {
+            self.leave(Uncommitted::Keep)?;
+        }
+        Ok(moved)
     }
 }
 
-#[cfg(test)]
-mod content_tests {
-    use super::{CompositionContent, CompositionPhase};
+/// 判断 composition 范围是否已被宿主删除：仅当此前确实在文档内写入过 preedit 文本、而当前范围变空时才视作被删除；
+/// 使用外部候选窗显示 preedit 时，文档内的 composition 范围原本就是空的。
+pub(super) fn is_deleted_by_host(
+    state: &ContextState,
+    range: &ITfRange,
+    ec: TfEditCookie,
+) -> Result<bool> {
+    let is_empty = unsafe { range.IsEmpty(ec)? }.as_bool();
+    Ok(is_empty && state.shows_text.load(Ordering::Acquire))
+}
 
-    #[test]
-    fn termination_preserves_inflight_and_completed_commits() {
-        for completed in [false, true] {
-            let mut content = CompositionContent::preedit(Some("nihao".into()));
-            content.begin_commit();
-            if completed {
-                content.phase = CompositionPhase::Committed;
-            }
-            // Both host termination and the click-outside task use finish().
-            assert_eq!(content.finish(), None);
-            assert_eq!(content.finish(), None);
-        }
-    }
-
-    #[test]
-    fn new_preedit_after_commit_has_its_own_raw_input() {
-        let mut content = CompositionContent::preedit(Some("nihao".into()));
-        assert_eq!(content.finish().as_deref(), Some("nihao"));
-        content = CompositionContent::preedit(Some("ni".into()));
-        content.begin_commit();
-        content.phase = CompositionPhase::Committed;
-        assert_eq!(content.finish(), None);
-        content = CompositionContent::preedit(Some("hao".into()));
-        assert_eq!(content.finish().as_deref(), Some("hao"));
-        // Older servers without raw_input must not synthesize any text.
-        assert_eq!(CompositionContent::preedit(None).finish(), None);
-    }
+pub(super) fn is_outside(selected: &ITfRange, range: &ITfRange, ec: TfEditCookie) -> Result<bool> {
+    let before = unsafe { selected.CompareStart(ec, range, TF_ANCHOR_START)? } < 0;
+    let after = unsafe { selected.CompareEnd(ec, range, TF_ANCHOR_END)? } > 0;
+    Ok(before || after)
 }

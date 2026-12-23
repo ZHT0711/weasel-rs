@@ -28,7 +28,7 @@ thread_local! {
 }
 
 #[derive(Clone)]
-/// 可跨线程格式化的单条故障或隔离事件；调用点由 `track_caller` 捕获。
+/// 可跨线程格式化的单条故障事件；调用点由 `track_caller` 捕获。
 struct Event {
     /// 事件发生时间及线程，用于关联异步报告中的故障上下文。
     time: SystemTime,
@@ -58,15 +58,15 @@ impl std::fmt::Debug for Event {
 struct Recorder {
     /// 当前 TIP 实例编号，用于报告区分与槽位选择。
     id: usize,
-    /// 仅保留首个实例故障；诊断和隔离事件不会覆盖它。
+    /// 仅保留首个实例故障；诊断事件不会覆盖它。
     first_fault: Mutex<Option<Event>>,
-    /// 首故障报告成功写入后的标记，不代表人工导出或隔离报告。
+    /// 首故障报告成功写入后的标记，不代表人工导出。
     saved: Arc<AtomicBool>,
 }
 
 /// TIP 实例的故障门闩、窗口维护目标及报告重试状态。
 ///
-/// 故障标记为单向状态；实例故障会抑制后续服务操作，独立的隔离报告则不会改变该状态。
+/// 故障标记为单向状态；实例故障会抑制后续服务操作。
 pub(crate) struct FaultState {
     /// 实例级单向故障门闩；置位后服务操作应拒绝继续执行。
     flag: AtomicBool,
@@ -158,24 +158,9 @@ impl FaultState {
             .ok()
             .and_then(|v| v.clone())
         {
-            self.recorder.save(Some(first), None, None);
+            self.recorder.save(Some(first), None);
         }
         self.request_maintenance();
-    }
-
-    /// 记录某个编辑上下文被隔离的原因，不设置实例故障门闩或首故障记录。
-    #[track_caller]
-    pub(crate) fn report_quarantine(&self, context_id: u64, reason: &'static str, code: u64) {
-        let cause = Event {
-            time: SystemTime::now(),
-            thread: std::thread::current().id(),
-            site: Location::caller(),
-            kind: reason,
-            value: code,
-        };
-        if !cfg!(test) {
-            self.recorder.save(None, None, Some((context_id, cause)));
-        }
     }
 }
 
@@ -184,7 +169,7 @@ impl Recorder {
     ///
     /// 线程数、同时写入数和对话框数均受限；所有争用都以跳过本次操作处理，不能阻塞宿主
     /// 回调。线程持有模块租约，句柄由全局列表保留至 `is_finished`，且不会在回调中 join。
-    fn save(&self, fault: Option<Event>, dialog: Option<bool>, quarantine: Option<(u64, Event)>) {
+    fn save(&self, fault: Option<Event>, dialog: Option<bool>) {
         let Ok(mut threads) = THREADS.try_lock() else {
             return;
         };
@@ -222,11 +207,7 @@ impl Recorder {
         let lease = crate::module::ModuleLease::new();
         let id = self.id;
         let report_saved = self.saved.clone();
-        // Keep quarantine reports separate from first-fault and manual reports.
-        let slot = quarantine.as_ref().map_or_else(
-            || id % 4 * 2 + usize::from(dialog.is_some()),
-            |(context, _)| 8 + (*context % 32) as usize,
-        );
+        let slot = id % 4 * 2 + usize::from(dialog.is_some());
         let fault = fault.or_else(|| self.first_fault.try_lock().ok().and_then(|v| v.clone()));
         let thread = std::thread::Builder::new()
             .name("weasel-tip-diagnostic".into())
@@ -240,20 +221,13 @@ impl Recorder {
                         return;
                     }
                     let mut summary = format!("{about}\n\nTIP 实例：{id}\n首次故障：{fault:?}\n");
-                    let mut report = format!(
+                    let report = format!(
                         "weasel-tip {} arch={} pid={} instance={}\nfirst_fault={fault:?}\n",
                         env!("CARGO_PKG_VERSION"),
                         std::env::consts::ARCH,
                         std::process::id(),
                         id
                     );
-                    if let Some((context, cause)) = &quarantine {
-                        use std::fmt::Write;
-                        let _ = writeln!(
-                            report,
-                            "quarantine_context={context}\nquarantine_cause={cause:?}"
-                        );
-                    }
                     let mut roots = Vec::new();
                     if let Some(root) = std::env::var_os("LOCALAPPDATA") {
                         roots.push(std::path::PathBuf::from(root));
@@ -265,7 +239,7 @@ impl Recorder {
                         if write_report(&dir, slot, report.as_bytes()).is_ok() {
                             saved =
                                 Some(dir.join(format!("tip-{}-{slot}.log", std::process::id())));
-                            if dialog.is_none() && quarantine.is_none() {
+                            if dialog.is_none() {
                                 report_saved.store(true, Ordering::Release);
                             }
                             break;
@@ -333,7 +307,7 @@ fn write_report(dir: &std::path::Path, id: usize, report: &[u8]) -> std::io::Res
 pub(crate) fn show_dialog(diagnostics: bool) {
     let _ = CURRENT.try_with(|current| {
         if let Some(recorder) = current.borrow().upgrade() {
-            recorder.save(None, Some(diagnostics), None);
+            recorder.save(None, Some(diagnostics));
         }
     });
 }
@@ -341,27 +315,6 @@ pub(crate) fn show_dialog(diagnostics: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quarantine_does_not_mark_or_suppress_instance_fault() {
-        let fault = FaultState::new(false);
-        fault.report_quarantine(7, "edit.request_failed", 0x80004005);
-        assert!(!fault.load(Ordering::Acquire));
-        assert!(!fault.recorder.saved.load(Ordering::Acquire));
-        assert!(fault.recorder.first_fault.lock().unwrap().is_none());
-        fault.mark("edit.write_uncertain", 1);
-        assert_eq!(
-            fault
-                .recorder
-                .first_fault
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .kind,
-            "edit.write_uncertain"
-        );
-    }
 
     #[test]
     fn injected_faults_stay_in_memory_and_preserve_first_cause() {

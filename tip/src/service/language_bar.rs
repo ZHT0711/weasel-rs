@@ -6,7 +6,7 @@ use super::*;
 use crate::bindings::*;
 use crate::icons::taskbar_is_light;
 use std::sync::Weak;
-use weasel_common::message::{ContextAction, ContextCommand};
+use weasel_common::input::Mode;
 use windows_core::{ComObject, HRESULT};
 use windows_strings::{BSTR, HSTRING, PCWSTR, w};
 
@@ -333,7 +333,7 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
 impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     /// 右键打开命令菜单；左键对允许 Rime 处理的存活焦点上下文异步发出模式切换。
     ///
-    /// 该方法处于 TSF/COM 调用边界，绝不等待 RPC 响应；锁采用 `try_lock`，锁冲突以
+    /// 该方法处于 TSF/COM 调用边界，绝不等待 Server 答复；锁采用 `try_lock`，锁冲突以
     /// HRESULT 错误返回。宿主禁用、暂停态、失效上下文均禁止切换。
     fn OnClick(&self, click: TfLBIClick, point: &POINT, _area: *const RECT) -> Result<()> {
         boundary::guard(None, || {
@@ -360,29 +360,17 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
             if !target.alive.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let override_bypass = self.bypass_rime.load(Ordering::Acquire);
-            if override_bypass && !self.mode_known.load(Ordering::Acquire) {
+            if !self.mode_known.load(Ordering::Acquire) {
                 return Ok(());
             }
-            // 显示的英文可能只是局部直通，不能盲目翻转底层已经开启的中文模式。
-            let set_chinese = override_bypass && !self.ascii.load(Ordering::Acquire);
-            let command = ContextCommand {
-                token: Some(target.token()?),
-                action: if set_chinese {
-                    ContextAction::SetAscii
-                } else {
-                    ContextAction::ToggleAscii
-                } as i32,
-                ascii_mode: set_chinese.then_some(false),
-            };
-            // Never wait for a pipe response from a language-bar COM callback.
-            let rpc = target
-                .rpc
+            let override_bypass = self.bypass_rime.load(Ordering::Acquire);
+            // 显示的英文可能只是局部直通，不能盲目翻转底层已经开启的中文模式
+            let shows_ascii = override_bypass || self.ascii.load(Ordering::Acquire);
+            target
+                .session
                 .try_lock()
-                .map_err(|_| Error::from_hresult(E_FAIL))?;
-            if rpc.context_command(command).is_err() {
-                return Err(Error::from_hresult(E_FAIL));
-            }
+                .map_err(|_| Error::from_hresult(E_FAIL))?
+                .set_mode(Mode::from_ascii(!shows_ascii));
             if override_bypass {
                 target.secure_user_override.store(true, Ordering::Release);
             }
@@ -739,7 +727,6 @@ mod tests {
 impl TextService {
     /// 同步语言栏展示状态；展示或刷新失败只记日志，不影响宿主文本输入。
     ///
-    /// 输入模式仅采用与当前 RPC 连接纪元一致且非零的缓存值，防止重连前的旧状态闪现。
     pub(super) fn refresh_language_bar(&self) -> Result<()> {
         let bar = self.lock(&self.language_bar)?.clone();
         let Some(bar) = bar else {
@@ -748,48 +735,29 @@ impl TextService {
         if self.faulted.load(Ordering::Acquire) {
             return bar.suspend();
         }
-        let focus = *self.lock(&self.focused_context)?;
-        let state = self
-            .lock(&self.contexts)?
-            .iter()
-            .find(|s| Some(s.id) == focus)
-            .cloned();
-        let (ascii, connection_failed) = match &state {
-            Some(state) => {
-                let rpc = self.lock(&state.rpc)?;
-                let epoch = rpc.connection_epoch();
-                let failed = rpc.connection_failed();
-                drop(rpc);
-                let ascii = self
-                    .lock(&state.input_mode)?
-                    .filter(|(e, _)| *e == epoch && epoch != 0)
-                    .map(|(_, ascii)| ascii);
-                (ascii, failed)
-            }
-            None => (None, false),
+        let state = self.focused_state()?;
+        let (mode, unavailable) = {
+            let session = self.lock(&self.session)?;
+            (session.mode(), session.is_unavailable())
         };
-        // Presentation failures must not disable typing in the host.
-        let suspended = state
-            .as_ref()
-            .is_some_and(|state| state.suspended.load(Ordering::Acquire));
         let bypass_rime = match &state {
             Some(state) => self.should_bypass_secure_field(state),
             None => Ok(false),
         };
+        // 语言栏刷新失败只记录诊断日志，不应影响正常输入
         if let Err(error) = bypass_rime.and_then(|bypass_rime| {
             bar.update(
                 state.as_ref(),
-                ascii,
-                connection_failed,
-                suspended,
+                mode.map(Mode::is_ascii),
+                unavailable,
+                false,
                 bypass_rime,
                 state
                     .as_ref()
                     .is_some_and(|state| self.can_override_secure_field(state)),
             )
         }) {
-            self.lock(&self.rpc)?
-                .log("warn", format!("language bar update failed: {error}"));
+            crate::rpc_diagnostics::report("language-bar", None, error);
         }
         Ok(())
     }

@@ -1,0 +1,537 @@
+//! 使用真实的 Windows TSF 与 Named Pipe 进行端到端测试，验证 TIP 向宿主写入文本及同步生命周期的行为；
+//! 按键状态机规则另由 `ipc-core` 的测试覆盖。
+
+mod host;
+mod server;
+
+use std::time::{Duration, Instant};
+
+use weasel_ipc_core::keyboard::{GIVE_UP, INSPECT_INTERVAL, WAIT};
+
+use weasel_common::{comrt::ComApartment, input::Mode};
+use windows_core::{ComObject, GUID, IUnknown, Interface};
+
+use self::{
+    host::{Editing, TextStore},
+    server::Server,
+};
+use super::TextService;
+use crate::{
+    bindings::*,
+    keyboard::system::{self, Sent},
+    session::test_pipe,
+};
+
+const CLSID_TF_THREAD_MGR: GUID = GUID::from_u128(0x529a9e6b_6587_4f23_ab9e_9c7d683e3c50);
+
+/// 仅在当前测试进程内标识该 TIP 实例的临时 CLSID，不对应系统中已注册的输入法。
+const CLSID_TIP: GUID = GUID::from_u128(0x3d1f6c52_8b0e_4a7e_9c43_5e2a7b90d164);
+
+const SPACE: u16 = VK_SPACE as u16;
+const ENTER: u16 = VK_RETURN as u16;
+const F4: u16 = VK_F4 as u16;
+
+/// 端到端测试等待条件成立的上限超时时间，远大于正常处理耗时。
+const PATIENCE: Duration = INSPECT_INTERVAL.saturating_mul(3);
+
+struct Document {
+    store: ComObject<TextStore>,
+    manager: ITfDocumentMgr,
+    context: ITfContext,
+}
+
+struct Desk {
+    service: ComObject<TextService>,
+    server: Server,
+    documents: Vec<Document>,
+    focused: usize,
+    keys: ITfKeyEventSink,
+    processor: ITfTextInputProcessor,
+    thread_mgr: ITfThreadMgr,
+    _apartment: ComApartment,
+}
+
+impl Desk {
+    fn new() -> Self {
+        Self::with_server(Server::start())
+    }
+
+    fn with_server(server: Server) -> Self {
+        let apartment = ComApartment::initialize_sta().unwrap();
+        test_pipe::set(server.pipe_name.clone());
+
+        let thread_mgr: ITfThreadMgr =
+            unsafe { CoCreateInstance(&CLSID_TF_THREAD_MGR, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let client = unsafe { thread_mgr.Activate() }.unwrap();
+        let documents = (0..2).map(|_| document(&thread_mgr, client)).collect();
+        let service = ComObject::new(TextService::new());
+        let desk = Self {
+            service: service.clone(),
+            server,
+            documents,
+            focused: 0,
+            keys: service.to_interface(),
+            processor: service.to_interface(),
+            thread_mgr,
+            _apartment: apartment,
+        };
+        desk.focus_document();
+        let clients: ITfClientId = desk.thread_mgr.cast().unwrap();
+        let tip = unsafe { clients.GetClientId(&CLSID_TIP) }.unwrap();
+        unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.unwrap();
+        desk.wait_for("会话", || {
+            service.session.try_lock().unwrap().mode().is_some()
+        });
+        desk
+    }
+
+    fn focus(&mut self, document: usize) {
+        self.focused = document;
+        self.focus_document();
+        self.pump();
+    }
+
+    fn focus_document(&self) {
+        let manager = &self.documents[self.focused].manager;
+        unsafe { self.thread_mgr.SetFocus(manager) }.unwrap();
+    }
+
+    fn store(&self) -> &TextStore {
+        &self.documents[self.focused].store
+    }
+
+    fn text(&self, document: usize) -> String {
+        self.documents[document].store.text()
+    }
+
+    fn has_text_to_write(&self) -> bool {
+        self.service.session.try_lock().unwrap().needs_edit()
+    }
+
+    fn is_composing(&self) -> bool {
+        self.is_composing_in(self.focused)
+    }
+
+    fn is_composing_in(&self, document: usize) -> bool {
+        let context: ITfContextComposition = self.documents[document].context.cast().unwrap();
+        let compositions = unsafe { context.EnumCompositions() }.unwrap();
+        let mut composition = None;
+        let mut fetched = 0;
+        let _ = unsafe { compositions.Next(1, &mut composition, &mut fetched) };
+        fetched == 1
+    }
+
+    // ------------------------------------------------------------ 用户
+
+    fn type_keys(&self, keys: &str) {
+        for key in keys.chars() {
+            self.press(match key {
+                ' ' => SPACE,
+                '\n' => ENTER,
+                letter => letter.to_ascii_uppercase() as u16,
+            });
+        }
+    }
+
+    /// 模拟一次完整的按键按下与抬起，并驱动消息循环处理由此产生的窗口消息和补发按键。
+    fn press(&self, virtual_key: u16) {
+        for released in [false, true] {
+            self.key_event(virtual_key, released, 0);
+        }
+        self.pump();
+    }
+
+    /// 模拟系统的 TSF 按键派发流程：先调用 `OnTestKey*` 询问 TIP，仅当 TIP 不拦截时才交给宿主默认处理。
+    fn key_event(&self, virtual_key: u16, released: bool, extra_info: usize) {
+        const EXTENDED_INFO: LPARAM = LPARAM(0);
+        unsafe { SetMessageExtraInfo(LPARAM(extra_info as isize)) };
+        let context = &self.documents[self.focused].context;
+        let wparam = WPARAM(virtual_key.into());
+        let eaten = unsafe {
+            if released {
+                self.keys.OnTestKeyUp(context, wparam, EXTENDED_INFO)
+            } else {
+                self.keys.OnTestKeyDown(context, wparam, EXTENDED_INFO)
+            }
+        };
+        if eaten.unwrap().as_bool() {
+            let eaten = unsafe {
+                if released {
+                    self.keys.OnKeyUp(context, wparam, EXTENDED_INFO)
+                } else {
+                    self.keys.OnKeyDown(context, wparam, EXTENDED_INFO)
+                }
+            };
+            assert!(eaten.unwrap().as_bool());
+        } else if !released {
+            let text = match virtual_key {
+                ENTER => "\n".to_owned(),
+                key => char::from(key as u8).to_ascii_lowercase().to_string(),
+            };
+            self.store().type_natively(&text);
+        }
+        unsafe { SetMessageExtraInfo(LPARAM(0)) };
+    }
+
+    // ------------------------------------------------------------ 系统
+
+    fn pump(&self) {
+        loop {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE as u32) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            let sent = system::take_sent();
+            if sent.is_empty() {
+                return;
+            }
+            for Sent {
+                virtual_key,
+                released,
+                extra_info,
+            } in sent
+            {
+                self.key_event(virtual_key, released, extra_info);
+            }
+        }
+    }
+
+    #[track_caller]
+    fn wait_for(&self, expected: &str, is_reached: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !is_reached() {
+            assert!(start.elapsed() < PATIENCE, "没有等到：{expected}");
+            std::thread::sleep(Duration::from_millis(1));
+            self.pump();
+        }
+    }
+
+    #[track_caller]
+    fn wait_for_text(&self, document: usize, expected: &str) {
+        let start = Instant::now();
+        while self.text(document) != expected {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "应为 {expected:?}，实为 {:?}",
+                self.text(document)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            self.pump();
+        }
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = unsafe { self.processor.Deactivate() };
+        let _ = unsafe { self.thread_mgr.Deactivate() };
+    }
+}
+
+fn document(thread_mgr: &ITfThreadMgr, client: TfClientId) -> Document {
+    let store = TextStore::new();
+    let manager = unsafe { thread_mgr.CreateDocumentMgr() }.unwrap();
+    let mut context = None;
+    let mut cookie = TfEditCookie::default();
+    let unknown: IUnknown = store.to_interface();
+    unsafe { manager.CreateContext(client, 0, &unknown, &mut context, &mut cookie) }.unwrap();
+    let context = context.unwrap();
+    unsafe { manager.Push(&context) }.unwrap();
+    Document {
+        store,
+        manager,
+        context,
+    }
+}
+
+#[test]
+fn composes_and_commits() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    assert!(desk.is_composing());
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NI");
+    assert!(!desk.is_composing());
+    desk.type_keys("hao \n");
+    desk.wait_for_text(0, "NIHAO\n");
+}
+
+#[test]
+fn a_key_after_text_waits_until_the_host_accepts_the_text() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni \n");
+    assert_eq!(desk.text(0), "");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(0, "NI\n");
+}
+
+#[test]
+fn a_key_handled_by_the_engine_does_not_reach_the_host() {
+    const TIMES: usize = 10;
+    let desk = Desk::new();
+    for _ in 0..TIMES {
+        desk.press(F4);
+    }
+    // 引擎偶尔可能未能在同步等待窗口内及时返回，此时按键会按规约放行给宿主
+    assert!(desk.text(0).len() < TIMES / 2);
+}
+
+#[test]
+fn text_is_always_written_inside_a_composition() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(0, "NI");
+    assert_eq!(desk.store().text_before_composition().as_deref(), Some(""));
+}
+
+#[test]
+fn moving_the_caret_leaves_the_code_where_it_was() {
+    let desk = Desk::new();
+    desk.type_keys("ni ");
+    desk.wait_for_text(0, "NI");
+    desk.type_keys("hao");
+    desk.wait_for_text(0, "NIhao");
+    desk.store().move_caret(0);
+    desk.wait_for("结束组字", || !desk.is_composing());
+    assert_eq!(desk.text(0), "NIhao");
+    desk.type_keys("a ");
+    desk.wait_for_text(0, "ANIhao");
+}
+
+/// 对应协议规约中的 `MoveCaret`：尚未开始 composition 时移动光标，排队中未写入的内容不能被写到新光标处。
+#[test]
+fn moving_the_caret_drops_text_not_yet_written() {
+    let desk = Desk::new();
+    desk.type_keys("ab ");
+    desk.wait_for_text(0, "AB");
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.store().move_caret(0);
+    desk.store().set_editing(Editing::Allowed);
+    desk.pump();
+    desk.type_keys("a ");
+    desk.wait_for_text(0, "AAB");
+}
+
+/// 宿主可能延迟执行先前放行的 Enter，这类由宿主自身插入文本引起的光标推进不应被误判为用户主动移动光标。
+#[test]
+fn text_typed_by_the_host_does_not_drop_later_keys() {
+    let desk = Desk::new();
+    desk.type_keys("ab ");
+    desk.wait_for_text(0, "AB");
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.store().type_natively("\n");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(0, "AB\nNI");
+}
+
+/// 与上一用例相同，验证输入框获得焦点后的首次原生输入也不会误丢弃后续按键结果。
+#[test]
+fn the_first_text_typed_by_the_host_does_not_drop_later_keys() {
+    let mut desk = Desk::new();
+    desk.focus(1);
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.store().type_natively("\n");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(1, "\nNI");
+}
+
+/// 验证宿主初始拒绝读取光标位置时，TIP 会在后续按键前重新读取，避免把宿主的原生输入误判为光标移动。
+#[test]
+fn a_refused_caret_is_read_before_the_next_key() {
+    let mut desk = Desk::new();
+    desk.documents[1].store.set_editing(Editing::Refused);
+    desk.focus(1);
+    desk.key_event(VK_SHIFT as u16, true, 0);
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.store().type_natively("\n");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(1, "\nNI");
+}
+
+/// 验证通过语言栏等非按键入口触发的模式切换请求，即使后续没有任何键盘输入也能按时触发超时处理。
+#[test]
+fn a_mode_change_outside_any_callback_still_expires() {
+    let desk = Desk::new();
+    desk.server.set_hangs(true);
+    desk.service
+        .session
+        .try_lock()
+        .unwrap()
+        .set_mode(Mode::Ascii);
+    let is_overdue = || desk.service.session.try_lock().unwrap().is_overdue();
+    assert!(!is_overdue());
+    std::thread::sleep(GIVE_UP);
+    assert!(is_overdue());
+    desk.wait_for("处理到期的等待", || !is_overdue());
+}
+
+/// 对应协议规约中的 `Stabilizes`：即使后续没有任何键盘输入，失效连接也会通过定时器自动检测并重连。
+#[test]
+fn a_forgotten_connection_is_replaced_without_any_key() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.wait_for("报告位置", || desk.server.located() == 1);
+    desk.service.session.try_lock().unwrap().forget_connection();
+    desk.wait_for("重新连接", || desk.server.located() == 2);
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NI");
+}
+
+#[test]
+fn a_composition_lost_by_the_server_is_cleared_without_any_key() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.server.forget_composition();
+    desk.wait_for("结束组字", || !desk.is_composing());
+    desk.wait_for_text(0, "");
+    desk.wait_for("恢复", || {
+        desk.type_keys("\nhao ");
+        desk.text(0).ends_with("HAO")
+    });
+}
+
+#[test]
+fn switching_documents_gains_the_focus_again() {
+    let mut desk = Desk::new();
+    desk.wait_for("得到焦点", || desk.server.focus_gains() == 1);
+    desk.focus(1);
+    desk.type_keys("n");
+    desk.wait_for("再次得到焦点", || desk.server.focus_gains() == 2);
+}
+
+/// 验证补发控制键时若用户正按住 Alt，TIP 会放弃补发以避免意外触发类似 Alt+F4 的组合快捷键。
+#[test]
+fn a_replayed_key_never_becomes_a_shortcut() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni \n");
+    system::hold(Some(VK_MENU));
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(0, "NI");
+    desk.wait_for("处理完 Enter", || {
+        desk.service.session.try_lock().unwrap().is_settled()
+    });
+    system::hold(None);
+    desk.type_keys("a ");
+    desk.wait_for_text(0, "NIA");
+}
+
+#[test]
+fn a_refused_session_is_requested_again() {
+    let server = Server::start();
+    server.refuse(2);
+    let desk = Desk::with_server(server);
+    desk.type_keys("ni ");
+    desk.wait_for_text(0, "NI");
+}
+
+/// 断线重连后 Server 不知道候选窗锚点坐标，即使此时用户不再继续按键，TIP 也应主动重新上报位置。
+#[test]
+fn the_position_is_reported_again_after_reconnecting() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for("报告位置", || desk.server.located() > 0);
+    let before = desk.server.located();
+    desk.server.drop_connection();
+    desk.wait_for("重连后报告位置", || desk.server.located() > before);
+    assert!(desk.is_composing());
+}
+
+#[test]
+fn text_never_reaches_another_document() {
+    for editing in [Editing::Allowed, Editing::Postponed] {
+        let mut desk = Desk::new();
+        desk.type_keys("ni");
+        desk.wait_for_text(0, "ni");
+        desk.store().set_editing(editing);
+        desk.type_keys("hao");
+        desk.focus(1);
+        desk.type_keys("a ");
+        desk.wait_for_text(1, "A");
+        desk.documents[0].store.set_editing(Editing::Allowed);
+        desk.wait_for("结束组字", || !desk.is_composing_in(0));
+        // 切换焦点时，尚未拿到引擎结果的按键会被丢弃，已经显示在原文档中的 preedit 文本应保留
+        let left = desk.text(0);
+        assert!(left.starts_with("ni") && "nihao".starts_with(&left));
+        assert_eq!(desk.text(1), "A");
+    }
+}
+
+#[test]
+fn a_late_approval_from_the_previous_document_writes_nothing() {
+    let mut desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.focus(1);
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("a ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    desk.documents[0].store.set_editing(Editing::Allowed);
+    assert_eq!(desk.text(0), "");
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for_text(1, "A");
+    assert_eq!(desk.text(0), "");
+}
+
+#[test]
+fn a_hung_server_blocks_the_host_only_briefly() {
+    for floods in [false, true] {
+        check_hung_server(floods);
+    }
+}
+
+fn check_hung_server(floods: bool) {
+    /// 除协议规定的 `WAIT` 等待上限外，额外预留测试环境的调度开销。
+    const LIMIT: Duration = WAIT.saturating_add(Duration::from_millis(200));
+    let desk = Desk::new();
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    desk.server.set_floods(floods);
+    desk.server.set_hangs(true);
+    for key in "ihao".chars() {
+        let start = Instant::now();
+        desk.type_keys(&key.to_string());
+        assert!(start.elapsed() < LIMIT);
+    }
+    // 超时放弃后，已输入的 preedit 原始文本应保留在原位，后续按键直接交由宿主处理
+    desk.wait_for_text(0, "nihao");
+    desk.wait_for("结束组字", || !desk.is_composing());
+    desk.type_keys("\nab");
+    desk.wait_for_text(0, "nihao\nab");
+
+    // 洪水消息场景下管道中积压的无关帧需要较长时间按限流节奏消化，此处不再等待后续恢复
+    if floods {
+        return;
+    }
+    desk.server.set_hangs(false);
+    desk.wait_for("恢复", || {
+        desk.type_keys("\nc");
+        desk.is_composing()
+    });
+}
+
+#[test]
+fn a_restarted_server_keeps_the_code_and_works_again() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.server.restart();
+    desk.wait_for("结束组字", || !desk.is_composing());
+    assert_eq!(desk.text(0), "ni");
+    desk.type_keys("hao ");
+    desk.wait_for_text(0, "niHAO");
+}

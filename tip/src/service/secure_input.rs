@@ -6,7 +6,6 @@ use crate::bindings::{
     IS_NUMERIC_PIN, IS_PASSWORD, ITfCompartmentMgr, InputScopeManual, TF_DEFAULT_SELECTION,
     VariantClear,
 };
-use weasel_common::message::ContextAction;
 
 /// 宿主未提供、尚未准备好或暂时无法读取 InputScope。
 pub(super) const UNAVAILABLE: u8 = 0;
@@ -213,8 +212,8 @@ struct SecureFieldProbe {
     state: Arc<ContextState>,
     /// 本探测在调度器中的唯一 ticket 。
     ticket: u64,
-    /// 创建会话时记录的上下文代次，防止旧焦点探测写回新状态。
-    generation: u64,
+    /// 请求时的 [`ContextState::visit`]，防止旧焦点探测写回新状态。
+    visit: u64,
     /// 保持服务对象和 COM 模块在 TSF 回调期间存活。
     _owner: IUnknown,
     _module: ModuleLease,
@@ -239,10 +238,7 @@ impl ITfEditSession_Impl for SecureFieldProbe_Impl {
                 .try_lock()
                 .map_err(|_| Error::from_hresult(boundary::E_FAIL))?
                 .take(self.ticket);
-            if !requested
-                || !self.state.alive.load(Ordering::Acquire)
-                || self.state.generation.load(Ordering::Acquire) != self.generation
-            {
+            if !requested || !self.state.is_same_visit(self.visit) {
                 return Ok(());
             }
             let secure = query_secure_field(&self.state.context, ec);
@@ -260,29 +256,13 @@ impl TextService {
     /// `OnPushContext`、`OnSetFocus` 或 `OnEndEdit` 等宿主回调中调用
     /// `RequestEditSession`。先经过窗口消息队列，保证读取应用属性时原回调已经返回。
     pub(super) fn queue_secure_field_probe(&self, state: &Arc<ContextState>) -> Result<()> {
-        if !self.activated.load(Ordering::Acquire)
-            || !state.alive.load(Ordering::Acquire)
-            || state.suspended.load(Ordering::Acquire)
-        {
+        if !self.activated.load(Ordering::Acquire) || !state.alive.load(Ordering::Acquire) {
             return Ok(());
         }
         let Some(ticket) = self.lock(&state.secure_probe)?.queue() else {
             return Ok(());
         };
-        let hwnd = self
-            .lock(&self.update_window)?
-            .as_ref()
-            .map(|window| window.hwnd);
-        let posted = hwnd.is_some_and(|hwnd| unsafe {
-            bindings::PostMessageW(
-                Some(hwnd),
-                update_window::UPDATE_MESSAGE,
-                WPARAM(0),
-                LPARAM(0),
-            )
-            .as_bool()
-        });
-        if !posted {
+        if !self.wake() {
             self.lock(&state.secure_probe)?.take(ticket);
         }
         Ok(())
@@ -295,7 +275,7 @@ impl TextService {
         };
         let states = self.lock(&self.contexts)?.clone();
         for state in states {
-            if !state.alive.load(Ordering::Acquire) || state.suspended.load(Ordering::Acquire) {
+            if !state.alive.load(Ordering::Acquire) {
                 continue;
             }
             let Some(ticket) = self.lock(&state.secure_probe)?.submit() else {
@@ -305,7 +285,7 @@ impl TextService {
                 service: self,
                 state: state.clone(),
                 ticket,
-                generation: state.generation.load(Ordering::Acquire),
+                visit: state.visit.load(Ordering::Acquire),
                 _owner: owner.clone(),
                 _module: ModuleLease::new(),
             }
@@ -330,34 +310,7 @@ impl TextService {
             return;
         }
         state.secure_user_override.store(false, Ordering::Release);
-        self.wake_for_secure_update();
-    }
-
-    /// 将状态变化投递给服务窗口，避免在 TSF 回调中直接重入输入协调流程。
-    fn wake_for_secure_update(&self) {
-        let hwnd = self
-            .update_window
-            .try_lock()
-            .ok()
-            .and_then(|window| window.as_ref().map(|window| window.hwnd));
-        if let Some(hwnd) = hwnd {
-            unsafe {
-                let _ = bindings::PostMessageW(
-                    Some(hwnd),
-                    update_window::UPDATE_MESSAGE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
-    }
-
-    /// 读取当前 RPC 连接代次对应的用户安全字段策略。
-    fn secure_policy_allows_rime(&self, state: &ContextState) -> Result<bool> {
-        let epoch = self.lock(&state.rpc)?.connection_epoch();
-        Ok(epoch != 0
-            && self.secure_policy_epoch.load(Ordering::Acquire) == epoch
-            && self.allow_rime_in_secure_fields.load(Ordering::Acquire))
+        self.wake();
     }
 
     /// 判断安全策略是否要求绕过 Rime。
@@ -368,7 +321,11 @@ impl TextService {
         if context_rejects_tip(&state.context) {
             return Ok(true);
         }
-        Ok(!self.secure_policy_allows_rime(state)?
+        let allowed = self
+            .lock(&self.session)?
+            .policy()
+            .allow_rime_in_secure_fields;
+        Ok(!allowed
             && (self.secure_mode.load(Ordering::Acquire)
                 || (state.secure_field.load(Ordering::Acquire) == SECURE
                     && !state.secure_user_override.load(Ordering::Acquire))))
@@ -381,45 +338,18 @@ impl TextService {
             && !context_rejects_tip(&state.context)
     }
 
-    /// 将焦点上下文与安全策略对齐；首次进入绕过状态时取消远端组合，且只取消一次。
-    pub(super) fn reconcile_secure_field(&self) -> Result<()> {
-        let focused = *self.lock(&self.focused_context)?;
-        let state = self
-            .lock(&self.contexts)?
-            .iter()
-            .find(|state| Some(state.id) == focused)
-            .cloned();
-        let Some(state) = state else {
+    /// 当焦点进入需要绕过输入法的安全字段时，退出当前的 composition 并收尾残留状态。
+    pub(super) fn reconcile_secure_field(&self, owner: &IUnknown) -> Result<()> {
+        let Some(state) = self.focused_state()? else {
             return Ok(());
         };
         let bypass = self.should_bypass_secure_field(&state)?;
-        if !bypass {
-            state.secure_bypass_active.store(false, Ordering::Release);
-            return Ok(());
-        }
-        self.lock(&self.tested_key)?.take();
-        if state.secure_bypass_active.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let connected = state.token()?.connection_epoch != 0;
-        let has_composition = self.lock(&state.composition)?.is_some();
-        if connected || has_composition {
-            self.send_context_action(&state, ContextAction::Cancel, true)?;
+        if !state.secure_bypass_active.swap(bypass, Ordering::AcqRel) && bypass {
+            self.lock(&self.tested_key)?.take();
+            self.leave(composition::Uncommitted::Keep)?;
+            self.finish_leftovers(owner)?;
         }
         Ok(())
-    }
-
-    /// 记录连接代次对应的安全字段许可，并在策略变化后唤醒主窗口重新协调。
-    pub(super) fn update_secure_policy(&self, allow: Option<bool>, epoch: u64) {
-        let allow = allow.unwrap_or(false);
-        let changed = self
-            .allow_rime_in_secure_fields
-            .swap(allow, Ordering::AcqRel)
-            != allow;
-        let epoch_changed = self.secure_policy_epoch.swap(epoch, Ordering::AcqRel) != epoch;
-        if changed || epoch_changed {
-            self.wake_for_secure_update();
-        }
     }
 }
 

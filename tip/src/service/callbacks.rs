@@ -4,6 +4,7 @@
 //! Rust panic 或内部错误越过 ABI。回调只在对应 TSF  compartment 中使用传入接口；键盘路径在故障态
 //! 直接将按键交还宿主，文档/焦点变化则更新上下文订阅与其生命周期。
 use super::*;
+use key_event::KeyCallback;
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     /// 接受 TSF 激活请求，并在 COM 边界内完成线程管理器订阅及初始状态同步。
@@ -16,6 +17,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
     /// 停用 TIP；内部清理可因重入延后到 compartment 更新窗口重试。
     fn Deactivate(&self) -> Result<()> {
         boundary::guard(None, || {
+            // 停用前尽力将当前未提交的 preedit 文本保留在输入框中，即使失败也不阻塞停用流程
+            let _ = self.focus_context(None, &self.to_interface());
             self.deactivate_internal();
             Ok(())
         })
@@ -49,7 +52,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 let states = self.lock(&self.contexts)?.clone();
                 for state in states {
                     if unsafe { state.context.GetDocumentMgr().ok() }.as_ref() == Some(&document) {
-                        self.remove_context(&state.context)?;
+                        self.remove_context(&state.context, &self.to_interface())?;
                     }
                 }
             }
@@ -64,12 +67,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.set_text_edit_sink(
-                pdimfocus.to_owned(),
-                self.to_interface(),
-                self.to_interface(),
-            )?;
-            Ok(())
+            self.focus_document(pdimfocus.to_owned(), &self.to_interface())
         })
     }
 
@@ -82,7 +80,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             if let Some(context) = pic.to_owned() {
                 self.ensure_context(context, &self.to_interface())?;
             }
-            self.subscribe_to_focused_context(self.to_interface(), self.to_interface())
+            self.follow_focus(&self.to_interface())
         })
     }
 
@@ -90,9 +88,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnPopContext(&self, pic: Ref<'_, ITfContext>) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
             if let Some(context) = pic.to_owned() {
-                self.remove_context(&context)?;
+                self.remove_context(&context, &self.to_interface())?;
             }
-            self.subscribe_to_focused_context(self.to_interface(), self.to_interface())
+            self.follow_focus(&self.to_interface())
         })
     }
 }
@@ -106,7 +104,7 @@ impl ITfTextEditSink_Impl for TextService_Impl {
         peditrecord: Ref<'_, ITfEditRecord>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.on_host_edit(pic, ecreadonly, peditrecord, self.to_interface())
+            self.on_host_edit(pic, ecreadonly, peditrecord)
         })
     }
 }
@@ -129,7 +127,6 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
             if *self.lock(&self.focused_context)? != Some(state.id) {
                 return Ok(());
             }
-            // Completion and blur responses hide the candidates; idle layout is irrelevant.
             let _ = self.request_composition_layout(&state);
             let _ = self.retry_mode_indicator_layout(&state);
             Ok(())
@@ -158,7 +155,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
 
         boundary::guard(Some(&self.faulted), || {
-            self.forward_key_event(pic, wparam, lparam, false, true, self.to_interface())
+            let callback = KeyCallback {
+                virtual_key: wparam,
+                lparam,
+                released: false,
+                is_test: true,
+            };
+            self.on_key(pic, callback, self.to_interface())
+                .map(BOOL::from)
         })
     }
 
@@ -174,7 +178,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
 
         boundary::guard(Some(&self.faulted), || {
-            self.forward_key_event(pic, wparam, lparam, true, true, self.to_interface())
+            let callback = KeyCallback {
+                virtual_key: wparam,
+                lparam,
+                released: true,
+                is_test: true,
+            };
+            self.on_key(pic, callback, self.to_interface())
+                .map(BOOL::from)
         })
     }
 
@@ -185,7 +196,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
 
         boundary::guard(Some(&self.faulted), || {
-            self.forward_key_event(pic, wparam, lparam, false, false, self.to_interface())
+            let callback = KeyCallback {
+                virtual_key: wparam,
+                lparam,
+                released: false,
+                is_test: false,
+            };
+            self.on_key(pic, callback, self.to_interface())
+                .map(BOOL::from)
         })
     }
 
@@ -196,7 +214,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
 
         boundary::guard(Some(&self.faulted), || {
-            self.forward_key_event(pic, wparam, lparam, true, false, self.to_interface())
+            let callback = KeyCallback {
+                virtual_key: wparam,
+                lparam,
+                released: true,
+                is_test: false,
+            };
+            self.on_key(pic, callback, self.to_interface())
+                .map(BOOL::from)
         })
     }
 
@@ -210,7 +235,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// TSF 线程获得焦点后重新查询其焦点文档和顶层上下文。
     fn OnSetThreadFocus(&self) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            self.subscribe_to_focused_context(self.to_interface(), self.to_interface())
+            self.follow_focus(&self.to_interface())
         })
     }
 
@@ -218,17 +243,14 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
             self.lock(&self.tested_key)?.take();
-            self.focus_context(None)?;
+            self.focus_context(None, &self.to_interface())?;
             Ok(())
         })
     }
 }
 
 impl ITfCompositionSink_Impl for TextService_Impl {
-    /// 处理宿主终止的合成：结束本地原始合成并向对应上下文报告终止动作。
-    ///
-    /// 通过比较合成接口定位所属上下文；本地发起的结束会先清除该引用，因此不会重复走
-    /// 宿主终止分支。编辑 cookie 由 TSF 提供，仅在本次回调的写事务范围内使用。
+    /// 处理宿主主动终止 composition 的回调；由 TIP 自身发起的结束流程会提前清除本地引用，因此不会进入此分支。
     fn OnCompositionTerminated(
         &self,
         ecwrite: TfEditCookie,
@@ -238,23 +260,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
             let Some(terminated) = pcomposition.to_owned() else {
                 return Ok(());
             };
-            let states = self.lock(&self.contexts)?.clone();
-            for state in states {
-                if self.lock(&state.composition)?.as_ref() != Some(&terminated) {
-                    continue;
-                }
-                let finished = self.finish_raw_composition(&state, ecwrite, true);
-                // A locally initiated EndComposition takes the reference first,
-                // so only host-initiated termination reaches this branch.
-                self.send_context_action(
-                    &state,
-                    weasel_common::message::ContextAction::HostTerminated,
-                    true,
-                )?;
-                finished?;
-                break;
-            }
-            Ok(())
+            self.on_composition_terminated(&terminated, ecwrite)
         })
     }
 }

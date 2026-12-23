@@ -1,16 +1,18 @@
-//! 在 TSF 所属线程上分派 RPC 状态通知与延后操作。
+//! 在 TSF 所属线程上分派 Server 的消息与延后操作。
 //!
 //! 隐藏顶层窗口负责接收系统主题广播，并把需访问 TSF 的工作排入窗口消息队列；
 //! 管道工作线程不直接调用宿主或 TSF。窗口及其回调状态必须在同一线程创建和销毁。
 use crate::bindings::*;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 use windows_core::{Error, Result};
 use windows_strings::{HSTRING, PCWSTR};
 
-/// TSF 线程投递 RPC 状态更新的窗口消息编号。
+/// TSF 线程投递更新的窗口消息编号。
 pub const UPDATE_MESSAGE: u32 = WM_APP as u32 + 23;
 /// 维护定时器在 `SetTimer`/`KillTimer` 中使用的定时器标识。
 pub const MAINTENANCE_TIMER: usize = 1;
+/// 用于驱动 `ipc-core` 下一次超时检查的定时器标识。
+const DEADLINE_TIMER: usize = 2;
 const EMOJI_MESSAGE: u32 = UPDATE_MESSAGE + 1;
 const THEME_MESSAGE: u32 = UPDATE_MESSAGE + 2;
 
@@ -50,6 +52,19 @@ impl UpdateWindow {
                 ),
             );
         }
+    }
+
+    /// 设置在 `time_left` 后触发窗口回调，覆盖之前的定时计划；传入 `None` 时取消定时器。
+    pub fn set_deadline(&self, time_left: Option<Duration>) {
+        let Some(time_left) = time_left else {
+            let _ = unsafe { KillTimer(Some(self.hwnd), DEADLINE_TIMER) };
+            return;
+        };
+        // 毫秒数向上取整，防止定时器在截止时间之前提前触发
+        let delay = u32::try_from(time_left.as_millis() + 1)
+            .unwrap_or(u32::MAX)
+            .max(USER_TIMER_MINIMUM as u32);
+        let _ = unsafe { SetTimer(Some(self.hwnd), DEADLINE_TIMER, delay, None) };
     }
 
     /// 注册并创建接收通知的隐藏顶层窗口。
@@ -112,6 +127,7 @@ impl Drop for UpdateWindow {
     fn drop(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), MAINTENANCE_TIMER);
+            let _ = KillTimer(Some(self.hwnd), DEADLINE_TIMER);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             let _ = UnregisterClassW(
@@ -153,11 +169,11 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         LRESULT(0)
     } else if message == UPDATE_MESSAGE
         || message == THEME_MESSAGE
-        || (message == WM_TIMER as u32 && wp.0 == MAINTENANCE_TIMER)
+        || (message == WM_TIMER as u32 && matches!(wp.0, MAINTENANCE_TIMER | DEADLINE_TIMER))
     {
         if message == WM_TIMER as u32 {
             unsafe {
-                let _ = KillTimer(Some(hwnd), MAINTENANCE_TIMER);
+                let _ = KillTimer(Some(hwnd), wp.0);
             }
         }
         let callback = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Callback;

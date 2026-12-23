@@ -1,5 +1,6 @@
 //! 为 TSF 组合文本提供显示属性，并把该属性应用到宿主文本范围。
 use super::*;
+use crate::rpc_diagnostics::report;
 
 #[implement(ITfDisplayAttributeInfo)]
 /// 实现 TSF 的显示属性信息接口；该属性只读，描述当前输入组合。
@@ -172,10 +173,7 @@ impl TextService {
         } {
             Ok(category_mgr) => category_mgr,
             Err(error) => {
-                self.lock(&self.rpc)?.log(
-                    "error",
-                    format!("failed to create TSF category manager: {error}"),
-                );
+                report("display-attribute", None, &error);
                 return Ok(());
             }
         };
@@ -185,10 +183,7 @@ impl TextService {
                 *self.lock(&self.display_attribute_atom)? = Some(atom);
             }
             Err(error) => {
-                self.lock(&self.rpc)?.log(
-                    "error",
-                    format!("failed to register composition display attribute: {error}"),
-                );
+                report("display-attribute", None, &error);
             }
         }
         Ok(())
@@ -209,10 +204,7 @@ impl TextService {
         let property: ITfProperty = match unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
             Ok(property) => property,
             Err(error) => {
-                self.lock(&self.rpc)?.log(
-                    "warn",
-                    format!("display attribute GetProperty failed: {error:?}"),
-                );
+                report("display-attribute", None, &error);
                 return Err(error);
             }
         };
@@ -234,10 +226,7 @@ impl TextService {
             Ok(())
         } else {
             let error = Error::from_hresult(hr);
-            self.lock(&self.rpc)?.log(
-                "warn",
-                format!("display attribute SetValue failed: {error:?}"),
-            );
+            report("display-attribute", None, &error);
             Err(error)
         }
     }
@@ -255,10 +244,7 @@ impl TextService {
         let property: ITfProperty = match unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
             Ok(property) => property,
             Err(error) => {
-                self.lock(&self.rpc)?.log(
-                    "warn",
-                    format!("display attribute GetProperty for Clear failed: {error:?}"),
-                );
+                report("display-attribute", None, &error);
                 return Err(error);
             }
         };
@@ -267,8 +253,7 @@ impl TextService {
             Ok(())
         } else {
             let error = Error::from_hresult(hr);
-            self.lock(&self.rpc)?
-                .log("warn", format!("display attribute Clear failed: {error:?}"));
+            report("display-attribute", None, &error);
             Err(error)
         }
     }

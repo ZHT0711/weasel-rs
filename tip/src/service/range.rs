@@ -1,102 +1,79 @@
-//! 在 TSF 编辑会话许可范围内操作文本范围和选区。
+//! 封装在 TSF edit session 中读写文本范围（`ITfRange`）与选区的辅助函数。
 use super::*;
 
-impl TextService {
-    /// 按原样恢复宿主选区及其样式；调用者须处于有效编辑会话内。
-    pub(super) fn restore_selection(
-        &self,
-        context: &ITfContext,
-        ec: TfEditCookie,
-        range: ITfRange,
-        style: TF_SELECTIONSTYLE,
-    ) -> Result<()> {
-        let mut selection = TF_SELECTION {
-            range: std::mem::ManuallyDrop::new(Some(range)),
-            style,
-        };
-        self.edit_mutated.store(true, Ordering::Release);
-        let result = unsafe { context.SetSelection(ec, 1, &selection) };
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut selection.range);
-        }
-        result.ok()
-    }
+/// 读取上下文当前的默认选区范围及其样式；若宿主不存在有效选区则返回 `None`。
+pub(super) fn selection(
+    context: &ITfContext,
+    ec: TfEditCookie,
+) -> Result<Option<(ITfRange, TF_SELECTIONSTYLE)>> {
+    let mut selection = TF_SELECTION::default();
+    let mut fetched = 0;
+    let result = unsafe {
+        context.GetSelection(
+            ec,
+            bindings::TF_DEFAULT_SELECTION,
+            1,
+            &mut selection,
+            &mut fetched,
+        )
+    };
+    // `GetSelection` 返回的 COM 引用所有权归调用方，无论结果是否报错都需先取出并由 RAII 管理释放
+    let range = unsafe { std::mem::ManuallyDrop::take(&mut selection.range) };
+    result.ok()?;
+    Ok((fetched == 1)
+        .then_some(range)
+        .flatten()
+        .map(|range| (range, selection.style)))
+}
 
-    /// 将 UTF-8 字符串编码为 UTF-16 后替换指定 TSF 范围的文本。
-    ///
-    /// `ec` 必须是授予当前会话的编辑 cookie；空文本按 TSF 约定传空指针。
-    pub(super) fn set_range_text(
-        &self,
-        range: &ITfRange,
-        ec: TfEditCookie,
-        text: &str,
-    ) -> Result<()> {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let text_ptr = if utf16.is_empty() {
-            ptr::null()
-        } else {
-            utf16.as_ptr()
-        };
-        let len = i32::try_from(utf16.len()).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
-        self.edit_mutated.store(true, Ordering::Release);
-        let hr = unsafe { range.SetText(ec, 0, text_ptr, len) };
-        if hr.is_ok() {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(hr))
-        }
-    }
+pub(super) fn restore_selection(
+    context: &ITfContext,
+    ec: TfEditCookie,
+    range: ITfRange,
+    style: TF_SELECTIONSTYLE,
+) -> Result<()> {
+    let mut selection = TF_SELECTION {
+        range: std::mem::ManuallyDrop::new(Some(range)),
+        style,
+    };
+    let result = unsafe { context.SetSelection(ec, 1, &selection) };
+    // `TF_SELECTION` 是底层 ABI 结构，必须手动释放其中的 `ManuallyDrop` COM 引用
+    unsafe { std::mem::ManuallyDrop::drop(&mut selection.range) };
+    result.ok()
+}
 
-    /// 将折叠到范围起点后的光标移动指定 UTF-16 单位数并设置插入选区。
-    ///
-    /// 若 TSF 实际移动量不足请求值则失败，防止光标落到范围之外或代理项内部。
-    pub(super) fn set_selection(
-        &self,
-        context: &ITfContext,
-        ec: TfEditCookie,
-        range: &ITfRange,
-        cursor: usize,
-    ) -> Result<()> {
-        let owned_range = unsafe { range.Clone()? };
-        let range = &owned_range;
-        let mut moved = 0;
-        let hr = unsafe { range.Collapse(ec, TF_ANCHOR_START) };
-        if hr.is_err() {
-            return Err(Error::from_hresult(hr));
-        }
-        let cursor = i32::try_from(cursor).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
-        let hr = unsafe { range.ShiftStart(ec, cursor, &mut moved, ptr::null()) };
-        if hr.is_err() {
-            return Err(Error::from_hresult(hr));
-        }
-        if moved != cursor {
-            return Err(Error::from_hresult(boundary::E_FAIL));
-        }
-        let mut selection = TF_SELECTION {
-            range: std::mem::ManuallyDrop::new(Some(range.clone())),
-            style: TF_SELECTIONSTYLE {
-                ase: TF_AE_NONE,
-                fInterimChar: BOOL(0),
-            },
-        };
-        self.edit_mutated.store(true, Ordering::Release);
-        let hr = unsafe { context.SetSelection(ec, 1, &selection) };
-        // TF_SELECTION is an ABI structure, not an owning Rust wrapper.
-        unsafe { std::mem::ManuallyDrop::drop(&mut selection.range) };
-        if hr.is_ok() {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(hr))
-        }
-    }
+pub(super) fn set_range_text(range: &ITfRange, ec: TfEditCookie, text: &str) -> Result<()> {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let length = i32::try_from(text.len()).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
+    // 按 TSF API 约定，写入空字符串时传入空指针
+    let start = if text.is_empty() {
+        ptr::null()
+    } else {
+        text.as_ptr()
+    };
+    unsafe { range.SetText(ec, 0, start, length) }.ok()
+}
 
-    /// 折叠范围至末尾；仅能在对应的 TSF 编辑会话中调用。
-    pub(super) fn collapse_end(&self, range: &ITfRange, ec: TfEditCookie) -> Result<()> {
-        let hr = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
-        if hr.is_ok() {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(hr))
-        }
-    }
+/// 将当前插入点定位到距离 `range` 起点偏移 `cursor` 个 UTF-16 code unit 的位置。
+pub(super) fn set_selection(
+    context: &ITfContext,
+    ec: TfEditCookie,
+    range: &ITfRange,
+    cursor: usize,
+) -> Result<()> {
+    let caret = unsafe { range.Clone()? };
+    unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.ok()?;
+    let cursor = i32::try_from(cursor).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
+    let mut moved = 0;
+    unsafe { caret.ShiftStart(ec, cursor, &mut moved, ptr::null()) }.ok()?;
+    unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.ok()?;
+    let style = TF_SELECTIONSTYLE {
+        ase: TF_AE_NONE,
+        fInterimChar: BOOL(0),
+    };
+    restore_selection(context, ec, caret, style)
+}
+
+pub(super) fn collapse_end(range: &ITfRange, ec: TfEditCookie) -> Result<()> {
+    unsafe { range.Collapse(ec, TF_ANCHOR_END) }.ok()
 }

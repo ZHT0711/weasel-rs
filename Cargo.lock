@@ -6566,8 +6566,10 @@ name = "weasel-tip"
 version = "0.1.10"
 dependencies = [
  "embed-resource",
+ "prost",
  "tokio",
  "weasel-common",
+ "weasel-ipc-core",
  "windows-bindgen",
  "windows-core 0.100.0",
  "windows-rdl",

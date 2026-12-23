@@ -4,6 +4,7 @@
 //! 也不使用跨进程全局变量。
 use super::*;
 use crate::bindings::{GUID_WEASEL_INPUT_MODE, ITfCompartmentMgr, VariantClear};
+use weasel_common::input::Mode;
 
 /// 读取私有 compartment；仅接受 `VT_I4` 的 `0`/`1`，其他值视为未知。
 fn read(manager: &ITfThreadMgr) -> Result<Option<bool>> {
@@ -51,39 +52,38 @@ fn write(manager: &ITfThreadMgr, tid: TfClientId, ascii: bool) -> Result<()> {
 }
 
 impl TextService {
-    /// 激活时读取宿主保存的输入模式，并同步到 RPC 工作线程。
-    ///
-    /// TSF 读取失败只报告诊断并记为未知，不阻止文本服务继续工作。
-    pub(super) fn load_input_mode(&self) -> Result<()> {
+    /// 读取宿主保存的输入模式。读取失败只记为未知，不阻止输入。
+    pub(super) fn load_input_mode(&self) -> Result<Option<Mode>> {
         let manager = self.lock(&self.thread_mgr)?.clone();
-        let mode = match manager.as_ref().map(read).transpose() {
-            Ok(mode) => mode.flatten(),
-            Err(error) => {
+        let ascii = manager
+            .as_ref()
+            .map(read)
+            .transpose()
+            .unwrap_or_else(|error| {
                 crate::rpc_diagnostics::report("input-mode-read", None, error);
                 None
-            }
-        };
-        self.lock(&self.rpc)?.remember_mode(mode);
-        Ok(())
+            });
+        let mode = ascii.flatten().map(Mode::from_ascii);
+        *self.lock(&self.remembered_mode)? = mode;
+        Ok(mode)
     }
 
-    /// 记住引擎确认的新模式，并尽力持久化到宿主 compartment。
-    ///
-    /// 调用 TSF 前先释放服务状态锁，以免宿主回调重入时发生锁死；写入失败不应禁用输入。
-    pub(super) fn remember_input_mode(&self, ascii: bool) -> Result<()> {
-        if self.lock(&self.rpc)?.remembered_mode() == Some(ascii) {
+    /// 当已知输入模式发生变化时，尽力将其持久化写入宿主的私有 compartment。
+    pub(super) fn remember_input_mode(&self) -> Result<()> {
+        let Some(mode) = self.lock(&self.session)?.mode() else {
+            return Ok(());
+        };
+        let known = self.lock(&self.remembered_mode)?.replace(mode);
+        if known == Some(mode) {
             return Ok(());
         }
-        // No service locks are held while calling into TSF.
         let manager = self.lock(&self.thread_mgr)?.clone();
         let tid = *self.lock(&self.keystroke_client_id)?;
-        if let (Some(manager), Some(tid)) = (manager, tid) {
-            if let Err(error) = write(&manager, tid, ascii) {
-                // Remembering a preference must never disable host input.
-                crate::rpc_diagnostics::report("input-mode-write", None, error);
-            }
+        if let (Some(manager), Some(tid)) = (manager, tid)
+            && let Err(error) = write(&manager, tid, mode.is_ascii())
+        {
+            crate::rpc_diagnostics::report("input-mode-write", None, error);
         }
-        self.lock(&self.rpc)?.remember_mode(Some(ascii));
         Ok(())
     }
 }

@@ -8,7 +8,7 @@
 
 ## Workspace 结构
 
-- `tip/`：加载进宿主进程的 TSF DLL。负责 TSF/COM 生命周期、按键、composition、布局、语言栏和与 Server 的 RPC。
+- `tip/`：加载进宿主进程的 TSF DLL。负责 TSF/COM 生命周期、按键处理、composition、布局、语言栏及与 Server 的通信；按键调度规则由 `ipc-core` 状态机实现。
 - `server/`：Rime 算法服务及部署逻辑，拥有 librime 状态并产生输入结果和渲染快照。
 - `broker/`：进程与生命周期管理、托盘菜单、配置加载、通知、更新和子进程所有权。
 - `renderer/`：候选窗运行时、通信、主题选择和动态主题 DLL 加载。

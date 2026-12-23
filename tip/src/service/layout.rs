@@ -1,13 +1,13 @@
 //! 查询组合锚点的 TSF 布局，并向渲染端发送带上下文和修订标识的几何信息。
 //!
 //! 布局通知先合并为一个异步只读编辑会话；执行时重新读取当前组合和视图，
-//! 并在发出结果前复核上下文代次、编辑修订及组合身份，丢弃过期几何数据。
+//! 并在发出结果前复核它们没有变化，丢弃过期几何数据。
 use super::*;
 use crate::bindings::{
     GA_ROOT, GetAncestor, LogicalToPhysicalPointForPerMonitorDPI, POINT, TF_AE_START, TF_ES_ASYNC,
 };
 use std::time::{Duration, Instant};
-use weasel_common::message::ContextToken;
+use weasel_common::input::proto::{Layout, Rect};
 
 /// TIP 不应在 Server 已放弃提示后继续重试定位。
 const MODE_INDICATOR_LAYOUT_LIFETIME: Duration = Duration::from_millis(800);
@@ -15,8 +15,8 @@ const MODE_INDICATOR_LAYOUT_LIFETIME: Duration = Duration::from_millis(800);
 #[derive(Clone)]
 /// 一次非 composition 模式提示所需的定位信息。
 struct ModeIndicatorLayout {
-    /// 目标上下文身份。
-    token: ContextToken,
+    /// 请求时的 [`ContextState::visit`]。
+    visit: u64,
     /// 与 Server 待展示请求匹配的不透明标识。
     request_id: u64,
     /// 本地重试截止时间；只由布局事件驱动，不启动轮询。
@@ -26,7 +26,7 @@ struct ModeIndicatorLayout {
 /// 只读布局会话的用途；模式提示与组合布局不会共享版本语义。
 enum LayoutPurpose {
     /// 为现有 composition 查询候选窗锚点。
-    Composition(ContextToken),
+    Composition { visit: u64 },
     /// 为输入前的短暂模式提示查询当前选择／插入点。
     ModeIndicator(ModeIndicatorLayout),
 }
@@ -57,8 +57,8 @@ fn composition_target_range(composition: &ITfComposition, ec: TfEditCookie) -> R
 /// 合并待执行的 TSF 只读会话；执行前到达的通知只刷新其上下文令牌。
 #[derive(Default)]
 pub(super) struct LayoutSchedule {
-    /// 已验证点状锚点所属的 token；本次 composition 或焦点结束时清除。
-    point_anchor: Option<ContextToken>,
+    /// 本次 composition 中已经得到过有效的点状锚点。
+    has_point_anchor: bool,
     /// 用于区分先后排队的只读会话。
     serial: u64,
     /// 待执行 ticket 及其用途。
@@ -69,17 +69,17 @@ pub(super) struct LayoutSchedule {
 impl LayoutSchedule {
     /// 清除本次 composition 的点状锚点保留资格。
     pub(super) fn clear_point_anchor(&mut self) {
-        self.point_anchor = None;
+        self.has_point_anchor = false;
     }
     /// 组合布局优先；若提示查询尚未执行，则复用其 ticket 并改为组合用途。
-    fn request_composition(&mut self, token: ContextToken) -> Option<u64> {
+    fn request_composition(&mut self, visit: u64) -> Option<u64> {
         self.retry_indicator = None;
         if let Some((_, purpose)) = &mut self.pending {
-            *purpose = LayoutPurpose::Composition(token);
+            *purpose = LayoutPurpose::Composition { visit };
             return None;
         }
         self.serial = self.serial.wrapping_add(1);
-        self.pending = Some((self.serial, LayoutPurpose::Composition(token)));
+        self.pending = Some((self.serial, LayoutPurpose::Composition { visit }));
         Some(self.serial)
     }
 
@@ -87,7 +87,7 @@ impl LayoutSchedule {
     fn request_indicator(&mut self, indicator: ModeIndicatorLayout) -> Option<u64> {
         self.retry_indicator = None;
         if let Some((_, purpose)) = &mut self.pending {
-            if matches!(purpose, LayoutPurpose::Composition(_)) {
+            if matches!(purpose, LayoutPurpose::Composition { .. }) {
                 return None;
             }
             *purpose = LayoutPurpose::ModeIndicator(indicator);
@@ -138,15 +138,14 @@ impl TextService {
     /// TSF 写锁释放后才执行；调用方可显式请求终止后的最终布局探测。
     pub(super) fn request_composition_layout(&self, state: &Arc<ContextState>) -> Result<()> {
         if !self.activated.load(Ordering::Acquire)
-            || state.suspended.load(Ordering::Acquire)
             || self.faulted.load(Ordering::Acquire)
             || *self.lock(&self.focused_context)? != Some(state.id)
             || self.lock(&state.composition)?.is_none()
         {
             return Ok(());
         }
-        let token = state.token()?;
-        let Some(ticket) = self.lock(&state.layout)?.request_composition(token) else {
+        let visit = state.visit.load(Ordering::Acquire);
+        let Some(ticket) = self.lock(&state.layout)?.request_composition(visit) else {
             return Ok(());
         };
         let result = self.request_layout_probe(state, ticket);
@@ -165,10 +164,8 @@ impl TextService {
         state: &Arc<ContextState>,
         request_id: u64,
     ) -> Result<()> {
-        if request_id == 0
-            || !self.activated.load(Ordering::Acquire)
+        if !self.activated.load(Ordering::Acquire)
             || !state.alive.load(Ordering::Acquire)
-            || state.suspended.load(Ordering::Acquire)
             || self.faulted.load(Ordering::Acquire)
             || *self.lock(&self.focused_context)? != Some(state.id)
             || self.lock(&state.composition)?.is_some()
@@ -178,7 +175,7 @@ impl TextService {
             return Ok(());
         }
         let indicator = ModeIndicatorLayout {
-            token: state.token()?,
+            visit: state.visit.load(Ordering::Acquire),
             request_id,
             expires_at: Instant::now() + MODE_INDICATOR_LAYOUT_LIFETIME,
         };
@@ -261,7 +258,7 @@ impl Drop for LayoutProbe {
     }
 }
 impl ITfEditSession_Impl for LayoutProbe_Impl {
-    /// 使用 TSF 读 cookie 查询当前组合几何，并在 RPC 发送前复核其有效性。
+    /// 使用 TSF 读 cookie 查询当前组合几何，并在发送前复核其有效性。
     /// 暂时无法取得文本几何时静默放弃本次更新，不影响键入。
     fn DoEditSession(&self, ec: TfEditCookie) -> Result<()> {
         boundary::guard(None, || {
@@ -274,11 +271,11 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             else {
                 return Ok(());
             };
-            let token = match &purpose {
-                LayoutPurpose::Composition(token) => token,
-                LayoutPurpose::ModeIndicator(indicator) => &indicator.token,
+            let visit = match &purpose {
+                LayoutPurpose::Composition { visit } => *visit,
+                LayoutPurpose::ModeIndicator(indicator) => indicator.visit,
             };
-            if !self.state.matches(Some(token))?
+            if !self.state.is_same_visit(visit)
                 || self.generation.load(Ordering::Acquire) != self.requested_generation
             {
                 return Ok(());
@@ -295,7 +292,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             else {
                 return Ok(());
             };
-            let applied_revision = self.state.applied_layout_revision.load(Ordering::Acquire);
+            let applied = self.session()?.shown_seq();
             // Query current geometry, not a range captured before queued edits.
             let view = unsafe { self.state.context.GetActiveView()? };
             let range = composition_target_range(&composition, ec)?;
@@ -336,8 +333,8 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 }
             }
             if self.generation.load(Ordering::Acquire) != self.requested_generation
-                || self.state.applied_layout_revision.load(Ordering::Acquire) != applied_revision
-                || !self.state.matches(Some(token))?
+                || self.session()?.shown_seq() != applied
+                || !self.state.is_same_visit(visit)
                 || self
                     .state
                     .composition
@@ -356,13 +353,10 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                     .try_lock()
                     .map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
                 if point_document && rect.bottom > rect.top {
-                    layout.point_anchor = Some(token.clone());
+                    layout.has_point_anchor = true;
                 } else if is_point && document_valid {
                     // 保持现有位置而不是隐藏，防止闪烁。
-                    retain = layout.point_anchor.as_ref() == Some(token);
-                    if !retain {
-                        layout.clear_point_anchor();
-                    }
+                    retain = layout.has_point_anchor;
                 } else {
                     layout.clear_point_anchor();
                 }
@@ -370,32 +364,26 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             if retain {
                 return Ok(());
             }
-            self.state
-                .rpc
-                .try_lock()
-                .map_err(|_| Error::from_hresult(boundary::E_FAIL))?
-                .send_layout_update(LayoutUpdate {
-                    session_id: self.state.id,
-                    token: Some(token.clone()),
-                    // Some(0) means this TIP has not applied the host edit yet;
-                    // None is reserved for older TIPs without this field.
-                    revision: Some(applied_revision),
-                    mode_indicator_request_id: None,
-                    anchor: Some(RenderRect {
-                        left: rect.left,
-                        top: rect.top,
-                        right: rect.right,
-                        bottom: rect.bottom,
-                        // An empty TSF composition still has a caret-height rect.
-                        valid: rect.right >= rect.left && rect.bottom > rect.top,
-                    }),
-                });
+            // 空 composition 的宽度可以为 0，但仍需具有有效的插入符高度
+            let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
+            self.session()?.send_layout(Layout {
+                applied_seq: applied.0,
+                anchor: is_valid.then(|| wire_rect(rect)),
+                mode_indicator_id: None,
+            });
             Ok(())
         })
     }
 }
 
 impl LayoutProbe_Impl {
+    fn session(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
+        self.state
+            .session
+            .try_lock()
+            .map_err(|_| Error::from_hresult(boundary::E_FAIL))
+    }
+
     /// 查询当前选择的活动端；无布局时保留到下一次 `OnLayoutChange` 重试。
     fn query_mode_indicator(&self, ec: TfEditCookie, indicator: ModeIndicatorLayout) -> Result<()> {
         if Instant::now() >= indicator.expires_at
@@ -451,27 +439,26 @@ impl LayoutProbe_Impl {
             return Ok(());
         }
         let rect = physical_text_rect(&view, rect);
-        if Instant::now() >= indicator.expires_at || !self.state.matches(Some(&indicator.token))? {
+        if Instant::now() >= indicator.expires_at || !self.state.is_same_visit(indicator.visit) {
             return Ok(());
         }
-        self.state
-            .rpc
-            .try_lock()
-            .map_err(|_| Error::from_hresult(boundary::E_FAIL))?
-            .send_layout_update(LayoutUpdate {
-                session_id: self.state.id,
-                token: Some(indicator.token),
-                revision: None,
-                mode_indicator_request_id: Some(indicator.request_id),
-                anchor: Some(RenderRect {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                    valid: rect.right >= rect.left && rect.bottom > rect.top,
-                }),
-            });
+        let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
+        let session = self.session()?;
+        session.send_layout(Layout {
+            applied_seq: session.shown_seq().0,
+            anchor: is_valid.then(|| wire_rect(rect)),
+            mode_indicator_id: Some(indicator.request_id),
+        });
         Ok(())
+    }
+}
+
+fn wire_rect(rect: RECT) -> Rect {
+    Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
     }
 }
 
@@ -518,23 +505,15 @@ mod tests {
     #[test]
     fn coalesces_and_old_drop_cannot_cancel_next_probe() {
         let mut schedule = LayoutSchedule::default();
-        let first = schedule
-            .request_composition(ContextToken::default())
-            .unwrap();
-        let latest = ContextToken {
-            generation: 2,
-            ..Default::default()
-        };
+        let first = schedule.request_composition(1).unwrap();
         for _ in 0..1000 {
-            assert!(schedule.request_composition(latest.clone()).is_none());
+            assert!(schedule.request_composition(2).is_none());
         }
         assert!(matches!(
             schedule.take(first),
-            Some(LayoutPurpose::Composition(token)) if token == latest
+            Some(LayoutPurpose::Composition { visit: 2 })
         ));
-        let second = schedule
-            .request_composition(ContextToken::default())
-            .unwrap();
+        let second = schedule.request_composition(3).unwrap();
         assert!(schedule.take(first).is_none());
         assert!(schedule.take(second).is_some());
     }

@@ -1,234 +1,101 @@
-//! 执行提交给 TSF 的单个编辑任务，并隔离停用、重新激活前后的异步回调。
-//!
-//! 每个会话持有自己的待处理任务、 ticket 和服务代次；迟到或重复的 COM 回调不能
-//! 消费其他请求，也不能在新一轮激活中使用旧上下文或编辑 cookie。
+//! 封装提交给 TSF 的 edit session 实现；宿主可能同步执行、异步延后执行，也可能直接丢弃不执行。
 use super::*;
+use composition::Leftover;
+
+pub(super) enum Work {
+    /// 异步写入队列中的编辑内容；在本次会话执行或销毁前，不会为同一上下文重复提交请求。
+    Scheduled(Arc<ContextState>),
+    /// 同步写入队列中的编辑内容（配合 `TF_ES_SYNC` 使用）。
+    Immediate(Arc<ContextState>),
+    Finish(Leftover),
+    /// 读取并记录上下文获得焦点时的初始插入点位置，供后续检测用户是否主动移动了光标。
+    RememberCaret {
+        state: Arc<ContextState>,
+        /// 发起请求时的 [`ContextState::visit`] 计数，用于丢弃过期的读取结果。
+        visit: u64,
+    },
+}
 
 #[implement(ITfEditSession)]
-/// 一个不可变请求对应的 TSF 编辑会话；任务至多消费一次。
-pub(super) struct ResponseEdit {
-    /// 由 `_owner` 保活的文本服务对象地址，仅在回调期间解引用。
+pub(super) struct HostEdit {
+    /// 指向所属 [`TextService`] 的原始指针，生命周期由 `owner` 持有的 COM 引用保证。
     service: *const TextService,
-    /// 本会话专属任务；`DoEditSession` 从中取走任务以防重复执行。
-    pending: Mutex<Option<PendingEdit>>,
-    /// 创建本会话时的服务激活代次。
+    work: Mutex<Option<Work>>,
+    /// 请求时的激活代次；服务重新激活后不再执行旧会话。
     generation: u64,
-    /// 调度器为此请求分配的编辑 ticket 。
-    ticket: u64,
-    // Keeps `service` alive even after its pending task has been consumed.
-    _owner: IUnknown,
+    owner: IUnknown,
     _module: ModuleLease,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn late_session_cannot_change_new_activations_scheduler() {
-        let service = windows_core::ComObject::new(TextService::new());
-        service.activated.store(true, Ordering::Release);
-        service.generation.store(2, Ordering::Release);
-        service.edit_requested.store(true, Ordering::Release);
-        let session: ITfEditSession = ResponseEdit {
-            service: service.get(),
-            pending: Mutex::new(None),
-            generation: 1,
-            ticket: 0,
-            _owner: service.to_interface(),
-            _module: ModuleLease::new(),
-        }
-        .into();
-        unsafe {
-            session.DoEditSession(TfEditCookie(0)).unwrap();
-        }
-        assert!(service.edit_requested.load(Ordering::Acquire));
-        assert!(!service.faulted.load(Ordering::Acquire));
-    }
-}
-
-impl Drop for ResponseEdit {
-    /// TSF 丢弃未执行的会话时释放对应预约标记并请求维护。
-    fn drop(&mut self) {
-        if let Some(pending) = self
-            .pending
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            let service = unsafe { &*self.service };
-            let _reservation = safety::EditReservation::new(service, self.ticket, self.generation);
-            if matches!(pending.step, EditStep::DisconnectComposition) {
-                pending
-                    .state
-                    .disconnect_requested
-                    .store(false, Ordering::Release);
-            }
-            if matches!(pending.step, EditStep::FinishRawComposition) {
-                pending.state.finishing_raw.store(false, Ordering::Release);
-            }
-            service.faulted.request_maintenance();
-        }
-    }
-}
-
-impl ResponseEdit {
-    /// 构造会话并持有请求的 COM 所有者，使服务指针在回调和清理期间有效。
-    pub(super) fn new(
-        service: &TextService,
-        pending: PendingEdit,
-        generation: u64,
-        ticket: u64,
-    ) -> Self {
+impl HostEdit {
+    pub fn new(service: &TextService, work: Work, owner: &IUnknown) -> Self {
         Self {
             service,
-            _owner: pending.session.clone(),
-            pending: Mutex::new(Some(pending)),
-            generation,
-            ticket,
+            work: Mutex::new(Some(work)),
+            generation: service.generation.load(Ordering::Acquire),
+            owner: owner.clone(),
             _module: ModuleLease::new(),
         }
     }
 }
 
-impl ITfEditSession_Impl for ResponseEdit_Impl {
-    /// 在 TSF 授予的写 cookie 中验证请求、协调组合状态并应用编辑。
-    /// 回调不递归请求另一写锁；后续调度通过窗口消息恢复。若写入失败且文档
-    /// 可能已被部分修改，则隔离后续输入，避免重放同一响应。
+impl Drop for HostEdit {
+    fn drop(&mut self) {
+        let work = self
+            .work
+            .get_mut()
+            .map_or_else(|p| p.into_inner().take(), Option::take);
+        match work {
+            Some(Work::Scheduled(state)) => {
+                state.edit_requested.store(false, Ordering::Release);
+                // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
+                unsafe { &*self.service }.faulted.request_maintenance();
+            }
+            Some(Work::RememberCaret { state, .. }) => {
+                state.caret_requested.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ITfEditSession_Impl for HostEdit_Impl {
     fn DoEditSession(&self, ec: TfEditCookie) -> Result<()> {
-        // TSF dispatches this session on the requesting apartment; _owner keeps
-        // the pointed-to COM allocation alive throughout this callback.
+        // SAFETY: `owner` 保证服务对象存活，且 TSF 保证在发起请求的同一线程上执行 `DoEditSession`。
         let service = unsafe { &*self.service };
-        let _reservation = safety::EditReservation::new(service, self.ticket, self.generation);
-        let result = boundary::guard(Some(&service.faulted), || {
+        boundary::guard(Some(&service.faulted), || {
+            let Some(work) = service.lock(&self.work)?.take() else {
+                return Ok(());
+            };
+            match &work {
+                Work::Scheduled(state) => state.edit_requested.store(false, Ordering::Release),
+                Work::RememberCaret { state, .. } => {
+                    state.caret_requested.store(false, Ordering::Release);
+                }
+                _ => {}
+            }
             if !service.activated.load(Ordering::Acquire)
                 || service.generation.load(Ordering::Acquire) != self.generation
-                || service.edit_ticket.load(Ordering::Acquire) != self.ticket
             {
                 return Ok(());
             }
-            let pending = service.lock(&self.pending)?.take();
-            let Some(pending) = pending else {
-                return Ok(());
-            };
-            let state = pending.state.clone();
-            struct CleanupFlag<'a>(Option<&'a AtomicBool>);
-            impl Drop for CleanupFlag<'_> {
-                fn drop(&mut self) {
-                    if let Some(flag) = self.0 {
-                        flag.store(false, Ordering::Release);
+            match work {
+                Work::Scheduled(state) | Work::Immediate(state) => {
+                    service.write(&state, ec, &self.owner)?;
+                }
+                Work::Finish(leftover) => service.finish(leftover, ec, false)?,
+                Work::RememberCaret { state, visit } => {
+                    if state.is_same_visit(visit) && service.is_focused(&state)? {
+                        // 宿主当前没有有效选区时跳过记录，待后续回调再试
+                        let _ = service.remember_caret(&state, ec);
+                        return Ok(());
                     }
+                    // 该读取请求属于之前的聚焦周期，当前焦点可能仍需重新发起请求，因此唤醒更新窗口补发
                 }
             }
-            let _cleanup_flag = CleanupFlag(
-                matches!(pending.step, EditStep::DisconnectComposition)
-                    .then_some(&state.disconnect_requested),
-            );
-            let _finish_flag = CleanupFlag(
-                matches!(pending.step, EditStep::FinishRawComposition)
-                    .then_some(&state.finishing_raw),
-            );
-            let valid = match pending.matches() {
-                Ok(valid) => valid,
-                Err(error) => {
-                    service.quarantine(
-                        &state,
-                        "edit.validate_failed",
-                        error.code().0 as u32 as u64,
-                    );
-                    return Err(error);
-                }
-            };
-            let result = if valid {
-                service.edit_mutated.store(false, Ordering::Release);
-                state.editing.store(true, Ordering::Release);
-                struct Editing<'a>(&'a AtomicBool);
-                impl Drop for Editing<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _editing = Editing(&state.editing);
-                let reconcile = if matches!(
-                    pending.step,
-                    EditStep::ApplyResponse
-                        | EditStep::UpdateComposition
-                        | EditStep::CommitComposition
-                ) {
-                    service.reconcile_before_edit(&state, ec)
-                } else {
-                    Ok(false)
-                };
-                match reconcile {
-                    Ok(true) => Ok(()),
-                    Ok(false) => service.apply_edit(pending, ec),
-                    Err(error) => Err(error),
-                }
-            } else {
-                Ok(())
-            };
-            if service.generation.load(Ordering::Acquire) != self.generation
-                || service.edit_ticket.load(Ordering::Acquire) != self.ticket
-            {
-                return result;
-            }
-            service.edit_requested.store(false, Ordering::Release);
-            if let Err(error) = &result {
-                if error.code().0 == bindings::TF_E_READONLY
-                    && !service.edit_mutated.load(Ordering::Acquire)
-                {
-                    service.reject_readonly_edit(&state)?;
-                    return Ok(());
-                }
-                // A failed write may already have changed the document. Do not
-                // replay the response or continue with dependent edit steps.
-                if service.edit_mutated.load(Ordering::Acquire) {
-                    service
-                        .faulted
-                        .mark("edit.write_uncertain", error.code().0 as u32 as u64);
-                } else {
-                    service.quarantine(
-                        &state,
-                        "edit.before_write_failed",
-                        error.code().0 as u32 as u64,
-                    );
-                }
-                if service.faulted.load(Ordering::Acquire) {
-                    let discarded = std::mem::take(&mut *service.lock(&service.pending_edit)?);
-                    drop(discarded);
-                } else {
-                    service.discard_context_edits(state.id)?;
-                }
-                service.lock(&service.rpc)?.log(
-                    "error",
-                    format!("edit failed; input quarantined: {error:?}"),
-                );
-            } else {
-                // Avoid recursively requesting another write lock from inside
-                // DoEditSession. The message window resumes the scheduler.
-                let hwnd = service
-                    .lock(&service.update_window)?
-                    .as_ref()
-                    .map(|w| w.hwnd);
-                if let Some(hwnd) = hwnd {
-                    if !unsafe {
-                        bindings::PostMessageW(
-                            Some(hwnd),
-                            update_window::UPDATE_MESSAGE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
-                    }
-                    .as_bool()
-                    {
-                        let error = Error::from_thread();
-                        service.faulted.request_maintenance();
-                        return Err(error);
-                    }
-                }
-            }
-            result
-        });
-        result
+            // 不能在当前 edit session 回调内直接发起下一个 edit session，通过更新窗口延后调度
+            service.wake();
+            Ok(())
+        })
     }
 }

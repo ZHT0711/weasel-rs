@@ -1,7 +1,7 @@
 //! 管理 TSF 单元中的文本服务状态，并将 COM 回调分派给职责独立的子模块。
 //!
-//! TSF 接口调用必须遵守宿主编辑会话和重入规则；文本修改通过排队的编辑会话执行，
-//! 异步响应则使用上下文令牌校验，避免过期结果影响当前文档。
+//! TSF 接口调用必须遵守宿主的 edit session 和重入规则。具体写入内容与时机由 [`Session`] 决定，
+//! 本模块负责向宿主请求执行编辑，并将宿主侧的焦点与文档变化反馈给 [`Session`]。
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -11,21 +11,22 @@ mod composition;
 mod context;
 mod host_edit;
 use context::ContextState;
+use range::{collapse_end, restore_selection, selection, set_range_text, set_selection};
 mod display_attribute;
 mod edit_session;
+#[cfg(test)]
+mod end_to_end;
 mod input_mode;
 mod key_event;
 mod language_bar;
 mod layout;
 mod lifecycle;
 mod range;
-mod response;
-mod safety;
 mod secure_input;
+mod turn;
 use display_attribute::{DisplayAttributeEnumerator, DisplayAttributeInfo};
 
 use std::{
-    collections::VecDeque,
     ptr,
     sync::{
         Arc, Mutex,
@@ -49,90 +50,20 @@ use crate::bindings::{
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
     LPARAM, RECT, S_FALSE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_INPUT, TF_CT_NONE,
     TF_DA_COLOR, TF_DA_COLOR_0, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ,
-    TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE,
     TF_TMF_SECUREMODE, TfClientId, TfEditCookie, TfGuidAtom, TfLayoutCode, VARIANT, VARIANT_0,
     VARIANT_0_0, VARIANT_0_0_0, VARTYPE, VT_I4, VT_UNKNOWN, WPARAM,
 };
-use crate::rpc_worker::RpcWorker;
+use crate::session::Session;
 use crate::{bindings, boundary, update_window};
-use weasel_common::message::{KeyEventResponse, LayoutUpdate, RenderRect};
+use weasel_common::input::Mode;
 use windows_core::{BOOL, Error, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::module::ModuleLease;
 
-#[derive(Clone, Copy)]
-/// 一项待执行的宿主文本编辑操作；各步骤由编辑会话调度器推进。
-enum EditStep {
-    /// 校验并应用引擎响应。
-    ApplyResponse,
-    /// 为当前组合创建 TSF composition。
-    StartComposition,
-    /// 更新现有组合文本及光标。
-    UpdateComposition,
-    /// 提交组合并结束 composition。
-    CommitComposition,
-    /// 在选区处插入已提交文本。
-    InsertCommit,
-    /// 清理由宿主或连接变化遗留的 composition。
-    DisconnectComposition,
-    /// 结束原始按键输入期间暂存的 composition。
-    FinishRawComposition,
-    /// 结束 composition，并按标志清理其内容或排队后续组合。
-    EndComposition {
-        /// 是否同时清除组合文本、显示属性及保存的宿主选区。
-        clear: bool,
-        /// 是否根据响应的 composing 状态请求后续组合。
-        restart: bool,
-    },
-}
-
-impl EditStep {
-    /// 返回用于诊断日志的稳定步骤名称。
-    fn name(self) -> &'static str {
-        match self {
-            Self::ApplyResponse => "ApplyResponse",
-            Self::StartComposition => "StartComposition",
-            Self::UpdateComposition => "UpdateComposition",
-            Self::CommitComposition => "CommitComposition",
-            Self::InsertCommit => "InsertCommit",
-            Self::DisconnectComposition => "DisconnectComposition",
-            Self::FinishRawComposition => "FinishRawComposition",
-            Self::EndComposition { .. } => "EndComposition",
-        }
-    }
-}
-
-/// 等待 TSF 编辑会话执行的一项工作及其宿主对象引用。
-struct PendingEdit {
-    /// 工作所属上下文；其代次用于拒绝过期响应。
-    state: Arc<ContextState>,
-    /// 接受编辑会话请求的 TSF 文档上下文。
-    context: ITfContext,
-    /// 与此工作关联的引擎响应。
-    response: KeyEventResponse,
-    /// 本次会话应执行的操作。
-    step: EditStep,
-    /// 发起编辑会话时的 COM 对象，供 TSF 回调周期内继续使用。
-    session: IUnknown,
-}
-
 /// 为不支持的 COM 操作返回标准 `E_NOTIMPL`。
 fn not_implemented<T>() -> Result<T> {
     Err(Error::from_hresult(E_NOTIMPL))
-}
-
-impl PendingEdit {
-    /// 检查工作是否仍属于有效上下文代次；断连清理允许不同的令牌校验规则。
-    fn matches(&self) -> Result<bool> {
-        if matches!(self.step, EditStep::DisconnectComposition) {
-            return Ok(self.state.alive.load(Ordering::Acquire)
-                && !self.state.suspended.load(Ordering::Acquire)
-                && self.response.token.as_ref().is_some_and(|t| {
-                    t.generation == self.state.generation.load(Ordering::Acquire)
-                }));
-        }
-        self.state.matches(self.response.token.as_ref())
-    }
 }
 
 #[implement(
@@ -162,14 +93,18 @@ pub(crate) struct TextService {
     teardown_pending: AtomicBool,
     /// 阻止并发或重入执行重复的拆卸流程。
     tearing_down: AtomicBool,
-    /// 当前 TSF 编辑会话是否已经修改宿主文本。
-    edit_mutated: AtomicBool,
     /// 记录故障、隔离上下文并请求维护的状态。
     faulted: crate::diagnostics::FaultState,
-    /// 服务级激活代次，用于使旧编辑预约失效。
+    /// 服务级激活代次，用于使旧的 edit session 失效。
     generation: Arc<AtomicU64>,
-    /// 与进程外输入引擎通信的工作线程。
-    rpc: Arc<Mutex<RpcWorker>>,
+    /// 当前聚焦上下文的输入状态机与 Server 连接。
+    session: Arc<Mutex<Session>>,
+    /// 最近一个已放行给宿主的补发按键编号，其对应的按键抬起事件也需一并放行。
+    passed_replay: Mutex<Option<u16>>,
+    /// 已退出但仍等待宿主批准 edit session 收尾的残留 composition 列表。
+    leftovers: Mutex<Vec<composition::Leftover>>,
+    /// 已持久化写入宿主 compartment 的输入模式缓存，用于避免重复写入。
+    remembered_mode: Mutex<Option<Mode>>,
     /// 用于在 TSF 回调之外请求维护的窗口。
     update_window: Mutex<Option<update_window::UpdateWindow>>,
     /// TSF 语言栏对象。
@@ -184,22 +119,10 @@ pub(crate) struct TextService {
     keystroke_mgr: Mutex<Option<ITfKeystrokeMgr>>,
     /// 注册 TSF 按键接收器时分配的客户端 ID。
     keystroke_client_id: Mutex<Option<TfClientId>>,
-    /// 按序等待宿主读写编辑会话执行的任务。
-    pending_edit: Mutex<VecDeque<PendingEdit>>,
-    /// 编辑会话预约是否已占用。
-    edit_requested: AtomicBool,
-    /// 编辑预约票号，用于防止旧预约清除新请求。
-    edit_ticket: AtomicU64,
-    /// 当前活动编辑上下文 ID。
-    active_edit_context: AtomicU64,
     /// 注册后供 TSF 文本属性使用的显示属性原子值。
     display_attribute_atom: Mutex<Option<TfGuidAtom>>,
     /// 宿主 TSF 是否处于安全模式。
     secure_mode: AtomicBool,
-    /// 配置是否允许在安全输入字段中调用引擎。
-    allow_rime_in_secure_fields: AtomicBool,
-    /// 安全输入策略代次；策略变化时使先前探测结果失效。
-    secure_policy_epoch: AtomicU64,
     /// 保证此 COM 服务实例存活期间实现模块不会卸载。
     _module: ModuleLease,
 }
@@ -225,7 +148,7 @@ impl TextService {
         }
     }
 
-    /// 初始化尚未激活的服务状态和所有 TSF/RPC 资源槽位。
+    /// 初始化尚未激活的服务状态和所有 TSF 资源槽位。
     pub(crate) fn new() -> Self {
         Self {
             contexts: Mutex::new(Vec::new()),
@@ -234,10 +157,12 @@ impl TextService {
             activated: AtomicBool::new(false),
             teardown_pending: AtomicBool::new(false),
             tearing_down: AtomicBool::new(false),
-            edit_mutated: AtomicBool::new(false),
             faulted: crate::diagnostics::FaultState::new(false),
             generation: Arc::new(AtomicU64::new(0)),
-            rpc: Arc::new(Mutex::new(RpcWorker::default())),
+            session: Arc::new(Mutex::new(Session::new(None))),
+            passed_replay: Mutex::new(None),
+            leftovers: Mutex::new(Vec::new()),
+            remembered_mode: Mutex::new(None),
             update_window: Mutex::new(None),
             language_bar: Mutex::new(None),
             thread_mgr: Mutex::new(None),
@@ -245,14 +170,8 @@ impl TextService {
             thread_focus_sink_cookie: Mutex::new(None),
             keystroke_mgr: Mutex::new(None),
             keystroke_client_id: Mutex::new(None),
-            pending_edit: Mutex::new(VecDeque::new()),
-            edit_requested: AtomicBool::new(false),
-            edit_ticket: AtomicU64::new(0),
-            active_edit_context: AtomicU64::new(0),
             display_attribute_atom: Mutex::new(None),
             secure_mode: AtomicBool::new(false),
-            allow_rime_in_secure_fields: AtomicBool::new(false),
-            secure_policy_epoch: AtomicU64::new(0),
             _module: ModuleLease::new(),
         }
     }

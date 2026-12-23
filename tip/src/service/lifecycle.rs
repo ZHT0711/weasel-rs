@@ -4,6 +4,25 @@
 //! 再以可重入安全的方式提取资源。若锁正被同步回调占用，资源保持原位并由 compartment 更新窗口重试。
 use super::*;
 
+#[cfg(not(test))]
+fn advise_key_sink(
+    keystroke_mgr: &ITfKeystrokeMgr,
+    tid: TfClientId,
+    sink: &ITfKeyEventSink,
+) -> windows_core::HRESULT {
+    unsafe { keystroke_mgr.AdviseKeyEventSink(tid, sink, true) }
+}
+
+/// 仅用于测试：TSF 只允许已注册到系统的输入法挂载按键接收器，端到端测试不注册输入法，而是直接调用 sink 接口。
+#[cfg(test)]
+fn advise_key_sink(
+    _: &ITfKeystrokeMgr,
+    _: TfClientId,
+    _: &ITfKeyEventSink,
+) -> windows_core::HRESULT {
+    windows_core::HRESULT(0)
+}
+
 impl TextService {
     /// 完成 TSF 激活：建立基础订阅、启动 compartment 更新窗口、尽力注册语言栏并订阅焦点上下文。
     ///
@@ -24,18 +43,17 @@ impl TextService {
                 owner.cast()?,
                 secure_mode,
             )?;
-            // Notifications must have a destination before creating context RPCs.
             self.start_update_window(owner.clone())?;
             let manager = self.lock(&self.thread_mgr)?.clone();
             if let Some(manager) = manager {
                 match language_bar::LanguageBar::attach(&manager) {
                     Ok(bar) => *self.lock(&self.language_bar)? = Some(Arc::new(bar)),
-                    Err(error) => self
-                        .lock(&self.rpc)?
-                        .log("warn", format!("language bar registration failed: {error}")),
+                    Err(error) => {
+                        crate::rpc_diagnostics::report("language-bar-register", None, error);
+                    }
                 }
             }
-            self.subscribe_to_focused_context(owner.cast()?, owner.cast()?)
+            self.follow_focus(&owner)
         })();
         if result.is_err() {
             self.deactivate_internal();
@@ -77,7 +95,7 @@ impl TextService {
                 return Err(error);
             }
         };
-        let hr = unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &key_sink, true) };
+        let hr = advise_key_sink(&keystroke_mgr, tid, &key_sink);
         if hr.is_err() {
             unsafe {
                 let _ = source.UnadviseSink(cookie);
@@ -100,52 +118,43 @@ impl TextService {
         *self.lock(&self.thread_mgr_event_sink_cookie)? = Some(cookie);
         *self.lock(&self.keystroke_mgr)? = Some(keystroke_mgr);
         *self.lock(&self.keystroke_client_id)? = Some(tid);
-        self.lock(&self.rpc)?.start();
         self.secure_mode.store(secure_mode, Ordering::Release);
-        self.allow_rime_in_secure_fields
-            .store(false, Ordering::Release);
-        self.secure_policy_epoch.store(0, Ordering::Release);
-        self.load_input_mode()?;
+        let mut session = Session::new(self.load_input_mode()?);
+        // 后台连接线程启动失败时，TIP 仍需保证按键能正常放行给宿主，因此不将其视作激活失败
+        if let Err(error) = session.start() {
+            crate::rpc_diagnostics::report("link-start", None, error);
+        }
+        *self.lock(&self.session)? = session;
         self.register_display_attribute()?;
         self.activated.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// 根据焦点文档的栈顶上下文建立或清除文本编辑订阅，并更新服务焦点状态。
-    ///
-    /// `document_mgr == None` 或无法取得栈顶上下文时会清除焦点；取得上下文后安排安全字段
-    /// 探测。TSF 接口调用失败会向上返回，供外层回调边界统一转换和隔离。
-    pub(super) fn set_text_edit_sink(
+    /// 将焦点切换到指定文档管理器的栈顶上下文；若文档为空或无栈顶上下文则清除当前焦点。
+    pub(super) fn focus_document(
         &self,
-        document_mgr: Option<ITfDocumentMgr>,
-        edit_sink: ITfTextEditSink,
-        _layout_sink: ITfTextLayoutSink,
+        document: Option<ITfDocumentMgr>,
+        owner: &IUnknown,
     ) -> Result<()> {
-        let context = document_mgr.and_then(|manager| unsafe { manager.GetTop().ok() });
-        let next = match context {
-            Some(context) => Some(self.ensure_context(context, &edit_sink.cast()?)?),
-            None => None,
-        };
-        self.focus_context(next.clone())?;
+        let context = document.and_then(|document| unsafe { document.GetTop().ok() });
+        let next = context
+            .map(|context| self.ensure_context(context, owner))
+            .transpose()?;
+        self.focus_context(next.clone(), owner)?;
         if let Some(state) = next {
             self.queue_secure_field_probe(&state)?;
         }
         Ok(())
     }
 
-    /// 从线程管理器重新读取焦点文档，并把焦点同步到其栈顶上下文。
-    pub(super) fn subscribe_to_focused_context(
-        &self,
-        edit_sink: ITfTextEditSink,
-        layout_sink: ITfTextLayoutSink,
-    ) -> Result<()> {
+    /// 向 TSF 重新查询当前获得焦点的文档管理器，并同步本地焦点上下文。
+    pub(super) fn follow_focus(&self, owner: &IUnknown) -> Result<()> {
         let thread_mgr = self.lock(&self.thread_mgr)?.clone();
-        let document_mgr = thread_mgr.and_then(|thread_mgr| unsafe { thread_mgr.GetFocus().ok() });
-        self.set_text_edit_sink(document_mgr, edit_sink, layout_sink)?;
-        Ok(())
+        let document = thread_mgr.and_then(|thread_mgr| unsafe { thread_mgr.GetFocus().ok() });
+        self.focus_document(document, owner)
     }
 
-    /// 使回调失效并释放本次激活持有的 TSF、RPC、上下文和窗口资源。
+    /// 使回调失效并释放本次激活持有的 TSF、连接、上下文和窗口资源。
     ///
     /// 可能从 TSF 回调或更新窗口重入，因此以原子标志阻止并行清理。先停止全部上下文，
     /// 再一次性尝试取得清理所需的锁；任何锁冲突都会保留全部资源并返回，以便更新窗口重试。
@@ -181,10 +190,10 @@ impl TextService {
         // 后续由 TSF  compartment 定时窗口重试。
         let extracted = (|| {
             let mut bar = try_teardown(&self.language_bar)?;
-            let mut rpc = try_teardown(&self.rpc)?;
+            let mut session = try_teardown(&self.session)?;
             let mut window = try_teardown(&self.update_window)?;
             let mut tested = try_teardown(&self.tested_key)?;
-            let mut pending = try_teardown(&self.pending_edit)?;
+            let mut leftovers = try_teardown(&self.leftovers)?;
             let mut atom = try_teardown(&self.display_attribute_atom)?;
             let mut focus = try_teardown(&self.focused_context)?;
             let mut contexts = try_teardown(&self.contexts)?;
@@ -198,9 +207,9 @@ impl TextService {
             focus.take();
             Some((
                 bar.take(),
-                std::mem::take(&mut *rpc),
+                std::mem::replace(&mut *session, Session::new(None)),
                 window.take(),
-                std::mem::take(&mut *pending),
+                std::mem::take(&mut *leftovers),
                 std::mem::take(&mut *contexts),
                 keys.take(),
                 tid.take(),
@@ -211,9 +220,9 @@ impl TextService {
         })();
         let Some((
             bar,
-            mut rpc,
+            mut session,
             window,
-            pending,
+            leftovers,
             contexts,
             keys,
             tid,
@@ -224,10 +233,12 @@ impl TextService {
         else {
             return;
         };
-        self.edit_requested.store(false, Ordering::Release);
         cleanup(|| drop(bar));
-        cleanup(|| rpc.stop());
-        cleanup(|| drop(pending));
+        cleanup(|| {
+            session.detach();
+            drop(session);
+        });
+        cleanup(|| drop(leftovers));
         cleanup(|| drop(contexts));
         cleanup(|| {
             if let (Some(keys), Some(tid)) = (keys, tid) {
@@ -253,7 +264,7 @@ impl TextService {
         cleanup(|| drop(window));
     }
 
-    /// 在 TSF  compartment 创建维护窗口，并将其句柄发布给服务及各上下文 RPC。
+    /// 在 TSF compartment 创建维护窗口，并将其句柄发布给服务及连接。
     ///
     /// 窗口回调与创建、销毁均在同一 compartment 执行。闭包通过服务对象的原始地址访问状态，
     /// 其有效期由捕获的 COM `session` 引用保证；停用必须先完成清理并销毁窗口，才能释放
@@ -273,7 +284,7 @@ impl TextService {
             if let Ok(states) = service.lock(&service.contexts).map(|states| states.clone()) {
                 for state in states {
                     if !state.alive.load(Ordering::Acquire) {
-                        let _ = service.remove_context(&state.context);
+                        let _ = service.remove_context(&state.context, &session);
                     }
                 }
             }
@@ -287,22 +298,15 @@ impl TextService {
                 if !service.activated.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                service.drain_context_updates(&session)?;
+                service.receive(&mut None, &session)?;
                 service.dispatch_secure_field_probes(&session)?;
-                service.reconcile_secure_field()?;
-                service.refresh_language_bar()?;
-                service.schedule_edit()?;
+                service.reconcile_secure_field(&session)?;
+                service.after_callback(&session)?;
                 Ok(())
             });
         })?;
         self.faulted.set_window(window.hwnd.0 as usize);
-        self.lock(&self.rpc)?
-            .set_update_window(window.hwnd.0 as usize);
-        let states = self.lock(&self.contexts)?.clone();
-        for state in states {
-            self.lock(&state.rpc)?
-                .set_update_window(window.hwnd.0 as usize);
-        }
+        self.lock(&self.session)?.notify(window.hwnd);
         *self.lock(&self.update_window)? = Some(window);
         Ok(())
     }

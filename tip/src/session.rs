@@ -1,0 +1,484 @@
+//! 宿主线程上的输入会话封装，负责把 `ipc-core` 的 [`Keyboard`] 状态机与管道连接、本地时钟桥接起来。
+//!
+//! 本模块不直接调用任何 TSF 接口，因此在更新内部状态时不会触发宿主回调重入。
+
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use weasel_common::input::{
+    self, Action, FromServer, Mode, Output, Sender, SessionId, TipId, detach,
+    proto::{ClientFrame, Layout, Policy},
+};
+use weasel_ipc_core::{
+    keyboard::{self, Edit, Keyboard, Reply, Verdict},
+    message::{Outcome, Seq, Snapshot, ToTip, Update},
+};
+
+use crate::{
+    bindings::HWND,
+    keyboard::Key,
+    link::{Event, Inbox, Link},
+};
+
+pub(crate) struct Host;
+
+impl keyboard::Types for Host {
+    type SessionId = SessionId;
+    type Action = Action;
+    type Mode = Mode;
+    type Text = String;
+    type Key = Key;
+    type Preedit = Preedit;
+
+    fn is_english(mode: &Mode) -> bool {
+        mode.is_ascii()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Preedit {
+    pub text: String,
+    pub cursor_utf16: usize,
+    raw: String,
+}
+
+impl keyboard::Preedit for Preedit {
+    type Text = String;
+
+    fn raw(&self) -> String {
+        self.raw.clone()
+    }
+}
+
+impl Preedit {
+    /// 从协议的 `Composition` 构造 [`Preedit`]；若光标偏移落在 UTF-16 代理对中间或越界，则向下对齐到前一个有效字符边界。
+    fn new(composition: input::Composition) -> Self {
+        let limit = composition.cursor_utf16 as usize;
+        let cursor_utf16 = composition
+            .preedit
+            .chars()
+            .scan(0, |end, character| {
+                *end += character.len_utf16();
+                Some(*end)
+            })
+            .take_while(|&end| end <= limit)
+            .last()
+            .unwrap_or(0);
+        Self {
+            text: composition.preedit,
+            cursor_utf16,
+            raw: composition.raw_input,
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn pipe_name() -> io::Result<String> {
+    input::pipe_name()
+}
+
+#[cfg(test)]
+pub(crate) use test_pipe::pipe_name;
+
+/// 测试专用的命名管道注入模块，避免单元测试误连用户正在运行的真实 Server。
+#[cfg(test)]
+pub(crate) mod test_pipe {
+    use std::{cell::RefCell, io};
+
+    thread_local! {
+        static NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(name: String) {
+        NAME.set(Some(name));
+    }
+
+    pub(crate) fn pipe_name() -> io::Result<String> {
+        NAME.with_borrow(Clone::clone)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+}
+
+/// 需等待所有待写文本同步到宿主后再执行的附加 UI/布局请求。
+#[derive(Default)]
+pub(crate) struct Requests {
+    pub open_emoji_panel: bool,
+    /// 请求向 Server 上报当前插入点位置，用于展示模式切换提示，值为对应的请求 ID。
+    pub mode_indicator: Option<u64>,
+    /// 标记是否需要重新上报 composition 锚点位置（重连后新连接不知道之前的窗口坐标）。
+    pub composition_layout: bool,
+}
+
+pub(crate) struct Session {
+    keyboard: Keyboard<Host>,
+    /// 当前 TIP 实例的随机标识；若生成失败则为 `None`，仅影响 Server 在断线重连后识别同一实例。
+    id: Option<TipId>,
+    /// 更新窗口当前已设置的下一次定时器截止时间。
+    armed: Option<keyboard::Time>,
+    link: Link,
+    started: Instant,
+    focused: bool,
+    unavailable: bool,
+    policy: Policy,
+    requests: Requests,
+    /// 最近一次写入宿主的编辑结果对应的输入序号 `seq`。
+    written: Seq,
+}
+
+impl Session {
+    /// 创建新的输入会话；`mode` 为宿主先前保存的输入模式，将作为初始模式传给 Server。
+    pub fn new(mode: Option<Mode>) -> Self {
+        Self {
+            keyboard: Keyboard::new(mode),
+            id: TipId::random().ok(),
+            armed: None,
+            link: Link::default(),
+            started: Instant::now(),
+            focused: false,
+            unavailable: false,
+            policy: Policy::default(),
+            requests: Requests::default(),
+            written: Seq::default(),
+        }
+    }
+
+    pub fn start(&mut self) -> io::Result<()> {
+        self.link.start(pipe_name()?)
+    }
+
+    pub fn notify(&self, window: HWND) {
+        self.link.notify(window);
+    }
+
+    /// 返回连接收件箱的共享引用，供宿主线程在未持有 [`Session`] 锁的情况下等待事件。
+    pub fn inbox(&self) -> Arc<Inbox> {
+        self.link.inbox()
+    }
+
+    // ------------------------------------------------------------ 状态
+
+    /// 返回当前已知的输入模式；尚未与 Server 同步完成时返回 `None`。
+    pub fn mode(&self) -> Option<Mode> {
+        self.keyboard.mode().copied()
+    }
+
+    /// 判断当前是否处于稳定态：既没有在途等待处理的按键，也没有尚未写入宿主的编辑内容。
+    pub fn is_settled(&self) -> bool {
+        self.keyboard.is_settled()
+    }
+
+    /// 当前是否无法连接到 Server。
+    pub fn is_unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// 返回宿主文档当前所显示内容对应的输入序号 `seq`。
+    pub fn shown_seq(&self) -> Seq {
+        if self.keyboard.needs_edit() {
+            self.written
+        } else {
+            self.keyboard.applied()
+        }
+    }
+
+    /// 计算距离下一次需要调用 [`Self::tick`] 的剩余时间，调用方应据此配置更新窗口的定时器。
+    pub fn arm(&mut self) -> Option<Duration> {
+        self.armed = self.keyboard.deadline();
+        self.armed
+            .map(|deadline| deadline.saturating_sub(self.now()))
+    }
+
+    /// 判断是否存在已超过截止时间但尚未触发 [`Self::tick`] 处理的超时任务。
+    #[cfg(test)]
+    pub fn is_overdue(&self) -> bool {
+        self.keyboard
+            .deadline()
+            .is_some_and(|deadline| deadline <= self.now())
+    }
+
+    /// 仅用于测试：模拟状态机误判连接已断开，但底层命名管道仍保持打开的场景。
+    #[cfg(test)]
+    pub fn forget_connection(&mut self) {
+        self.keyboard.disconnected();
+    }
+
+    pub fn is_output_overdue(&self) -> bool {
+        self.keyboard.is_output_overdue(self.now())
+    }
+
+    // ------------------------------------------------------------ 收发
+
+    /// 消费连接队列中已到达的事件，直到得出当前等待按键的处理结果（[`Verdict`]）或队列为空。
+    pub fn receive(&mut self, hand: &mut Option<Key>) -> Option<Verdict> {
+        while let Some(event) = self.link.try_next() {
+            let verdict = match event {
+                Event::Connected => {
+                    self.unavailable = false;
+                    self.keyboard.connected();
+                    None
+                }
+                Event::Disconnected => {
+                    self.disconnected();
+                    None
+                }
+                Event::Unavailable => {
+                    self.unavailable = true;
+                    None
+                }
+                Event::Received(received) => self.accept(received, hand),
+            };
+            self.send();
+            if verdict.is_some() {
+                return verdict;
+            }
+        }
+        None
+    }
+
+    fn accept(&mut self, received: FromServer, hand: &mut Option<Key>) -> Option<Verdict> {
+        let message = match received {
+            FromServer::Attached {
+                session,
+                position,
+                policy,
+                probes,
+            } => {
+                self.policy = policy;
+                self.requests.composition_layout = true;
+                ToTip::Attached {
+                    session,
+                    position,
+                    probes,
+                }
+            }
+            FromServer::Update { update, policy } => {
+                self.policy = policy;
+                ToTip::Update(self.read_update(update))
+            }
+            FromServer::Synced {
+                position,
+                mode_indicator,
+            } => {
+                self.requests.mode_indicator = mode_indicator.or(self.requests.mode_indicator);
+                ToTip::Synced(position)
+            }
+            FromServer::Probed(snapshot) => ToTip::Probed(Snapshot {
+                probe: snapshot.probe,
+                session: snapshot.session,
+                position: snapshot.position,
+                composition: snapshot.composition.map(Preedit::new),
+                candidates: snapshot.candidates,
+            }),
+            FromServer::Busy => ToTip::Busy,
+            FromServer::Candidate(action) => {
+                let candidates = Seq(action.candidates_seq);
+                self.keyboard
+                    .click(candidates, Action::Candidate(action), self.now());
+                return None;
+            }
+            FromServer::Rejected(_) | FromServer::Unknown => return None,
+        };
+        let verdict = self.keyboard.receive(message, self.now(), hand);
+        if self.keyboard.take_diverged() {
+            self.replace_link();
+        }
+        verdict
+    }
+
+    fn read_update(
+        &mut self,
+        update: Update<Output, Mode>,
+    ) -> Update<Reply<String, Preedit>, Mode> {
+        let is_awaited = self.keyboard.awaits(update.seq);
+        let result = update.result.map(|Outcome { output, candidates }| {
+            if is_awaited {
+                self.requests.open_emoji_panel |= output.open_emoji_panel;
+                self.requests.mode_indicator =
+                    output.mode_indicator.or(self.requests.mode_indicator);
+            }
+            let output = Reply {
+                handled: output.handled,
+                commit: output.commit,
+                preedit: output.composition.map(Preedit::new),
+            };
+            Outcome { output, candidates }
+        });
+        Update {
+            seq: update.seq,
+            cancel: update.cancel,
+            result,
+            mode: update.mode,
+        }
+    }
+
+    /// 将 [`Keyboard`] 状态机生成的待发协议消息全部推入发送队列，并在出现更早截止时间时唤醒更新窗口。
+    fn send(&mut self) {
+        while let Some(message) = self.keyboard.next_message(self.now()) {
+            let sender = Sender {
+                tip: self.id,
+                focused: self.focused,
+            };
+            if !self.link.send(ClientFrame::new(message, sender)) {
+                self.disconnected();
+            }
+        }
+        // 语言栏点击等非按键入口不会在返回后主动重新配置定时器，若出现更早的截止时间则唤醒更新窗口统一更新
+        let is_unarmed = self
+            .keyboard
+            .deadline()
+            .is_some_and(|deadline| self.armed.is_none_or(|armed| deadline < armed));
+        if is_unarmed {
+            self.link.wake();
+        }
+    }
+
+    fn replace_link(&mut self) {
+        self.link.replace();
+        self.disconnected();
+    }
+
+    fn disconnected(&mut self) {
+        self.policy = Policy::default();
+        self.keyboard.disconnected();
+    }
+
+    pub fn send_layout(&self, layout: Layout) {
+        self.link.send_layout(layout);
+    }
+
+    /// TIP 停用时向 Server 发送 `Detach` 通知。
+    pub fn detach(&mut self) {
+        if !self.link.send(detach()) {
+            self.disconnected();
+        }
+    }
+
+    // ------------------------------------------------------------ 输入
+
+    /// 推进状态机时间逻辑（详见 [`Keyboard::tick`]），并在检测到孤立或停滞连接时主动触发重连。
+    pub fn tick(&mut self, hand: &mut Option<Key>) {
+        let now = self.now();
+        let is_orphaned = self.link.is_open() && self.keyboard.is_orphaned(now);
+        if is_orphaned || self.keyboard.is_stalled(now) {
+            self.replace_link();
+        }
+        self.keyboard.tick(self.now(), hand);
+        self.send();
+    }
+
+    pub fn key_down(&mut self, key: Key) -> Verdict {
+        let verdict = self.keyboard.key_down(key, self.now());
+        self.send();
+        verdict
+    }
+
+    pub fn stop_waiting(&mut self) -> Verdict {
+        let verdict = self.keyboard.stop_waiting(self.now());
+        self.send();
+        verdict
+    }
+
+    pub fn take_back_key(&mut self) -> bool {
+        self.keyboard.take_back_key()
+    }
+
+    /// 处理按键抬起事件，返回是否应将该事件放行给宿主。
+    pub fn key_up(&mut self, key: Key) -> bool {
+        let passes = self.keyboard.key_up(&key.code, key.into(), self.now());
+        self.send();
+        passes
+    }
+
+    pub fn modifier_down(&mut self, key: Key, is_repeat: bool) {
+        self.keyboard
+            .modifier_down(key.code, key.into(), is_repeat, self.now());
+        self.send();
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.keyboard.event(Action::SetMode(mode), self.now());
+        self.send();
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        self.link.set_wanted(focused);
+        self.keyboard.set_focused(focused, self.now());
+        if focused && self.focused {
+            // 在已聚焦状态下直接切换到另一个输入框时，先向 Server 上报失焦再上报聚焦，以便服务端重置焦点状态
+            self.report_focus(false);
+        }
+        self.report_focus(focused);
+    }
+
+    fn report_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        // 即使没有需要取消的 composition，也要发送 Sync 让 Server 及时感知焦点变化
+        self.keyboard.sync();
+        self.send();
+    }
+
+    // ------------------------------------------------------------ 写入宿主
+
+    pub fn needs_edit(&self) -> bool {
+        self.keyboard.needs_edit()
+    }
+
+    pub fn edit(&mut self) -> Option<Edit<String, Preedit>> {
+        let edit = self.keyboard.edit();
+        self.written = self.keyboard.applied();
+        edit
+    }
+
+    pub fn next_key(&mut self) -> Option<(u16, Key)> {
+        self.keyboard.next_key()
+    }
+
+    pub fn key_returned(&mut self, id: u16) -> bool {
+        self.keyboard.key_returned(id)
+    }
+
+    /// 离开当前输入上下文并清理待办请求（详见 [`Keyboard::leave`]），返回需要保留在宿主中的未提交文本。
+    pub fn leave(&mut self) -> Option<String> {
+        self.requests = Requests::default();
+        let text = self.keyboard.leave();
+        self.send();
+        text
+    }
+
+    /// 仅当所有待写文本均已应用到宿主时，才取出并清空延后的 UI/布局请求。
+    pub fn take_requests(&mut self) -> Requests {
+        if self.needs_edit() {
+            Requests::default()
+        } else {
+            std::mem::take(&mut self.requests)
+        }
+    }
+
+    fn now(&self) -> keyboard::Time {
+        self.started.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_is_moved_to_a_character_boundary() {
+        for (cursor, expected) in [(0, 0), (1, 1), (2, 1), (3, 3), (4, 4), (u32::MAX, 4)] {
+            let preedit = Preedit::new(input::Composition {
+                preedit: "a😀b".into(),
+                cursor_utf16: cursor,
+                raw_input: String::new(),
+            });
+            assert_eq!(preedit.cursor_utf16, expected);
+        }
+    }
+}
