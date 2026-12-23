@@ -137,6 +137,10 @@ impl TextService {
         owner: &IUnknown,
     ) -> Result<()> {
         let context = document.and_then(|document| unsafe { document.GetTop().ok() });
+        self.focus_top(context, owner)
+    }
+
+    pub(super) fn focus_top(&self, context: Option<ITfContext>, owner: &IUnknown) -> Result<()> {
         let next = context
             .map(|context| self.ensure_context(context, owner))
             .transpose()?;
@@ -284,7 +288,7 @@ impl TextService {
             if let Ok(states) = service.lock(&service.contexts).map(|states| states.clone()) {
                 for state in states {
                     if !state.alive.load(Ordering::Acquire) {
-                        let _ = service.remove_context(&state.context, &session);
+                        let _ = service.remove_context(&state, &session);
                     }
                 }
             }

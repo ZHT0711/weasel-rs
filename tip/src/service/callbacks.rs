@@ -52,7 +52,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 let states = self.lock(&self.contexts)?.clone();
                 for state in states {
                     if unsafe { state.context.GetDocumentMgr().ok() }.as_ref() == Some(&document) {
-                        self.remove_context(&state.context, &self.to_interface())?;
+                        self.remove_context(&state, &self.to_interface())?;
                     }
                 }
             }
@@ -71,15 +71,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         })
     }
 
-    /// 新上下文压栈时建立会话状态并重新解析当前焦点。
-    ///
-    /// 刚压栈的 context 可能仍是宿主正在构造的临时对象；此处不读取它的
-    /// InputScope，后续只对真正取得焦点的栈顶 context 安排探测。
-    fn OnPushContext(&self, pic: Ref<'_, ITfContext>) -> Result<()> {
+    /// 压栈时只订阅取得焦点的栈顶 context。
+    fn OnPushContext(&self, _pic: Ref<'_, ITfContext>) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            if let Some(context) = pic.to_owned() {
-                self.ensure_context(context, &self.to_interface())?;
-            }
             self.follow_focus(&self.to_interface())
         })
     }
@@ -87,10 +81,19 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     /// 上下文出栈时移除其状态，再按 TSF 当前焦点恢复订阅。
     fn OnPopContext(&self, pic: Ref<'_, ITfContext>) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
-            if let Some(context) = pic.to_owned() {
-                self.remove_context(&context, &self.to_interface())?;
+            if let Some(context) = pic.to_owned()
+                && let Some(state) = self.find_context(&context)?
+            {
+                let owner = self.to_interface();
+                let focused = self.is_focused(&state)?;
+                self.remove_context(&state, &owner)?;
+                if focused {
+                    // OnPopContext 期间 GetTop 仍可能返回出栈对象；TSF 栈最多两层，只有栈底可能保留。
+                    let base = unsafe { context.GetDocumentMgr().and_then(|doc| doc.GetBase()) };
+                    self.focus_top(base.ok().filter(|base| *base != context), &owner)?;
+                }
             }
-            self.follow_focus(&self.to_interface())
+            Ok(())
         })
     }
 }

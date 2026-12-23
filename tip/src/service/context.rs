@@ -4,6 +4,7 @@
 use super::*;
 
 static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
+pub(super) const MAX_CONTEXTS: usize = 32;
 
 /// 一个 TSF 文本上下文对应的 Rust 状态与 COM 资源集合。
 ///
@@ -121,10 +122,21 @@ impl TextService {
         if let Some(state) = self.find_context(&context)? {
             return Ok(state);
         }
-        if !self.activated.load(Ordering::Acquire) || self.lock(&self.contexts)?.len() >= 32 {
+        if !self.activated.load(Ordering::Acquire) {
             return Err(Error::from_hresult(boundary::E_FAIL));
         }
         let generation = self.generation.load(Ordering::Acquire);
+        // 宿主可同时保留大量文档，优先释放最早登记的闲置 context。
+        if self.lock(&self.contexts)?.len() >= MAX_CONTEXTS {
+            let focused = *self.lock(&self.focused_context)?;
+            let idle = self
+                .lock(&self.contexts)?
+                .iter()
+                .find(|state| Some(state.id) != focused && !state.editing.load(Ordering::Acquire))
+                .cloned()
+                .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
+            self.remove_context(&idle, owner)?;
+        }
         let state = Arc::new(ContextState {
             identity: context.cast()?,
             context,
@@ -162,7 +174,12 @@ impl TextService {
             state.stop();
             return Err(error);
         }
-        self.lock(&self.contexts)?.push(state.clone());
+        // 订阅和退订都可能重入，发布前再次检查容量。
+        let mut contexts = self.lock(&self.contexts)?;
+        if contexts.len() >= MAX_CONTEXTS {
+            return Err(Error::from_hresult(boundary::E_FAIL));
+        }
+        contexts.push(state.clone());
         Ok(state)
     }
 
@@ -208,20 +225,16 @@ impl TextService {
     }
 
     /// 停止并移除指定上下文；仍在编辑时保留它，稍后重试。
-    pub(super) fn remove_context(&self, context: &ITfContext, owner: &IUnknown) -> Result<()> {
-        let Some(state) = self.find_context(context)? else {
-            return Ok(());
-        };
-        if self.is_focused(&state)? {
+    pub(super) fn remove_context(&self, state: &ContextState, owner: &IUnknown) -> Result<()> {
+        if self.is_focused(state)? {
             self.focus_context(None, owner)?;
         }
         if !state.stop() {
             self.faulted.request_maintenance();
             return Ok(());
         }
-        let mut contexts = std::mem::take(&mut *self.lock(&self.contexts)?);
-        contexts.retain(|known| known.id != state.id);
-        *self.lock(&self.contexts)? = contexts;
+        self.lock(&self.contexts)?
+            .retain(|known| known.id != state.id);
         Ok(())
     }
 }

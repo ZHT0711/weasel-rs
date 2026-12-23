@@ -41,6 +41,7 @@ struct Document {
 }
 
 struct Desk {
+    client: TfClientId,
     service: ComObject<TextService>,
     server: Server,
     documents: Vec<Document>,
@@ -66,6 +67,7 @@ impl Desk {
         let documents = (0..2).map(|_| document(&thread_mgr, client)).collect();
         let service = ComObject::new(TextService::new());
         let desk = Self {
+            client,
             service: service.clone(),
             server,
             documents,
@@ -163,7 +165,7 @@ impl Desk {
                 }
             };
             assert!(eaten.unwrap().as_bool());
-        } else if !released {
+        } else if !released && virtual_key != VK_SHIFT as u16 {
             let text = match virtual_key {
                 ENTER => "\n".to_owned(),
                 key => char::from(key as u8).to_ascii_lowercase().to_string(),
@@ -229,8 +231,12 @@ impl Drop for Desk {
 }
 
 fn document(thread_mgr: &ITfThreadMgr, client: TfClientId) -> Document {
-    let store = TextStore::new();
     let manager = unsafe { thread_mgr.CreateDocumentMgr() }.unwrap();
+    push_context(manager, client)
+}
+
+fn push_context(manager: ITfDocumentMgr, client: TfClientId) -> Document {
+    let store = TextStore::new();
     let mut context = None;
     let mut cookie = TfEditCookie::default();
     let unknown: IUnknown = store.to_interface();
@@ -402,6 +408,45 @@ fn a_composition_lost_by_the_server_is_cleared_without_any_key() {
         desk.type_keys("\nhao ");
         desk.text(0).ends_with("HAO")
     });
+}
+
+#[test]
+fn popping_a_focused_context_restores_only_the_remaining_context() {
+    let desk = Desk::new();
+    let doc = &desk.documents[0];
+    let top = push_context(doc.manager.clone(), desk.client);
+    let focused = || {
+        desk.service
+            .focused_state()
+            .unwrap()
+            .map(|state| state.context.clone())
+    };
+    assert_eq!(focused().as_ref(), Some(&top.context));
+    unsafe { doc.manager.Pop(0) }.unwrap();
+    assert_eq!(focused().as_ref(), Some(&doc.context));
+    assert!(desk.service.find_context(&top.context).unwrap().is_none());
+    unsafe { doc.manager.Pop(TF_POPF_ALL) }.unwrap();
+    desk.pump();
+    assert!(desk.service.find_context(&doc.context).unwrap().is_none());
+}
+
+#[test]
+fn switching_across_many_documents_keeps_accepting_keys() {
+    let mut desk = Desk::new();
+    for _ in 0..super::context::MAX_CONTEXTS {
+        desk.documents.push(document(&desk.thread_mgr, desk.client));
+        desk.focus(desk.documents.len() - 1);
+        for mode in [Mode::Ascii, Mode::Chinese] {
+            desk.press(VK_SHIFT as u16);
+            desk.wait_for("Shift 切换模式", || {
+                desk.service.session.try_lock().unwrap().mode() == Some(mode)
+            });
+        }
+    }
+    assert!(desk.service.contexts.try_lock().unwrap().len() <= super::context::MAX_CONTEXTS);
+    desk.focus(0);
+    desk.type_keys("ni ");
+    desk.wait_for_text(desk.focused, "NI");
 }
 
 #[test]

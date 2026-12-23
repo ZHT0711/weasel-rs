@@ -22,6 +22,7 @@ use weasel_ipc_core::server::{Engine, Reaction, Sessions, Work};
 
 /// X11 键码 `XK_Return`。
 const RETURN: i32 = 0xff0d;
+const SHIFT_L: i32 = 0xffe1;
 const POLL: Duration = Duration::from_millis(5);
 
 pub struct Server {
@@ -232,6 +233,10 @@ impl Engine for Uppercase {
     fn process(&mut self, action: Action) -> Reaction<Output> {
         let mut commit = String::new();
         let handled = match action {
+            Action::Key(key) if key.released && key.keycode == SHIFT_L => {
+                self.is_ascii = !self.is_ascii;
+                true
+            }
             Action::Key(key) if !key.released => match u8::try_from(key.keycode) {
                 Ok(letter @ b'a'..=b'z') if !self.is_ascii => {
                     self.composing.push(letter.into());
