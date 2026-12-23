@@ -275,13 +275,19 @@ fn a_key_after_text_waits_until_the_host_accepts_the_text() {
 
 #[test]
 fn a_key_handled_by_the_engine_does_not_reach_the_host() {
-    const TIMES: usize = 10;
     let desk = Desk::new();
-    for _ in 0..TIMES {
-        desk.press(F4);
-    }
-    // 引擎偶尔可能未能在同步等待窗口内及时返回，此时按键会按规约放行给宿主
-    assert!(desk.text(0).len() < TIMES / 2);
+    // 按照 SyncTimeout，已有 preedit 时同步等待超时也必须保留 F4，等待引擎判定。
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.press(F4);
+    desk.wait_for("处理完 F4", || {
+        desk.service
+            .session
+            .try_lock()
+            .is_ok_and(|s| s.is_settled())
+    });
+    assert_eq!(desk.text(0), "ni");
+    assert!(desk.is_composing());
 }
 
 #[test]
