@@ -42,6 +42,8 @@ pub struct TextStore {
     failing_read: Cell<Option<FailingRead>>,
     /// 标记 TSF 已请求 InputScope，待 `RetrieveRequestedAttrs` 取走。
     is_scope_requested: Cell<bool>,
+    text_refusals: Cell<u32>,
+    selection_refusals: Cell<u32>,
     lock: Cell<u32>,
     postponed: Cell<u32>,
     /// 记录最近一次进入 composition 时文档中已有的文本内容。
@@ -59,6 +61,8 @@ impl TextStore {
             fails_scope: Rc::default(),
             failing_read: Cell::default(),
             is_scope_requested: Cell::new(false),
+            text_refusals: Cell::new(0),
+            selection_refusals: Cell::new(0),
             lock: Cell::new(0),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
@@ -104,6 +108,23 @@ impl TextStore {
         if let Some(sink) = self.sink() {
             let _ = unsafe { sink.OnSelectionChange() };
         }
+    }
+
+    pub fn select_all(&self) {
+        self.selection.set((0, self.end()));
+        if let Some(sink) = self.sink() {
+            let _ = unsafe { sink.OnSelectionChange() };
+        }
+    }
+
+    /// 让接下来 `times` 次文本写入失败。
+    pub fn refuse_text(&self, times: u32) {
+        self.text_refusals.set(times);
+    }
+
+    /// 让接下来 `times` 次选区更新失败。
+    pub fn refuse_selection(&self, times: u32) {
+        self.selection_refusals.set(times);
     }
 
     pub fn set_password(&self, is_password: bool) {
@@ -177,6 +198,16 @@ impl TextStore {
 
     fn end(&self) -> i32 {
         self.text.borrow().len() as i32
+    }
+}
+
+fn refuse(refusals: &Cell<u32>) -> Result<()> {
+    match refusals.get().checked_sub(1) {
+        Some(left) => {
+            refusals.set(left);
+            fail(E_FAIL.0)
+        }
+        None => Ok(()),
     }
 }
 
@@ -287,6 +318,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
 
     fn SetSelection(&self, _: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
         self.check_lock(TS_LF_READWRITE)?;
+        refuse(&self.selection_refusals)?;
         let selection = unsafe { &*selection };
         self.selection.set((selection.acpStart, selection.acpEnd));
         Ok(())
@@ -341,6 +373,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         length: u32,
     ) -> Result<TS_TEXTCHANGE> {
         self.check_lock(TS_LF_READWRITE)?;
+        refuse(&self.text_refusals)?;
         if start < 0 || end > self.end() || start > end {
             return fail(TS_E_INVALIDPOS);
         }

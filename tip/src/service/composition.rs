@@ -13,7 +13,12 @@ pub(super) struct Leftover {
     pub composition: ITfComposition,
     /// 结束 composition 时用于替换其范围的文本；为 `None` 时保留宿主文档中的现有内容不变。
     pub text: Option<String>,
+    /// 已尝试收尾的次数，达到 [`FINISH_ATTEMPTS`] 后不再主动重试。
+    pub attempts: u32,
 }
+
+/// 单个残留 composition 的最大主动重试次数。
+const FINISH_ATTEMPTS: u32 = 8;
 
 /// 退出当前 composition 时，对尚未 commit 的 preedit 文本的处理策略。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +121,14 @@ impl TextService {
     ) -> Result<()> {
         let has_composition = self.lock(&state.composition)?.is_some();
         if !edit.text.is_empty() || (has_composition && edit.preedit.is_none()) {
-            self.commit(state, &edit.text, ec, owner)?;
+            let moved_caret = self.commit(state, &edit.text, ec, owner)?;
+            if let Err(error) = moved_caret {
+                // 上屏后光标没移到文本末尾；如果后面还要写 preedit，继续写入会错位
+                if edit.preedit.is_some() {
+                    return Err(error);
+                }
+                report("commit-caret", None, error);
+            }
         }
         if let Some(preedit) = edit.preedit {
             self.show(state, &preedit, ec, owner)?;
@@ -131,24 +143,81 @@ impl TextService {
     /// 即使当前尚未处于 composition 中，也会先启动一个临时 composition 再写入并结束：
     /// 部分通过 IMM32 兼容层接入的宿主（例如 WezTerm）仅将 composition 结束时的文本视为正常上屏内容，
     /// 若直接插入文本，它们会将其误当作普通键盘按键处理。
+    ///
+    /// 返回值区分两种失败：外层 `Err` 表示文本未写入，内层 `Err` 表示文本已写入但移动光标失败。
+    /// 无论哪一步出错，composition 都会尝试结束，失败时转入待收尾队列。
     fn commit(
         &self,
-        state: &ContextState,
+        state: &Arc<ContextState>,
         text: &str,
         ec: TfEditCookie,
         owner: &IUnknown,
-    ) -> Result<()> {
-        let active = self.composition(state, ec, owner)?;
+    ) -> Result<Result<()>> {
+        let shows_preedit = self.lock(&state.composition)?.is_some();
+        let composition = self.composition(state, ec, owner)?;
+        self.lock(&state.layout)?.clear_point_anchor();
         // 提前清空本地 composition 引用，避免写入过程中宿主触发 OnCompositionTerminated 造成重复收尾
         *self.lock(&state.composition)? = None;
-        self.lock(&state.layout)?.clear_point_anchor();
-        let range = unsafe { active.GetRange()? };
-        self.clear_display_attribute_best_effort(&state.context, ec, &range);
-        set_range_text(&range, ec, text)?;
-        collapse_end(&range, ec)?;
-        set_selection(&state.context, ec, &range, 0)?;
-        // 宿主可能在写入期间已自行结束该 composition，此处忽略 EndComposition 的错误
-        let _ = unsafe { active.EndComposition(ec) };
+        let mut leftover = Leftover {
+            state: state.clone(),
+            composition,
+            text: Some(text.to_owned()),
+            attempts: 0,
+        };
+        let written = self.settle_text(&mut leftover, ec, shows_preedit);
+        let moved_caret = written
+            .as_ref()
+            .map(|range| {
+                collapse_end(range, ec)?;
+                set_selection(&state.context, ec, range, 0)
+            })
+            .unwrap_or(Ok(()));
+        self.end(leftover, ec)?;
+        written.map(|_| moved_caret)
+    }
+
+    /// 将 `leftover.text` 写入 composition 范围；为 `None` 时仅清除显示属性。
+    ///
+    /// 写入失败时会尝试清空该范围，避免残留未提交的原始输入；若清空也失败，则把
+    /// `leftover.text` 置为空串，留待后续重试继续清空。
+    ///
+    /// `shows_preedit` 为 `false` 表示 composition 刚为上屏而创建，其范围仍是用户原先选中的文字，此时不清空。
+    fn settle_text(
+        &self,
+        leftover: &mut Leftover,
+        ec: TfEditCookie,
+        shows_preedit: bool,
+    ) -> Result<ITfRange> {
+        let text = leftover.text.take();
+        // 后续任一步骤失败时，重试只负责清空范围，不再重发原文本
+        leftover.text = (shows_preedit && text.is_some()).then(String::new);
+        let range = unsafe { leftover.composition.GetRange()? };
+        self.clear_display_attribute_best_effort(&leftover.state.context, ec, &range);
+        if let Some(text) = text
+            && let Err(error) = set_range_text(&range, ec, &text)
+        {
+            if shows_preedit && set_range_text(&range, ec, "").is_ok() {
+                leftover.text = None;
+            }
+            return Err(error);
+        }
+        leftover.text = None;
+        Ok(range)
+    }
+
+    /// 结束 composition；若仍有文本待清空或宿主拒绝结束，则放回队列稍后重试，达到次数上限后放弃。
+    fn end(&self, leftover: Leftover, ec: TfEditCookie) -> Result<()> {
+        let is_last = leftover.attempts >= FINISH_ATTEMPTS;
+        let is_ended = (leftover.text.is_none() || is_last)
+            && match unsafe { leftover.composition.EndComposition(ec) }.ok() {
+                Ok(()) => true,
+                // 宿主已自行结束该 composition 时返回 `E_UNEXPECTED`
+                Err(error) => error.code() == bindings::E_UNEXPECTED,
+            };
+        if !is_ended && !is_last {
+            self.lock(&self.leftovers)?.push(leftover);
+            self.faulted.request_maintenance();
+        }
         Ok(())
     }
 
@@ -212,6 +281,7 @@ impl TextService {
                 state,
                 composition,
                 text,
+                attempts: 0,
             });
             self.wake();
         }
@@ -232,30 +302,26 @@ impl TextService {
     /// 在 edit session 中收尾一个残留的 composition，同时尽量保持用户当前的选区不变。
     pub(super) fn finish(
         &self,
-        leftover: Leftover,
+        mut leftover: Leftover,
         ec: TfEditCookie,
         ended_by_host: bool,
     ) -> Result<()> {
-        let Leftover {
-            state,
-            composition,
-            text,
-        } = leftover;
-        let range = unsafe { composition.GetRange()? };
+        leftover.attempts += 1;
+        let state = leftover.state.clone();
         let selection = selection(&state.context, ec);
-        self.clear_display_attribute_best_effort(&state.context, ec, &range);
-        if let Some(text) = text
-            && !is_deleted_by_host(&state, &range, ec)?
-        {
-            set_range_text(&range, ec, &text)?;
+        let is_deleted = unsafe { leftover.composition.GetRange() }
+            .and_then(|range| is_deleted_by_host(&state, &range, ec));
+        if is_deleted.unwrap_or(false) {
+            leftover.text = None;
         }
+        let written = self.settle_text(&mut leftover, ec, true);
         if !ended_by_host {
-            let _ = unsafe { composition.EndComposition(ec) };
+            self.end(leftover, ec)?;
         }
         if let Ok(Some((range, style))) = selection {
             restore_selection(&state.context, ec, range, style)?;
         }
-        Ok(())
+        written.map(drop)
     }
 
     /// 记录当前插入点位置，并返回它相较于上次记录是否发生了位移；若此前尚无记录，同样返回 `true`。

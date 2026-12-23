@@ -838,3 +838,51 @@ fn a_key_eaten_in_the_test_is_still_eaten_when_the_field_becomes_secure() {
     assert!(desk.key_down_callback(b'N'.into(), false));
     assert!(!desk.key_down_callback(b'I'.into(), true));
 }
+
+/// 对应 `HostText.tla` 的 `NoRawFallback` 与 `AbandonedSettles`：拒写 1 次时当场清空，拒写 2 次时延后重试清空。
+#[test]
+fn a_refused_commit_leaves_neither_text_nor_composition() {
+    for refusals in [1, 2] {
+        let desk = Desk::new();
+        desk.type_keys("ni");
+        desk.wait_for_text(0, "ni");
+        desk.store().refuse_text(refusals);
+        desk.type_keys(" ");
+        desk.wait_for("结束组字", || !desk.is_composing());
+        assert_eq!(desk.text(0), "");
+        desk.type_keys("hao ");
+        desk.wait_for_text(0, "HAO");
+    }
+}
+
+/// 临时 composition 的范围是用户原先选中的文字，拒写后不能清空。
+#[test]
+fn a_refused_commit_keeps_the_selected_text() {
+    let desk = Desk::new();
+    desk.store().type_natively("original");
+    desk.store().select_all();
+    desk.pump();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    std::thread::sleep(Duration::from_millis(50));
+    desk.pump();
+    desk.store().refuse_text(1);
+    desk.store().set_editing(Editing::Allowed);
+    desk.pump();
+    assert!(!desk.is_composing());
+    assert_eq!(desk.text(0), "original");
+    desk.type_keys("hao ");
+    desk.wait_for_text(0, "HAO");
+}
+
+#[test]
+fn a_refused_caret_move_keeps_the_committed_text() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.store().refuse_selection(1);
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NI");
+    assert!(!desk.is_composing());
+}

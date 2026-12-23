@@ -343,6 +343,7 @@ fn main() {
             "Windows.Win32.E_NOINTERFACE",
             "Windows.Win32.E_POINTER",
             "Windows.Win32.E_FAIL",
+            "Windows.Win32.E_UNEXPECTED",
             "Windows.Win32.S_OK",
             "Windows.Win32.S_FALSE",
         ])
