@@ -302,8 +302,8 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
 }
 
 impl ITfCompartmentEventSink_Impl for TextService_Impl {
-    /// compartment 变更通知目前不需额外处理，仍由边界守卫隔离故障。
+    /// 宿主修改标准输入模式 compartment 时，同步切换 Rime 的输入模式。
     fn OnChange(&self, _rguid: *const GUID) -> Result<()> {
-        boundary::guard(Some(&self.faulted), || Ok(()))
+        boundary::guard(Some(&self.faulted), || self.follow_host_mode())
     }
 }

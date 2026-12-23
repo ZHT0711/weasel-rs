@@ -79,6 +79,10 @@ mod Windows {
                     0x1713dd5a_68e7_4a5b_9af6_592a595c778d;
                 const GUID_COMPARTMENT_EMPTYCONTEXT: GUID =
                     0xd7487dbf_804e_41c5_894d_ad96fd4eea13;
+                const GUID_COMPARTMENT_KEYBOARD_OPENCLOSE: GUID =
+                    0x58273aad_01bb_4164_95c6_755ba0b5162d;
+                const GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION: GUID =
+                    0xccf05dd8_4a87_11d7_a6e2_00065b84435c;
                 const GUID_COMPARTMENT_KEYBOARD_DISABLED: GUID =
                     0x71a5b253_1951_466b_9fbc_9c8808fa84f2;
 

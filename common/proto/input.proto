@@ -128,7 +128,8 @@ message Key {
   bool released = 3;
 }
 
-// 显式切换中英文模式。若因连接故障丢失，与普通按键一样不再补偿重发。
+// 显式切换中英文模式。协议层与普通按键一样处理，已取消的请求不再补发。
+// 若宿主的 compartment 仍要求切换，TIP 可用新的 seq 发起另一条 SetMode。
 message SetMode {
   bool ascii_mode = 1;
 }

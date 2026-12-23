@@ -140,6 +140,8 @@ pub(crate) struct Session {
     unavailable: bool,
     policy: Policy,
     requests: Requests,
+    /// 宿主要求切换到的模式及其请求序号；`None` 序号表示尚未成功排队。Server 处理完后清除。
+    mode_request: Option<(Mode, Option<Seq>)>,
     /// 最近一次 Update 附带的当前页候选，仅在 composition 期间有效。
     candidates: CandidatePage,
     /// 宿主是否要求隐藏外部候选窗（自行绘制）；为 `true` 时不上报候选窗锚点。
@@ -163,6 +165,7 @@ impl Session {
             unavailable: false,
             policy: Policy::default(),
             requests: Requests::default(),
+            mode_request: None,
             candidates: CandidatePage::default(),
             hides_candidates: false,
             written: Seq::default(),
@@ -188,6 +191,11 @@ impl Session {
     /// 返回当前已知的输入模式；尚未与 Server 同步完成时返回 `None`。
     pub fn mode(&self) -> Option<Mode> {
         self.keyboard.mode().copied()
+    }
+
+    /// 判断宿主要求的模式切换是否仍未完成。
+    pub fn is_switching_mode(&self) -> bool {
+        self.mode_request.is_some()
     }
 
     /// 判断当前是否处于稳定态：既没有在途等待处理的按键，也没有尚未写入宿主的编辑内容。
@@ -311,6 +319,8 @@ impl Session {
             FromServer::Rejected(_) | FromServer::Unknown => return None,
         };
         let verdict = self.keyboard.receive(message, self.now(), hand);
+        let applied = self.keyboard.applied();
+        self.mode_request.take_if(|(_, seq)| *seq == Some(applied));
         if self.keyboard.take_diverged() {
             self.replace_link();
         }
@@ -425,6 +435,7 @@ impl Session {
             self.replace_link();
         }
         self.keyboard.tick(self.now(), hand);
+        self.renew_mode_request();
         self.send();
     }
 
@@ -452,14 +463,41 @@ impl Session {
     }
 
     pub fn modifier_down(&mut self, key: Key, is_repeat: bool) {
+        self.renew_mode_request();
         self.keyboard
             .modifier_down(key.code, key.into(), is_repeat, self.now());
         self.send();
     }
 
+    /// 按用户的操作切换模式，取代宿主先前的要求。
     pub fn set_mode(&mut self, mode: Mode) {
+        self.mode_request = None;
         self.keyboard.event(Action::SetMode(mode), self.now());
         self.send();
+    }
+
+    /// 按宿主的要求切换模式，直到 Server 处理完成。
+    pub fn request_mode(&mut self, mode: Mode) {
+        self.mode_request = Some((mode, None));
+        self.renew_mode_request();
+        self.send();
+    }
+
+    /// 放行按键或切换输入框会取消在途请求，宿主通过 compartment 指定的目标模式仍然有效。
+    /// 若仍需切换，在下一个按键前生成新的 `E` 事件（见 WeaselIpc），不复用已取消的 seq。
+    fn renew_mode_request(&mut self) {
+        let Some((mode, seq)) = self.mode_request else {
+            return;
+        };
+        if seq.is_some_and(|seq| !self.keyboard.is_void(seq)) {
+            return;
+        }
+        self.mode_request = if seq.is_some() && self.mode() == Some(mode) {
+            None
+        } else {
+            let seq = self.keyboard.event(Action::SetMode(mode), self.now());
+            Some((mode, seq))
+        };
     }
 
     pub fn set_focused(&mut self, focused: bool) {

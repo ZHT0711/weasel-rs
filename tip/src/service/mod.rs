@@ -104,6 +104,12 @@ pub(crate) struct TextService {
     leftovers: Mutex<Vec<composition::Leftover>>,
     /// 已持久化写入宿主 compartment 的输入模式缓存，用于避免重复写入。
     remembered_mode: Mutex<Option<Mode>>,
+    /// 已响应宿主标准 compartment 变更而向 Server 请求、但尚未确认的目标输入模式。
+    requested_mode: Mutex<Option<Mode>>,
+    /// 标记正在主动写入标准 compartment，用于忽略由此触发的 `OnChange` 回调。
+    publishing_mode: AtomicBool,
+    /// 标准输入模式 compartment 的事件订阅 cookie。
+    mode_cookies: Mutex<Vec<(GUID, u32)>>,
     /// 用于在 TSF 回调之外请求维护的窗口。
     update_window: Mutex<Option<update_window::UpdateWindow>>,
     /// 当前通过 TSF UIElement 接口向宿主暴露的候选列表。
@@ -164,6 +170,9 @@ impl TextService {
             passed_replay: Mutex::new(None),
             leftovers: Mutex::new(Vec::new()),
             remembered_mode: Mutex::new(None),
+            requested_mode: Mutex::new(None),
+            publishing_mode: AtomicBool::new(false),
+            mode_cookies: Mutex::new(Vec::new()),
             update_window: Mutex::new(None),
             candidate_list: Mutex::new(None),
             language_bar: Mutex::new(None),

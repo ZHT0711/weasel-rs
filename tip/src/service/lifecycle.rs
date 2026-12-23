@@ -53,6 +53,9 @@ impl TextService {
                     }
                 }
             }
+            if let Err(error) = self.attach_mode_compartments(&owner) {
+                crate::rpc_diagnostics::report("input-mode-attach", None, error);
+            }
             self.follow_focus(&owner)
         })();
         if result.is_err() {
@@ -165,6 +168,9 @@ impl TextService {
         use boundary::{cleanup, try_teardown};
         cleanup(|| {
             let _ = self.withdraw_candidates();
+        });
+        cleanup(|| {
+            let _ = self.detach_mode_compartments();
         });
         let bar = try_teardown(&self.language_bar).and_then(|mut bar| bar.take());
         cleanup(|| {

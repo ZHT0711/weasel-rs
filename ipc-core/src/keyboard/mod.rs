@@ -257,6 +257,11 @@ impl<Host: Types> Keyboard<Host> {
         self.client.awaits(seq)
     }
 
+    /// 判断 `seq` 是否已被取消（不大于当前取消水位）。
+    pub fn is_void(&self, seq: Seq) -> bool {
+        self.client.is_void(seq)
+    }
+
     /// 返回下一次需要调用 [`Self::tick`] 的最早截止时刻（可能已早于当前时间）。
     pub fn deadline(&self) -> Option<Time> {
         let resume = self

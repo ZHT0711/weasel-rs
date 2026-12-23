@@ -65,6 +65,13 @@ impl Desk {
     }
 
     fn with_server(server: Server) -> Self {
+        let desk = Self::activate(server);
+        desk.wait_for("会话", || desk.mode().is_some());
+        desk
+    }
+
+    /// 激活 TIP，但不等待其连接到 Server。
+    fn activate(server: Server) -> Self {
         let apartment = ComApartment::initialize_sta().unwrap();
         test_pipe::set(server.pipe_name.clone());
 
@@ -88,9 +95,6 @@ impl Desk {
         let clients: ITfClientId = desk.thread_mgr.cast().unwrap();
         let tip = unsafe { clients.GetClientId(&CLSID_TIP) }.unwrap();
         unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.unwrap();
-        desk.wait_for("会话", || {
-            service.session.try_lock().unwrap().mode().is_some()
-        });
         desk
     }
 
@@ -120,6 +124,32 @@ impl Desk {
 
     fn text(&self, document: usize) -> String {
         self.documents[document].store.text()
+    }
+
+    fn compartment(&self, guid: &GUID) -> ITfCompartment {
+        let compartments: ITfCompartmentMgr = self.thread_mgr.cast().unwrap();
+        unsafe { compartments.GetCompartment(guid) }.unwrap()
+    }
+
+    fn compartment_value(&self, guid: &GUID) -> i32 {
+        let value = unsafe { self.compartment(guid).GetValue() }.unwrap();
+        unsafe { value.Anonymous.Anonymous.Anonymous.lVal }
+    }
+
+    /// 模拟宿主修改 compartment 值。
+    fn set_compartment(&self, guid: &GUID, number: i32) {
+        let mut value = VARIANT::default();
+        unsafe {
+            let inner = &mut *value.Anonymous.Anonymous;
+            inner.vt = VARTYPE(VT_I4 as u16);
+            inner.Anonymous.lVal = number;
+            self.compartment(guid).SetValue(self.client, &value)
+        }
+        .unwrap();
+    }
+
+    fn mode(&self) -> Option<Mode> {
+        self.service.session.try_lock().unwrap().mode()
     }
 
     fn has_text_to_write(&self) -> bool {
@@ -1064,4 +1094,101 @@ fn the_code_drawn_by_the_renderer_stays_out_of_the_document() {
     assert_eq!(desk.text(0), "");
     desk.type_keys(" ");
     desk.wait_for_text(0, "NX");
+}
+
+#[test]
+fn the_host_and_rime_share_the_input_mode() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    const CONVERSION: GUID = GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION;
+    const NATIVE: i32 = TF_CONVERSIONMODE_NATIVE;
+    let desk = Desk::new();
+    let host_mode = || {
+        let is_native = desk.compartment_value(&CONVERSION) & NATIVE != 0;
+        Mode::from_ascii(!is_native || desk.compartment_value(&OPEN) == 0)
+    };
+    desk.wait_for("公布中文", || host_mode() == Mode::Chinese);
+    desk.press(VK_SHIFT as u16);
+    desk.wait_for("公布英文", || host_mode() == Mode::Ascii);
+
+    desk.set_compartment(&CONVERSION, NATIVE);
+    desk.wait_for("宿主切换到中文", || {
+        desk.mode() == Some(Mode::Chinese)
+    });
+    desk.set_compartment(&OPEN, 0);
+    desk.wait_for("宿主关闭键盘", || desk.mode() == Some(Mode::Ascii));
+    desk.set_compartment(&OPEN, 1);
+    desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Chinese));
+
+    // 首次修改尚未被 Server 确认时立刻改回，最终应以最后一次为准
+    desk.set_compartment(&OPEN, 0);
+    desk.set_compartment(&OPEN, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    desk.pump();
+    assert_eq!(desk.mode(), Some(Mode::Chinese));
+    assert_eq!(host_mode(), Mode::Chinese);
+}
+
+#[test]
+fn the_host_changes_the_input_mode_before_the_server_connects() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    for is_reopened in [false, true] {
+        let server = Server::start();
+        server.set_hangs(true);
+        let desk = Desk::activate(server);
+        desk.set_compartment(&OPEN, 0);
+        if is_reopened {
+            desk.set_compartment(&OPEN, 1);
+        }
+        assert_eq!(desk.mode(), None);
+        desk.server.set_hangs(false);
+        desk.wait_for("会话", || desk.mode().is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        desk.pump();
+        assert_eq!(desk.mode(), Some(Mode::from_ascii(!is_reopened)));
+        assert_eq!(desk.compartment_value(&OPEN), i32::from(is_reopened));
+
+        desk.set_compartment(&OPEN, 1);
+        desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Chinese));
+    }
+}
+
+/// 连接 Server 前宿主关闭键盘后，随即输入的按键也应按英文处理。
+#[test]
+fn keys_typed_after_the_host_closes_the_keyboard_are_english_before_the_server_connects() {
+    let server = Server::start();
+    server.set_hangs(true);
+    let desk = Desk::activate(server);
+    desk.set_compartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0);
+    assert_eq!(desk.mode(), None);
+    desk.type_keys("ni ");
+    desk.server.set_hangs(false);
+    desk.wait_for_text(0, "ni ");
+    desk.wait_for("切换到英文", || desk.mode() == Some(Mode::Ascii));
+}
+
+/// 放行 Enter 和切换输入框都会取消未完成的输入，宿主要求的模式切换不能随之丢失。
+#[test]
+fn a_mode_requested_by_the_host_survives_a_cancel() {
+    for changes_field in [false, true] {
+        let server = Server::start();
+        server.set_hangs(true);
+        let mut desk = Desk::activate(server);
+        desk.set_compartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0);
+        assert_eq!(desk.mode(), None);
+        let expected = if changes_field {
+            desk.focus_at_once(1);
+            "ni "
+        } else {
+            desk.type_keys("\n");
+            "\nni "
+        };
+        desk.type_keys("ni ");
+        desk.server.set_hangs(false);
+        desk.wait_for_text(changes_field.into(), expected);
+        desk.wait_for("切换到英文", || desk.mode() == Some(Mode::Ascii));
+        assert_eq!(
+            desk.compartment_value(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE),
+            0
+        );
+    }
 }
