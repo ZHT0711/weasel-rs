@@ -46,6 +46,4 @@ pub(super) mod runtime {
     pub const SERVER_INCOMING_CAPACITY: usize = 64;
     /// 服务端 writer 前的有序响应/事件容量。
     pub const SERVER_OUTGOING_CAPACITY: usize = 64;
-    /// Windows 扩展长度路径允许的 UTF-16 code unit 数量。
-    pub const PROCESS_PATH_BUFFER_LEN: usize = 32_768;
 }

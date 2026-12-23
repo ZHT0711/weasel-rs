@@ -5,11 +5,14 @@
 //! 不构成身份认证；实际访问控制由管道安全描述符提供。
 
 use tokio::{
-    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
+    net::windows::named_pipe::NamedPipeServer,
     sync::{Mutex, mpsc, oneshot, watch},
 };
 
-use crate::message::{Envelope, PeerRole};
+use crate::{
+    message::{Envelope, PeerRole},
+    pipe::{PipeAccess, PipeListener},
+};
 
 use super::{RpcError, limits::runtime};
 
@@ -26,11 +29,10 @@ use connection::Outgoing;
 /// 监听器本身不提供身份认证；使用 [`RpcServer::with_role`] 可严格限制协议角色，
 /// 而 [`RpcServer::new`] 为兼容现有调用方还允许未指定角色。
 pub struct RpcServer {
-    pipe_name: String,
     instance_id: u64,
     role: PeerRole,
     allow_unspecified_peer: bool,
-    next_instance: Mutex<Option<NamedPipeServer>>,
+    listener: PipeListener,
 }
 
 /// 一个已连接的双向 RPC 通道。
@@ -74,8 +76,12 @@ impl RpcServer {
     /// 此构造器拒绝未指定角色的对端。管道实例仅在监听器内部延迟创建；创建失败会在
     /// [`Self::bind`] 或 [`Self::accept`] 时作为 [`RpcError`] 返回。
     pub fn with_role(pipe_name: impl Into<String>, role: PeerRole) -> Self {
+        let access = if role == PeerRole::Server {
+            PipeAccess::Input
+        } else {
+            PipeAccess::Logon
+        };
         Self {
-            pipe_name: pipe_name.into(),
             role,
             allow_unspecified_peer: false,
             instance_id: (std::time::SystemTime::now()
@@ -84,7 +90,7 @@ impl RpcServer {
                 .as_nanos() as u64
                 ^ u64::from(std::process::id()))
             .max(1),
-            next_instance: Mutex::new(None),
+            listener: PipeListener::new(pipe_name, access),
         }
     }
 
@@ -92,31 +98,7 @@ impl RpcServer {
     ///
     /// 返回值借用监听器，不转移字符串所有权。
     pub fn pipe_name(&self) -> &str {
-        &self.pipe_name
-    }
-
-    fn create_instance(&self, first: bool) -> Result<NamedPipeServer, RpcError> {
-        let identity = crate::windows_security::RuntimeIdentity::current()?;
-        let descriptor = if self.role == PeerRole::Server {
-            crate::windows_security::LocalSecurityDescriptor::for_input_pipe(&identity)?
-        } else {
-            crate::windows_security::LocalSecurityDescriptor::for_named_pipe(&identity)?
-        };
-        let mut attributes = descriptor.security_attributes();
-        let mut options = ServerOptions::new();
-        options
-            .reject_remote_clients(true)
-            .first_pipe_instance(first);
-        // SAFETY: attributes has the SECURITY_ATTRIBUTES ABI and references the
-        // owned descriptor, both alive through this synchronous creation call.
-        // Windows copies the descriptor; neither pointer survives the call.
-        let pipe = unsafe {
-            options.create_with_security_attributes_raw(
-                &self.pipe_name,
-                (&mut attributes as *mut crate::windows_security::SecurityAttributes).cast(),
-            )?
-        };
-        Ok(pipe)
+        self.listener.name()
     }
 
     /// 等待一个客户端连接并返回其 RPC 通道。
@@ -125,17 +107,7 @@ impl RpcServer {
     /// 正在连接的实例。连接建立后，会先创建后续实例再返回；任一管道创建、连接或安全描述符
     /// 操作失败均返回 [`RpcError`]。返回的连接拥有已连接管道，并启动收发任务。
     pub async fn accept(&self) -> Result<RpcConnection, RpcError> {
-        // Keep the instance in listener state across select! cancellation.
-        let mut next_instance = self.next_instance.lock().await;
-        if next_instance.is_none() {
-            *next_instance = Some(self.create_instance(true)?);
-        }
-        next_instance.as_ref().unwrap().connect().await?;
-        // The connected instance remains alive, so the namespace is continuously
-        // held while adding subsequent instances for simultaneous clients.
-        let replacement = self.create_instance(false)?;
-        let pipe = next_instance.replace(replacement).unwrap();
-        drop(next_instance);
+        let pipe = self.listener.accept().await?;
         Ok(RpcConnection::from_pipe(
             pipe,
             self.instance_id,
@@ -149,11 +121,7 @@ impl RpcServer {
     /// 可在启动客户端前调用；重复调用在实例已创建时不产生额外实例。管道或安全描述符
     /// 创建失败时返回 [`RpcError`]。
     pub async fn bind(&self) -> Result<(), RpcError> {
-        let mut next = self.next_instance.lock().await;
-        if next.is_none() {
-            *next = Some(self.create_instance(true)?);
-        }
-        Ok(())
+        Ok(self.listener.bind().await?)
     }
 }
 

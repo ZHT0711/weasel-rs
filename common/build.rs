@@ -94,6 +94,7 @@ fn main() {
     println!("cargo:rerun-if-changed=proto/broker.proto");
     println!("cargo:rerun-if-changed=proto/common.proto");
     println!("cargo:rerun-if-changed=proto/deploy.proto");
+    println!("cargo:rerun-if-changed=proto/input.proto");
     println!("cargo:rerun-if-changed=proto/renderer.proto");
     println!("cargo:rerun-if-changed=proto/rpc.proto");
     println!("cargo:rerun-if-changed=proto/tip.proto");
@@ -109,6 +110,14 @@ fn main() {
         &["proto"],
     )
     .expect("protobuf definitions compile");
+    prost_build::Config::new()
+        .skip_debug([
+            ".weasel.input.v2.Key",
+            ".weasel.input.v2.Update",
+            ".weasel.input.v2.Composition",
+        ])
+        .compile_protos(&["proto/input.proto"], &["proto"])
+        .expect("input protocol compiles");
 }
 
 fn build_identity() {

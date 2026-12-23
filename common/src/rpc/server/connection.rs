@@ -36,7 +36,7 @@ pub(super) fn spawn(
     role: PeerRole,
     allow_unspecified_peer: bool,
 ) -> ConnectionParts {
-    let client_executable = client_executable(&pipe);
+    let client_executable = crate::pipe::client_executable(&pipe);
     let (reader, writer) = tokio::io::split(pipe);
     let (incoming_tx, incoming) = mpsc::channel(runtime::SERVER_INCOMING_CAPACITY);
     let (outgoing, outgoing_rx) = mpsc::channel::<Outgoing>(runtime::SERVER_OUTGOING_CAPACITY);
@@ -162,34 +162,4 @@ async fn run_writer(
     }
     close_signal.send_replace(true);
     activity.notify();
-}
-
-fn client_executable(pipe: &NamedPipeServer) -> Option<String> {
-    use crate::bindings::*;
-    use std::os::windows::io::AsRawHandle;
-
-    unsafe {
-        let mut pid = 0;
-        if !GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).as_bool() {
-            return None;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION as u32, false, pid);
-        if process.0.is_null() {
-            return None;
-        }
-        let mut path = [0u16; runtime::PROCESS_PATH_BUFFER_LEN];
-        let mut len = path.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            process,
-            0,
-            windows_strings::PWSTR(path.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(process);
-        if !result.as_bool() {
-            return None;
-        }
-        let path = String::from_utf16(path.get(..len as usize)?).ok()?;
-        Some(path.rsplit(['\\', '/']).next()?.to_owned())
-    }
 }

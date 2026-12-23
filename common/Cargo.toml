@@ -12,6 +12,7 @@ wasm-metadata = ["dep:wasmparser"]
 
 [dependencies]
 prost = "0.14"
+weasel-ipc-core = { path = "../ipc-core" }
 serde = "1"
 serde_json = "1"
 wasmparser = { version = "0.258", optional = true }
@@ -31,4 +32,5 @@ prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "time"] }

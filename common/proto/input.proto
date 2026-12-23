@@ -1,0 +1,272 @@
+syntax = "proto3";
+
+package weasel.input.v2;
+
+// TIP 与 Server 之间的 v2 输入协议定义。
+//
+// 传输层使用独立的 Named Pipe，分帧格式沿用“小端序 u32 长度前缀 + Protobuf 消息体”。
+// 关于等待、放弃、重发与取消的完整状态机规则，见 spec/ipc-v2 中的 WeaselIpc 与 WeaselIpcTimed。
+//
+// 兼容性约束：首次正式发布前允许调整结构；发布之后，旧版 TIP 仍会常驻在已打开的宿主进程中，
+// 因此只能向后兼容地新增字段，禁止修改或复用已有字段编号。
+
+message ClientFrame {
+  oneof body {
+    Attach attach = 1;
+    Input input = 2;
+    Sync sync = 3;
+    Layout layout = 4;
+    Detach detach = 5;
+    Diagnostic diagnostic = 6;
+    Probe probe = 7;
+  }
+}
+
+message ServerFrame {
+  oneof body {
+    Attached attached = 1;
+    Rejected rejected = 2;
+    Update update = 3;
+    Synced synced = 4;
+    CandidateAction candidate_action = 5;
+    Busy busy = 6;
+    Snapshot snapshot = 7;
+  }
+}
+
+// ---------------------------------------------------------------- 连接与会话
+
+// 建立连接后 TIP 发送的首条消息，在单次往返内完成握手、版本协商与会话恢复。
+message Attach {
+  // TIP 支持的协议版本号范围（闭区间）。
+  uint32 min_version = 1;
+  uint32 max_version = 2;
+  // 期望恢复的会话 ID；为空表示请求创建新会话。
+  bytes session_id = 3;
+  Progress progress = 4;
+  // 仅在创建新会话时生效，用于跨重启保持中英文模式；未设置时由 Server 按默认配置决定。
+  optional bool ascii_mode = 5;
+  // TIP 实例启动时生成的随机标识，生命周期内不随重连或重建会话而变化。
+  // 同一 tip_id 建立新连接时，Server 会主动淘汰其旧连接。
+  bytes tip_id = 6;
+}
+
+// 握手成功响应。每个 TIP 实例对应一个会话，会话状态不随单次连接断开而销毁。
+message Attached {
+  // 双方共同支持的最高协议版本。
+  uint32 version = 1;
+  // Server 随机生成的会话 ID；若与 Attach 请求中的不同，说明原会话已失效并已重建。
+  bytes session_id = 2;
+  // Server 已处理完毕的最后一个输入序号（seq）。
+  //
+  // 会话恢复流程：
+  // 1. 若成功恢复原会话，TIP 需补发 seq 大于 last_seq 的未确认输入，随后发送一条 Sync。
+  // 2. 若恢复时会话仍处于 composition 状态，Server 须在收到 Attached 后的首条 Sync
+  //    （确认未被取消且输入框仍保有焦点）后主动重新推送候选窗，而不是等待下一次按键。
+  // 3. 重新推送给 Renderer 时必须使用新的连接会话编号，避免被 Renderer 误判为断线前已隐藏的旧状态。
+  uint64 last_seq = 3;
+  uint64 cancel_seq = 4;
+  bool ascii_mode = 5;
+  Policy policy = 6;
+  // 标记 Server 是否支持 Probe 空闲状态核对；为 false 时 TIP 不应发送 Probe。
+  bool supports_probe = 7;
+}
+
+// Server 拒绝 Attach 请求后返回此消息，随后关闭连接。
+message Rejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_UNSUPPORTED_VERSION = 1;
+    // Server 正在启动初始化或执行 Rime 部署。
+    REASON_NOT_READY = 2;
+    REASON_OVERLOADED = 3;
+  }
+  Reason reason = 1;
+  // 建议的重连退避时长（毫秒）。TIP 会以自身的最大重连间隔作为上限进行裁剪。
+  uint32 retry_after_ms = 2;
+}
+
+// TIP 停用时发送，通知 Server 立即释放对应会话；若该消息丢失，则由服务端会话租约超时兜底回收。
+message Detach {}
+
+// -------------------------------------------------------------------- 输入
+
+// TIP 上报的最新处理进度。各水位字段单调递增，因此消息丢失或合并不会破坏一致性。
+message Progress {
+  // 取消水位：所有 seq <= cancel_seq 的输入一律作废，不再产生 preedit 或提交文本，
+  // 但中英文模式等状态开关仍会正常更新。
+  //
+  // 引擎在处理任意输入前，若发现 cancel_seq 前进，必须先清空当前 composition 和按键按下状态：
+  // 此前按下的键不再视为保持按下，后续释放时既不会触发模式切换，也不会产生输出，清空过程中的残留文本直接丢弃。
+  // 由于每条消息都携带最新的 cancel_seq，即使经历断线补发或消息合并，引擎看到的按键状态依然一致。
+  uint64 cancel_seq = 1;
+  // 已应用水位：TIP 已将处理结果写入宿主的最大 seq，Server 可据此清理不大于该序号的缓存结果。
+  uint64 applied_seq = 2;
+}
+
+// 会改变引擎状态的输入消息。Server 按 seq 顺序依次处理，每条 Input 严格对应一条 Update 响应。
+// 若消息内容非法，Server 应返回 handled = false 的应答，而不能断开连接，否则 TIP 重连后会再次补发。
+message Input {
+  // 由 TIP 实例分配的严格递增序号，跨连接和重建会话时均不重置。
+  // 处于超时旁路（bypass）期间直接透传给宿主的按键也会消耗序号但不发送给 Server，因此服务端看到的 seq 允许存在空洞。
+  uint64 seq = 1;
+  Progress progress = 2;
+  oneof event {
+    Key key = 3;
+    SetMode set_mode = 4;
+    CandidateAction candidate_action = 5;
+  }
+}
+
+message Key {
+  // Rime/X11 风格的键码。
+  int32 keycode = 1;
+  int32 modifiers = 2;
+  // 标记是否为按键释放事件（key up）。
+  // 只有当对应的按下事件（key down）被当前会话拦截且期间未发生取消时，TIP 才会发送释放事件，且不同步等待其结果。
+  // 同样地，若某按键在取消之后仍被持续按住，其产生的自动重复事件也不会发送，避免引擎误判为一次全新的按下。
+  bool released = 3;
+}
+
+// 显式切换中英文模式。若因连接故障丢失，与普通按键一样不再补偿重发。
+message SetMode {
+  bool ascii_mode = 1;
+}
+
+// 候选窗中的鼠标或主题交互动作。
+// 流程：Renderer 将点击事件发给 Server 后，Server 的 I/O 线程不直接送入引擎，而是原样转发给 TIP；
+// TIP 为其分配 seq 后再作为 Input 寄回 Server。这样 TIP 能在引擎选词前感知用户的选择动作，
+// 同时保证所有输出都绑定到明确的 seq，Server 不会脱离请求周期主动推送提交文本。
+message CandidateAction {
+  // 用户操作时看到的候选列表版本号，对应 Composition.candidates_seq。
+  // 若该编号与 TIP 当前展示的列表不匹配，或此时仍有未处理完的输入在排队，TIP 直接忽略此操作。
+  uint64 candidates_seq = 1;
+  oneof action {
+    // 当前页内的候选项索引。
+    uint32 select = 2;
+    bool page_previous = 3;
+    bool page_next = 4;
+    bool dismiss = 5;
+    bool open_emoji_panel = 6;
+  }
+}
+
+// TIP 独立上报的状态同步消息，用于在没有 Input 顺带携带 Progress 时主动推进水位或同步焦点，
+// 发送前无需等待上一条 Sync 收到 Synced。
+// Server 的 I/O 线程收到后会立即登记 cancel_seq 并收起已作废的候选窗，无需等待引擎线程消费到此处；
+// 队列中尚未处理的旧 Sync 可直接被新 Sync 覆盖（队列中仅保留排在末尾的最新一条）。
+message Sync {
+  Progress progress = 1;
+  // 收到 Attached 后 TIP 必发一条 Sync；在此之前 Server 视该会话为无焦点状态。
+  bool focused = 2;
+}
+
+// 引擎线程处理到 Sync 时返回的确认消息，表示其之前排队的所有输入均已处理完毕。
+message Synced {
+  uint64 cancel_seq = 1;
+  bool ascii_mode = 2;
+  uint64 last_seq = 3;
+  // 非空时，请求 TIP 通过 Layout 上报当前插入点位置，用于展示中英文模式提示。
+  optional uint64 mode_indicator_id = 4;
+}
+
+// 输入框插入点位置上报。仅最新一条有效，发送前可直接覆盖队列中尚未发出的旧位置。
+message Layout {
+  // 测量该插入点位置时，TIP 已应用的最大结果序号（seq）。
+  uint64 applied_seq = 1;
+  // 插入点屏幕矩形；未设置表示当前无法获取可靠位置。
+  Rect anchor = 2;
+  // 响应 Update 或 Synced 中同名的模式提示定位请求。
+  optional uint64 mode_indicator_id = 3;
+}
+
+// 屏幕坐标系下的矩形区域。
+message Rect {
+  int32 left = 1;
+  int32 top = 2;
+  int32 right = 3;
+  int32 bottom = 4;
+}
+
+// -------------------------------------------------------------------- 结果
+
+// 单条 Input 的处理结果。每条 Update 都携带完整的当前状态，以便断线重连后直接补发。
+// Server 会缓存 Update 直至 TIP 通过 applied_seq 确认；写入缓存前会检查大小，
+// 若提交文本超长则整条丢弃并记录日志，不做截断。
+message Update {
+  // 对应的 Input 序号。TIP 只等待队首最旧待处理输入的 Update，其余序号的结果均已过期作废，
+  // 但仍会从中提取最新的模式和策略。
+  uint64 seq = 1;
+  // Server 当前已记录的取消水位。
+  uint64 cancel_seq = 2;
+  // 引擎是否消费了该按键；为 false 时，TIP 在写入 commit 后需将按键本身透传或补发给宿主。
+  // 该字段仅对按键按下事件（key down）有意义：SetMode、CandidateAction 与按键释放事件一律填 true，
+  // TIP 不会为它们补发按键；按键释放事件是否透传给宿主由 TIP 依据 KeyPair 状态机自行决定。
+  // 若按键无法原生透传，TIP 会按按下时的修饰键状态补发，包含 Ctrl、Alt 或 Win 的组合键则直接丢弃。
+  bool handled = 3;
+  // 待提交（上屏）的文本；应用结果时须先提交 commit，再更新 composition。
+  string commit = 4;
+  // 当前预编辑（preedit）状态；未设置表示当前没有进行中的 composition。
+  Composition composition = 5;
+  // 发送该消息时的最新中英文模式；断线重连补发历史结果时也会刷新为当前最新值。
+  bool ascii_mode = 6;
+  bool open_emoji_panel = 7;
+  // 非空时，请求 TIP 通过 Layout 上报当前插入点位置，用于展示中英文模式提示。
+  optional uint64 mode_indicator_id = 8;
+  // 发送时的最新安全策略，每条 Update 均携带；补发历史结果时同样刷新为最新值。
+  // 因此即使该 Update 对应的输入已作废，TIP 仍会采纳其中的策略。
+  Policy policy = 9;
+}
+
+message Composition {
+  // 展示给用户的 preedit 文本。
+  string preedit = 1;
+  // preedit 内的光标偏移量（按 UTF-16 code unit 计算，与 TSF 保持一致）。
+  uint32 cursor_utf16 = 2;
+  // 用户实际输入的原始编码文本，不受 preedit 显示格式（如首选预览）的影响。
+  string raw_input = 3;
+  // 当前候选列表的版本号：记录最后一次变更候选列表的输入序号（seq）。
+  // 按键释放等不改变候选列表的输入不会递增此字段，防止按键抬起后导致随后的鼠标选词被误判为过期。
+  uint64 candidates_seq = 4;
+}
+
+message Policy {
+  bool allow_rime_in_secure_fields = 1;
+}
+
+message Diagnostic {
+  enum Level {
+    LEVEL_UNSPECIFIED = 0;
+    LEVEL_ERROR = 1;
+    LEVEL_WARN = 2;
+    LEVEL_INFO = 3;
+    LEVEL_DEBUG = 4;
+  }
+  Level level = 1;
+  string text = 2;
+}
+
+// 进度保活消息。当该连接仍有任务在排队或由引擎执行时，Server 定期发送此消息，
+// 避免 TIP 将正常排队误判为连接停滞。
+message Busy {}
+
+// ---------------------------------------------------------------- 空闲状态核对
+
+// 空闲状态核对请求。当输入框保有焦点且持续空闲时，TIP 定期发送以校验两端状态是否一致。
+// Probe 与普通输入按顺序排队，每条连接同时至多允许一个在途 Probe；其前后的 Sync 禁止合并。
+message Probe {
+  // 连接内递增的探针编号，Server 在 Snapshot 中原样回传。
+  uint64 id = 1;
+}
+
+// Server 处理到 Probe 时返回的状态快照。
+// 除中英文模式外，若 Snapshot 与 TIP 本地状态存在任何不一致，TIP 会主动放弃当前会话并重连新建会话。
+message Snapshot {
+  uint64 probe_id = 1;
+  bytes session_id = 2;
+  uint64 last_seq = 3;
+  uint64 cancel_seq = 4;
+  bool ascii_mode = 5;
+  // 最近一次已上报且未被取消的 composition 状态（直接取缓存，不重新计算）；未设置表示当前无 composition。
+  Composition composition = 6;
+}

@@ -6383,6 +6383,7 @@ dependencies = [
 name = "weasel-common"
 version = "0.1.10"
 dependencies = [
+ "proptest",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -6394,6 +6395,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "wasmparser 0.258.0",
+ "weasel-ipc-core",
  "windows-bindgen",
  "windows-core 0.100.0",
  "windows-strings 0.100.0",

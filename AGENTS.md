@@ -13,8 +13,8 @@
 - `broker/`：进程与生命周期管理、托盘菜单、配置加载、通知、更新和子进程所有权。
 - `renderer/`：候选窗运行时、通信、主题选择和动态主题 DLL 加载。
 - `settings/`：设置应用。
-- `ipc-core/`：TIP 与 Server 之间 v2 输入协议的纯状态机，两端各一个。
-- `spec/ipc-v2/`：v2 输入协议的 TLA+ 规约、检查与 proto 草案。
+- `ipc-core/`：TIP 与 Server 之间 v2 输入协议的纯状态机实现（包含客户端与服务端两侧）。
+- `spec/ipc-v2/`：v2 输入协议的 TLA+ 形式化规约与模型检查脚本；Protobuf 消息定义见 `common/proto/input.proto`。
 - `common/`：跨组件消息、protobuf、RPC、日志、Windows 安全/COM 运行时及共享工具。
 - `theme-api/`：Renderer 与原生主题 DLL 之间的统一接口和数据模型。
 - `themes/support/`：原生主题共享的 Windows/D2D 支持。
