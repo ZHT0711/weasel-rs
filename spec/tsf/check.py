@@ -28,7 +28,7 @@ TEMPORAL = ipc.TEMPORAL | {
     "Spec", "NoExpiredEdit", "WholeGrant", "FinishOwnRange", "NeverTerminated",
     "NeverDestroyedPending", "AsyncFIFO", "RejectedIntact", "NoSpin", "Routing",
     "NoPhantom", "CallbackReturns", "NeverUnwritten", "NeverDeclinedCommit", "NeverRevoked",
-    "InlineBatch", "CurrentLayout", "NeverDeferred", "NoEarlyStart", "UseTop", "NeverRevisited",
+    "InlineBatch", "CurrentLayout", "NeverDeferred", "NoEarlyStart", "UseTop", "NeverRevisited", "NeverRestart",
 }
 
 
@@ -76,6 +76,7 @@ host("fault/fifo", expect="AsyncFIFO", bug="OutOfOrder", N=2)
 host("fault/destroy", expect="NoGrantAfterDestroy", bug="GrantDestroyed")
 host("fault/refuse", expect="RejectedIntact", bug="CancelPending")
 host("fault/composition", expect="NoPhantom", bug="NullComposition")
+host("fault/phantom-restart", expect="NoPhantom", bug="PhantomRestart", N=2, MaxCtx=1)
 host("fault/expired", expect="NoExpiredEdit", bug="StaleCookie", N=2)
 host("ipc/ranges", "FinishOwnRange", "EndOnce", N=2, MaxCtx=3, HostFaults=False)
 host("fault/finish-all", expect="FinishOwnRange", bug="ClearAllFinished", N=2, MaxCtx=3, HostFaults=False)
@@ -93,6 +94,7 @@ host("reach/refuse", expect="NeverRefused")
 host("reach/terminate", expect="NeverTerminated")
 host("reach/decline", expect="NeverDeclined")
 host("reach/decline-commit", expect="NeverDeclinedCommit")
+host("reach/restart", expect="NeverRestart", N=2, MaxCtx=1)
 host("reach/unwritten", expect="NeverUnwritten")
 host("reach/destroy", expect="NeverDestroyedPending")
 host("reach/revoke", expect="NeverRevoked")

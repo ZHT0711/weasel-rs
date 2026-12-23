@@ -19,7 +19,7 @@ VARIABLES
   edits,       \* 已返回 TF_S_ASYNC、等待宿主调度的异步写请求队列（按提交顺序存放上下文编号）
   grant,       \* 当前正在执行的 DoEditSession 写会话（记录归属上下文 visit 与用途 job）
   destroyed,   \* 已销毁的 TSF context 所对应的上下文编号集合
-  refusal,     \* 最近一次编辑失败的阶段："none"、"request" 或 "composition"
+  refusal,     \* 最近一次被拒的阶段："none"、"request"、"composition"（写入前）或 "restart"（写入后重建）
   shown,       \* 当前已建立的 composition 对应的输入 seq 序列，独立于范围内的字符数
   delivered,   \* 聚焦期间实际交付给宿主的输入集合，不含 Blur 在逻辑文档中保留的原始输入 raw
   leftovers,   \* 失焦后仍遗留原 composition 范围、尚未结束的旧上下文集合
@@ -75,15 +75,23 @@ Drain(q, buf) ==
   THEN [buf |-> buf, rest |-> q]
   ELSE Drain(Tail(q), buf \o Head(q).ks)
 
-\* 一次性写入队首连续文本并更新交付记录；仅当输出队列清空后才将 shown 同步为 preedit，
-\* 若后面仍有待重放的控制键，则先清空 shown。
+\* 写入队首连续文本并更新交付记录（对应 SetText 写入正文、EndComposition 结束旧范围）。
+\* 队列清空后若仍有剩余 preedit，会再次调用 StartComposition；宿主仍可拒绝（"restart"），
+\* 但已完成的写入不变，仅将 shown 置空。
+\* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfrange-settext
+\* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcomposition-endcomposition#remarks
+\* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextcomposition-startcomposition#remarks
 WriteBatch ==
   /\ LET batch == Drain(outq[ctx], <<>>)
          payload == IF "DoubleWrite" \in Bugs THEN batch.buf \o batch.buf ELSE batch.buf
      IN /\ doc' = [doc EXCEPT ![cookie] = @ \o payload]
         /\ delivered' = IF "SkipDelivery" \in Bugs THEN delivered ELSE delivered \cup Range(payload)
         /\ outq' = [outq EXCEPT ![ctx] = batch.rest]
-        /\ shown' = IF batch.rest = <<>> THEN preedit ELSE <<>>
+        /\ \/ /\ refusal' = "none"
+              /\ shown' = IF batch.rest = <<>> THEN preedit ELSE <<>>
+           \/ /\ batch.buf # <<>> /\ batch.rest = <<>> /\ preedit # <<>>
+              /\ refusal' = "restart"
+              /\ shown' = IF "PhantomRestart" \in Bugs THEN preedit ELSE <<>>
   /\ UNCHANGED <<kind, aim, typed, osq, ctx, keyCtx, lastKey, pending, waiting, preedit,
                  muted, dropped, swallowed, raw, refusals, ctl, link, srv, chan, extra, count, hist>>
 
@@ -103,8 +111,8 @@ EndEdit ==
   /\ grant.job = "write" /\ grant' = NoLock
   /\ IF cookie = ctx \/ "StaleCookie" \in Bugs
      THEN WriteBatch
-     ELSE UNCHANGED <<ipc, shown, delivered>>
-  /\ UNCHANGED <<edits, destroyed, refusal, leftovers, finishing>>
+     ELSE UNCHANGED <<ipc, shown, delivered, refusal>>
+  /\ UNCHANGED <<edits, destroyed, leftovers, finishing>>
 
 ----------------------------------------------------------------------------
 \* 焦点切换、composition 终止、context 销毁与遗留范围清理
@@ -224,15 +232,23 @@ NoGrantAfterDestroy == {cookie, finishing} \cap destroyed = {}
 \* 同步写请求被拒时，不得破坏已排队的异步请求、文档、输出队列与 preedit。
 RejectedIntact == [][RefuseEdit =>
                      UNCHANGED <<edits, grant, doc, outq, shown, preedit>>]_all
-\* StartComposition 被宿主拒绝后，不得残留虚假的 shown，且文档与队列均保持不变。
-NoPhantom == [][cookie # 0 /\ cookie' = 0 /\ refusal' = "composition" /\ cookie = ctx =>
-                shown' = <<>> /\ UNCHANGED <<doc, delivered, outq, preedit>>]_all
+\* StartComposition 被拒时不得留下虚假的 shown：写入前被拒（"composition"）时不消费输出，
+\* 写入后重建被拒（"restart"）时正文已整批交付且队列已清空。
+NoPhantom == [][grant.job = "write" /\ cookie' = 0 /\ refusal' \in {"composition", "restart"} =>
+                /\ cookie = ctx /\ shown' = <<>> /\ UNCHANGED preedit
+                /\ IF refusal' = "composition"
+                   THEN shown = <<>> /\ UNCHANGED <<doc, delivered, outq>>
+                   ELSE /\ preedit # <<>> /\ TextRun(outq[ctx]) = Len(outq[ctx])
+                        /\ Len(doc'[ctx]) > Len(doc[ctx]) /\ outq'[ctx] = <<>>
+                        /\ delivered' = delivered \cup Range(Flat(outq[ctx]))]_all
 \* 失焦后的过期写会话不得修改文档、输出队列、shown 或 delivered。
 NoExpiredEdit == [][cookie # 0 /\ cookie # ctx /\ cookie' = 0 =>
                     UNCHANGED <<doc, outq, shown, delivered>>]_all
-\* 当前上下文成功完成含待写文本的写会话时，结果与 WeaselIpc!Grant(ctx) 整批写入一致。
-WholeGrant == [][cookie = ctx /\ cookie' = 0 /\ refusal' = "none" /\ TextRun(outq[ctx]) > 0 =>
-                 Grant(ctx)]_all
+\* 当前上下文执行含待写文本的写会话时，正文必须与 WeaselIpc!Grant(ctx) 整批对应；
+\* 即使写入后重建 composition 被拒（"restart"），该对应关系依然成立。
+WholeGrant == [][cookie = ctx /\ cookie' = 0
+                 /\ (refusal' = "restart" \/ (refusal' = "none" /\ TextRun(outq[ctx]) > 0))
+                 => Grant(ctx)]_all
 \* 产品契约：仍持有原 composition 时才调用 EndComposition，否则只退出写会话。
 EndOnce == grant.job \in {"finish", "skip"} => (grant.job = "finish") = (cookie \in leftovers)
 \* 待清理任务结束时，要么旧 context 已销毁，要么确实在对应的清理会话（finish/skip）内完成，
@@ -273,6 +289,7 @@ NeverOvertaken == ~(cookie = ctx /\ ctx \in Range(edits))
 NeverRefused == ~(refusal = "request" /\ edits # <<>>)
 NeverDeclined == refusal # "composition" \/ preedit = <<>>
 NeverDeclinedCommit == [][~(DeclineComposition /\ TextRun(outq[ctx]) > 0)]_all
+NeverRestart == [][~(EndEdit /\ shown # <<>> /\ refusal' = "restart")]_all
 NeverRevoked == [][~(finishing # 0 /\ DestroyOld /\ finishing' = 0)]_all
 NeverInjected == ~(outq[ctx] # <<>> /\ Head(outq[ctx]).t = "inj")
 NeverUnwritten == [][~(refusal = "composition" /\ Focus /\ raw' \ raw # {}
