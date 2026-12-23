@@ -7,7 +7,11 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::OnceLock,
+    time::Duration,
 };
+
+/// Server 从启动到引擎就绪的最长等待时间；启动期间引擎可能需要重建索引或等待磁盘 I/O。
+pub const SERVER_START_LIMIT: Duration = Duration::from_secs(30);
 
 static INSTANCE: OnceLock<String> = OnceLock::new();
 struct LaunchOwner {

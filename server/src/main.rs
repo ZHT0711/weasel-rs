@@ -12,6 +12,7 @@ mod deploy_job;
 mod deploy_telemetry;
 mod deploy_ui;
 mod engine;
+mod input;
 mod librime;
 mod renderer_bridge;
 mod session_route;
@@ -21,9 +22,12 @@ mod worker;
 
 use client_connection::ClientConnection;
 use engine::Work;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use weasel_common::{
     logging::ComponentLogger,
@@ -482,11 +486,22 @@ async fn serve(paths: RuntimePaths) -> Result<(), String> {
         }
         None => false,
     };
+    let hub = Arc::new(input::Hub::new(publisher.clone()));
+    let engine_hub = hub.clone();
     let mut engine = worker::Worker::spawn(engine::QUEUE_CAPACITY, move || {
-        engine::Engine::new(paths, publisher, settings)
+        engine::Engine::new(paths, publisher, settings, engine_hub)
     })?;
-    let renderer =
-        renderer_bridge::spawn(snapshots, engine.sender.clone(), capability, eager_renderer);
+    hub.set_waker(engine.sender.notifier());
+    let renderer = renderer_bridge::spawn(
+        snapshots,
+        engine.sender.clone(),
+        capability,
+        hub.clone(),
+        eager_renderer,
+    );
+    let input_pipe = weasel_common::input::pipe_name().map_err(|error| error.to_string())?;
+    let input_listener = tokio::spawn(input::listen(input_pipe, hub, engine.ready.clone()));
+    let watchdog = tokio::spawn(kill_when_stuck(engine.running.clone()));
     let server = RpcServer::with_role(
         default_pipe_name(),
         weasel_common::message::PeerRole::Server,
@@ -540,8 +555,10 @@ async fn serve(paths: RuntimePaths) -> Result<(), String> {
     drop(server);
     readers.abort_all();
     while readers.join_next().await.is_some() {}
-    renderer.abort();
-    let _ = renderer.await;
+    for task in [renderer, input_listener] {
+        task.abort();
+        let _ = task.await;
+    }
     let drain_ack = async {
         if let Some(notice) = notice {
             if let Some(written) = notice.written {
@@ -551,12 +568,32 @@ async fn serve(paths: RuntimePaths) -> Result<(), String> {
         }
     };
     let (result, ()) = tokio::join!(engine.shutdown(), drain_ack);
+    watchdog.abort();
     result?;
     tracing::info!("engine finalized and joined; server stopped gracefully");
     if let Some(error) = listener_error {
         return Err(error);
     }
     Ok(())
+}
+
+const EXIT_ENGINE_STUCK: u32 = 3;
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 定时检查引擎线程是否超时卡死。卡死后无法在进程内安全恢复，因此直接终止当前进程，由 Broker 重新拉起。
+async fn kill_when_stuck(running: worker::Running) {
+    let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
+    loop {
+        interval.tick().await;
+        if running.time_left() == Some(Duration::ZERO) {
+            tracing::error!("engine is stuck; terminating");
+            // 使用 TerminateProcess 强制退出，避免常规进程退出流程在清理时阻塞于卡死线程持有的锁
+            unsafe {
+                let _ =
+                    bindings::TerminateProcess(bindings::GetCurrentProcess(), EXIT_ENGINE_STUCK);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

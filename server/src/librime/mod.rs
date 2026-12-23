@@ -19,6 +19,10 @@ use self::loader::RimeLibrary;
 
 const RIME_TRUE: std::os::raw::c_int = 1;
 const MAX_CANDIDATES: usize = 256;
+/// X11 定义的 `VoidSymbol`，不对应任何实际按键，因此不会触发 Rime 键位绑定。
+const VOID_SYMBOL: i32 = 0xff_ffff;
+const ALT_MASK: i32 = 1 << 3;
+pub const RELEASE_MASK: i32 = 1 << 30;
 
 /// 持有一次成功获取的 librime 输出，并在离开作用域时调用配对释放函数。
 ///
@@ -281,14 +285,36 @@ impl RimeSession {
     /// `process_key` 缺失或调用失败时按未消费处理；状态和提交文本仍由
     /// `read_response` 根据可用 getter 获取。
     pub fn process_key(&mut self, event: &InputKey) -> KeyEventResponse {
-        let mask = event.modifiers;
-        let eaten = unsafe {
+        let eaten = self.send_key(event.keycode, event.modifiers);
+        self.read_response(eaten, String::new())
+    }
+
+    fn send_key(&mut self, keycode: i32, mask: i32) -> bool {
+        unsafe {
             self.api
                 .required("process_key", (*self.api.api).process_key)
-                .and_then(|process| Ok(process(self.id, event.keycode, mask) == RIME_TRUE))
-                .unwrap_or(false)
-        };
-        self.read_response(eaten, String::new())
+                .is_ok_and(|process| process(self.id, keycode, mask) == RIME_TRUE)
+        }
+    }
+
+    /// 重置当前会话的编码与按键状态并丢弃产生的文本；`held` 为当前仍处于按下状态的键码列表。
+    pub fn reset(&mut self, held: impl IntoIterator<Item = i32>) {
+        // clear_composition 不会清除 librime 内部残留的按键状态。先发送一个携带 Alt 修饰的
+        // VoidSymbol，使 librime 放弃先前记录的修饰键状态（避免后续释放 Shift 误触模式切换），
+        // 再逐个补发已按下按键的释放事件，让各组件自行清理状态。
+        self.send_key(VOID_SYMBOL, ALT_MASK);
+        for keycode in held {
+            self.send_key(keycode, RELEASE_MASK);
+        }
+        self.context_action(weasel_common::message::ContextAction::Cancel);
+    }
+
+    pub fn is_ascii_mode(&self) -> bool {
+        unsafe {
+            (*self.api.api)
+                .get_option
+                .is_some_and(|get| get(self.id, c"ascii_mode".as_ptr()) != 0)
+        }
     }
 
     /// 将渲染器候选/翻页事件映射为 librime 操作，并读取操作后的状态。

@@ -52,6 +52,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 
+      - name: Test with librime
+        run: |
+          ./scripts/download_librime.ps1
+          cargo test -p weasel-server --locked -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Tests with librime failed.' }
+
   build:
     strategy:
       fail-fast: false

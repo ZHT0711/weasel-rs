@@ -428,6 +428,8 @@ struct Presentation {
     indicator_deadline: Option<(u64, Instant)>,
     /// 新提示从 Renderer 实际收到起应显示的时长。
     indicator_duration: Duration,
+    /// 当前候选窗租约的到期时刻；到期前未收到续租快照时自动隐藏候选窗。
+    lease_end: Option<Instant>,
 }
 
 impl Presentation {
@@ -465,9 +467,44 @@ impl Presentation {
         self.indicator_deadline = Some((indicator.id, deadline));
     }
 
-    /// 返回下一个提示到期时刻，供 UI 消息循环建立一次性计时器。
     fn indicator_deadline(&self) -> Option<Instant> {
         self.indicator_deadline.map(|(_, deadline)| deadline)
+    }
+
+    /// 返回模式提示与候选窗租约中最早的到期时刻，供 UI 消息循环设置一次性计时器。
+    fn next_deadline(&self) -> Option<Instant> {
+        self.indicator_deadline()
+            .into_iter()
+            .chain(self.lease_end)
+            .min()
+    }
+
+    /// 检查候选窗租约是否已到期；若已到期则隐藏候选窗并清理状态，避免 Server 失去响应但连接未断开时候选窗残留。
+    fn expire_lease(&mut self) {
+        if self.lease_end.is_some_and(|end| end <= Instant::now()) {
+            self.hide();
+            self.last = None;
+            self.lease_end = None;
+        }
+    }
+
+    /// 立即使模式提示和候选窗租约全部过期并收起对应界面（用于无法创建系统计时器时的兜底处理）。
+    fn expire_all(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        self.indicator_deadline = self.indicator_deadline.map(|(id, _)| (id, now));
+        self.lease_end = self.lease_end.map(|_| now);
+        let result = self.expire_indicator();
+        self.expire_lease();
+        result
+    }
+
+    /// 判断新快照是否仅为租约续期：当存在活跃租约且除 `sequence` 外内容与当前已显示快照完全一致时，只需延长租约而无需重绘。
+    fn is_renewal(&mut self, snapshot: &RenderSnapshot) -> bool {
+        self.lease_end.is_some()
+            && self.last.as_mut().is_some_and(|last| {
+                last.sequence = snapshot.sequence;
+                last == snapshot
+            })
     }
 
     /// 隐藏后端并立即取出、报告它产生的通知。
@@ -484,11 +521,18 @@ impl Presentation {
             self.hide();
             self.last = None;
             self.indicator_deadline = None;
+            self.lease_end = None;
         }
         self.events.owner = owner;
         match snapshot {
             Some(mut snapshot) => {
                 self.update_indicator(&mut snapshot);
+                let is_renewal = self.is_renewal(&snapshot);
+                self.lease_end = (snapshot.visible && snapshot.lease_ms > 0)
+                    .then(|| Instant::now() + Duration::from_millis(snapshot.lease_ms.into()));
+                if is_renewal {
+                    return Ok(());
+                }
                 if !self
                     .last
                     .as_ref()
@@ -517,6 +561,7 @@ impl Presentation {
                 self.hide();
                 self.last = None;
                 self.indicator_deadline = None;
+                self.lease_end = None;
             }
         }
         Ok(())
@@ -625,6 +670,7 @@ fn run_ui(
             content_id: 0,
             indicator_deadline: None,
             indicator_duration,
+            lease_end: None,
         };
         // Preview startup includes its first render. Failed initialization or
         // layout leaves the controller's previous preview alive.
@@ -676,15 +722,13 @@ fn run_ui(
                 .take_pending();
             if let Some((owner, snapshot)) = pending {
                 presentation.apply(owner, snapshot)?;
-                sync_indicator_timer(&mut presentation, &mut indicator_timer)?;
+                sync_timer(&mut presentation, &mut indicator_timer)?;
             }
             if message.message == WM_TIMER as u32
                 && message.hwnd.0.is_null()
                 && message.wParam.0 == indicator_timer
             {
-                indicator_timer = 0;
-                presentation.expire_indicator()?;
-                sync_indicator_timer(&mut presentation, &mut indicator_timer)?;
+                handle_timer(&mut presentation, &mut indicator_timer)?;
             }
             if is_thread_message(&message, WM_RENDERER_THEME)
                 || [
@@ -720,16 +764,23 @@ fn run_ui(
     }
 }
 
+/// 响应线程计时器触发，分别处理模式提示和候选窗租约的过期逻辑。
+///
+/// Windows 线程计时器会周期性重复触发，因此末尾调用 [`sync_timer`] 销毁当前计时器，
+/// 并在仍有后续到期任务时重新调度。
+unsafe fn handle_timer(presentation: &mut Presentation, timer: &mut usize) -> Result<(), String> {
+    presentation.expire_indicator()?;
+    presentation.expire_lease();
+    sync_timer(presentation, timer)
+}
+
 /// 依据 Presentation 的单调截止时间维护一个线程级一次性计时器。
-unsafe fn sync_indicator_timer(
-    presentation: &mut Presentation,
-    timer: &mut usize,
-) -> Result<(), String> {
+unsafe fn sync_timer(presentation: &mut Presentation, timer: &mut usize) -> Result<(), String> {
     if *timer != 0 {
         let _ = KillTimer(None, *timer);
         *timer = 0;
     }
-    let Some(deadline) = presentation.indicator_deadline() else {
+    let Some(deadline) = presentation.next_deadline() else {
         return Ok(());
     };
     let delay = deadline
@@ -739,12 +790,9 @@ unsafe fn sync_indicator_timer(
     let id = SetTimer(None, 0, delay, None);
     if id == 0 {
         crate::diagnostics::record(format_args!(
-            "could not schedule mode indicator timeout; dismissing indicator"
+            "could not schedule timeout; dismissing timed content"
         ));
-        presentation.indicator_deadline = presentation
-            .indicator_deadline
-            .map(|(id, _)| (id, Instant::now()));
-        return presentation.expire_indicator();
+        return presentation.expire_all();
     }
     *timer = id;
     Ok(())
@@ -895,6 +943,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::from_millis(800),
+            lease_end: None,
         };
         let mut snapshot = RenderSnapshot {
             sequence: 1,
@@ -918,6 +967,88 @@ mod tests {
         assert_eq!(calls.lock().unwrap().rendered, [1, 1]);
     }
 
+    /// 验证候选窗租约续期不重绘且过期后自动隐藏，对应规约中的 `NoOrphan` 与 `NoFlicker` 性质。
+    #[test]
+    fn candidates_disappear_unless_renewed() {
+        const LEASE_MS: u32 = 50;
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        let mut ui = Presentation {
+            theme_name: "test",
+            capabilities: crate::theme_api::ThemeCapabilities::CANDIDATES_ONLY,
+            backend: Box::new(FakeBackend(calls.clone())),
+            events: EventSender { owner: 1, sender },
+            last: None,
+            content_id: 0,
+            indicator_deadline: None,
+            indicator_duration: Duration::ZERO,
+            lease_end: None,
+        };
+        let mut snapshot = RenderSnapshot {
+            sequence: 1,
+            visible: true,
+            anchor: Some(weasel_common::message::RenderRect {
+                valid: true,
+                ..Default::default()
+            }),
+            items: vec![Default::default()],
+            lease_ms: LEASE_MS,
+            ..Default::default()
+        };
+        ui.apply(1, Some(snapshot.clone())).unwrap();
+        let first = ui.next_deadline().unwrap();
+        thread::sleep(Duration::from_millis(1));
+        snapshot.sequence += 1;
+        ui.apply(1, Some(snapshot.clone())).unwrap();
+        assert!(ui.next_deadline().unwrap() > first);
+        ui.expire_lease();
+        assert_eq!(calls.lock().unwrap().rendered.len(), 1);
+        assert_eq!(calls.lock().unwrap().hidden, 0);
+
+        thread::sleep(Duration::from_millis(LEASE_MS.into()));
+        ui.expire_lease();
+        assert_eq!(calls.lock().unwrap().hidden, 1);
+        assert_eq!(ui.next_deadline(), None);
+
+        // Server 恢复发送快照后，候选窗应重新渲染并显示
+        snapshot.sequence += 1;
+        ui.apply(1, Some(snapshot)).unwrap();
+        assert_eq!(calls.lock().unwrap().rendered.len(), 2);
+    }
+
+    #[test]
+    fn an_expired_timer_does_not_fire_again() {
+        const LEASE: Duration = Duration::from_millis(20);
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        let mut ui = Presentation {
+            theme_name: "test",
+            capabilities: crate::theme_api::ThemeCapabilities::CANDIDATES_ONLY,
+            backend: Box::new(FakeBackend(Arc::default())),
+            events: EventSender { owner: 1, sender },
+            last: None,
+            content_id: 0,
+            indicator_deadline: None,
+            indicator_duration: Duration::ZERO,
+            lease_end: Some(Instant::now() + LEASE),
+        };
+        let mut timer = 0;
+        let mut message = MSG::default();
+        unsafe {
+            sync_timer(&mut ui, &mut timer).unwrap();
+            let expired = timer;
+            while ui.lease_end.is_some() {
+                assert!(GetMessageW(&mut message, None, 0, 0).as_bool());
+                handle_timer(&mut ui, &mut timer).unwrap();
+            }
+            assert_eq!(timer, 0);
+            assert!(!KillTimer(None, expired).as_bool());
+        }
+
+        ui.lease_end = Some(Instant::now() + LEASE);
+        ui.expire_all().unwrap();
+        assert_eq!(ui.next_deadline(), None);
+    }
+
     #[test]
     fn mode_indicator_keeps_its_deadline_and_yields_to_candidates() {
         let calls = Arc::new(Mutex::new(Calls::default()));
@@ -934,6 +1065,7 @@ mod tests {
             content_id: 0,
             indicator_deadline: None,
             indicator_duration: Duration::from_millis(800),
+            lease_end: None,
         };
         let mut snapshot = RenderSnapshot {
             sequence: 1,

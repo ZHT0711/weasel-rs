@@ -2,7 +2,7 @@
 //!
 //! 快照保存在容量为一的 watch 通道中，慢速或暂时离线的渲染器只会收到最新状态，
 //! 不会积压过时网络消息。渲染器能力协商结果通过发布器共享给引擎。
-use crate::engine::Work;
+use crate::{engine::Work, input::Hub};
 use std::{
     sync::{
         Arc,
@@ -15,6 +15,10 @@ use weasel_common::{
     message::{QueryConfig, RenderItem, RenderRect, RenderSnapshot, envelope::Payload},
     rpc::{RpcClient, RpcError, default_renderer_pipe_name},
 };
+
+/// 候选窗渲染快照的租约有效期与续租间隔，对应 `CandidateWindow.tla` 中的 `LeaseT` 与 `RefreshT`。
+const LEASE: Duration = Duration::from_secs(3);
+const RENEW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 查询渲染器是否支持外置预编辑区。
 ///
@@ -64,17 +68,46 @@ impl RendererPublisher {
     /// 不会出现序号倒退；`u64` 耗尽时触发 panic，避免序号回绕产生歧义。
     pub fn publish(&self, mut snapshot: RenderSnapshot) {
         // Allocate while holding the watch slot's write lock so concurrent clones
-        // cannot publish an older sequence after a newer one. Never wrap to zero.
+        // cannot publish an older sequence after a newer one.
         self.snapshots.send_modify(|latest| {
-            snapshot.sequence = self
-                .sequence
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .expect("renderer publication sequence exhausted")
-                + 1;
+            snapshot.sequence = self.next_sequence();
+            snapshot.lease_ms = LEASE.as_millis() as u32;
             *latest = Some(snapshot);
         });
+    }
+    /// 递增序号并重发当前正在显示的快照，为 Renderer 侧的候选窗续租。
+    fn renew(&self) {
+        self.snapshots.send_if_modified(|latest| {
+            let Some(shown) = latest.as_mut().filter(|latest| latest.visible) else {
+                return false;
+            };
+            shown.sequence = self.next_sequence();
+            true
+        });
+    }
+    /// 分配单调递增且永不回绕为 0 的发布序号；`u64` 耗尽时触发 panic。
+    fn next_sequence(&self) -> u64 {
+        self.sequence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .expect("renderer publication sequence exhausted")
+            + 1
+    }
+    /// 隐藏指定会话中版本号不大于 `revision` 的候选窗或模式提示；如果当前显示的已是其他会话的内容，则不做处理。
+    pub fn hide(&self, session_id: u64, revision: u64) {
+        let stale = self.snapshots.borrow().as_ref().is_some_and(|latest| {
+            latest.session_id == session_id
+                && latest.revision <= revision
+                && (latest.visible || latest.mode_indicator.is_some())
+        });
+        if stale {
+            self.publish(RenderSnapshot {
+                session_id,
+                revision,
+                ..Default::default()
+            });
+        }
     }
     /// 返回最近一次完成的渲染器能力协商结果。
     pub fn supports_preedit(&self) -> bool {
@@ -90,6 +123,7 @@ pub(crate) fn spawn(
     mut snapshots: watch::Receiver<Option<RenderSnapshot>>,
     engine: crate::worker::Sender<Work>,
     publisher: RendererPublisher,
+    hub: Arc<Hub>,
     eager: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -132,6 +166,8 @@ pub(crate) fn spawn(
             (engine.notifier())();
             let mut events = client.subscribe();
             let mut dirty = true;
+            let mut renewal = tokio::time::interval(RENEW_INTERVAL);
+            renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // One connection/task owns both directions; reconnect drops its subscription.
             loop {
                 let latest = if dirty {
@@ -150,12 +186,15 @@ pub(crate) fn spawn(
                     event = events.recv() => match event {
                         Ok(envelope) => {
                             if let Some(Payload::RendererEvent(event)) = envelope.payload {
-                                let _ = engine.try_send(Work::Renderer(event));
+                                if !hub.click(&event) {
+                                    let _ = engine.try_send(Work::Renderer(event));
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
+                    _ = renewal.tick() => publisher.renew(),
                     _ = client.disconnected() => break,
                 }
             }
@@ -178,6 +217,7 @@ pub(crate) fn render_snapshot(
 ) -> RenderSnapshot {
     RenderSnapshot {
         sequence: 0, // Assigned only when published; independent of input revision.
+        lease_ms: 0,
         session_id,
         revision,
         active: true,
@@ -232,6 +272,24 @@ mod render_tests {
             let latest = latest.as_ref().unwrap();
             assert_eq!(latest.sequence, index as u64 + 1);
             assert_eq!(latest.revision, 7);
+        }
+    }
+
+    #[test]
+    fn only_visible_content_is_renewed() {
+        let (publisher, receiver) = RendererPublisher::channel();
+        publisher.renew();
+        assert!(receiver.borrow().is_none());
+        for visible in [true, false] {
+            publisher.publish(RenderSnapshot {
+                visible,
+                ..Default::default()
+            });
+            let before = receiver.borrow().clone().unwrap();
+            assert!(before.lease_ms > 0);
+            publisher.renew();
+            let after = receiver.borrow().clone().unwrap();
+            assert_eq!(after.sequence > before.sequence, visible);
         }
     }
 

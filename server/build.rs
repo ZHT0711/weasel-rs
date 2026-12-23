@@ -22,6 +22,8 @@ fn main() {
             "Windows.Win32.LOAD_LIBRARY_SEARCH_SYSTEM32",
             "Windows.Win32.GetProcAddress",
             "Windows.Win32.FreeLibrary",
+            "Windows.Win32.GetCurrentProcess",
+            "Windows.Win32.TerminateProcess",
         ])
         .flat()
         .write();

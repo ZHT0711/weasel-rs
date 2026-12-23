@@ -19,7 +19,7 @@ use weasel_common::{
     message::PeerRole,
     process::{SingleInstance, SingleInstanceError},
     rpc::{RpcClient, default_pipe_name, default_renderer_pipe_name},
-    service_owner::{self, StopSignal},
+    service_owner::{self, SERVER_START_LIMIT, StopSignal},
 };
 use windows_strings::{HSTRING, w};
 
@@ -296,7 +296,7 @@ pub fn start(directory: &Path, executable: &str, arguments: &[&str]) -> io::Resu
         token,
     };
     let result = runtime()?.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(readiness_limit(component), async {
             loop {
                 if let Some(status) = child.try_wait()? {
                     return Err(io::Error::other(format!(
@@ -340,6 +340,19 @@ pub fn start(directory: &Path, executable: &str, arguments: &[&str]) -> io::Resu
         return Err(error);
     }
     Ok(child)
+}
+
+/// 计算组件启动就绪的等待上限。
+///
+/// server 启动卡死时由其自身看门狗终止，因此等待上限需要覆盖完整的初始化时限。
+fn readiness_limit(component: &str) -> Duration {
+    /// 进程启动与就绪握手的基础等待上限。
+    const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+    if component == "server" {
+        SERVER_START_LIMIT + HANDSHAKE_LIMIT
+    } else {
+        HANDSHAKE_LIMIT
+    }
 }
 
 /// 在启动阶段验证并正常关闭来自同一安装目录的遗留服务。

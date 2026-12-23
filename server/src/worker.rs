@@ -5,12 +5,16 @@
 //! 则通过原子标志和线程唤醒独立传递，不占用队列容量。
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
+
+use weasel_common::service_owner::SERVER_START_LIMIT;
+use weasel_ipc_core::server::WORK_LIMIT;
 
 /// 可克隆的有界邮箱发送端，同时持有唤醒工作线程所需的句柄。
 pub(crate) struct Sender<T> {
@@ -45,6 +49,36 @@ impl<T> Sender<T> {
     }
 }
 
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+
+/// 记录工作线程当前正在执行任务的超时截止时间，供看门狗检测线程是否卡死。
+///
+/// 这里监控的是单次任务执行耗时，而非向队列投递心跳：当工作负载持续繁忙时，
+/// 排队心跳可能会被延迟，从而造成误判。
+#[derive(Clone, Default)]
+pub(crate) struct Running(Arc<Mutex<Option<Instant>>>);
+
+impl Running {
+    fn track<R>(&self, limit: Duration, work: impl FnOnce() -> R) -> R {
+        self.set(Some(Instant::now() + limit));
+        let result = work();
+        self.set(None);
+        result
+    }
+
+    fn set(&self, deadline: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = deadline;
+    }
+
+    /// 返回当前正在执行任务的剩余时间；返回 `Some(Duration::ZERO)` 表示已超时卡死，线程空闲时返回 `None`。
+    pub fn time_left(&self) -> Option<Duration> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
 /// 在工作线程中独占使用的消息处理器。
 ///
 /// 实现类型无需 `Send`：它由 `Worker::spawn` 的构造闭包直接在工作线程创建，并在同一
@@ -52,8 +86,13 @@ impl<T> Sender<T> {
 pub(crate) trait Processor<T> {
     /// 处理一条已从邮箱取出的消息。
     fn process(&mut self, message: T);
-    /// 每轮取消息或空闲轮询后执行维护工作；无额外需求时无需重载。
-    fn idle(&mut self) {}
+    /// 每轮取消息或空闲轮询后执行维护工作，返回下一次需要再次调用的最迟等待时间。
+    ///
+    /// 返回 `None` 表示休眠至被显式唤醒；返回 `Some(Duration::ZERO)` 表示仍有待处理工作，
+    /// 邮箱为空时应立即继续调用。
+    fn idle(&mut self) -> Option<Duration> {
+        None
+    }
 }
 
 /// 管理一个有界邮箱及其专属处理线程。
@@ -65,6 +104,7 @@ pub(crate) struct Worker<T> {
     pub sender: Sender<T>,
     /// 处理器可用状态，使用 Release/Acquire 配对发布和读取。
     pub ready: Arc<AtomicBool>,
+    pub running: Running,
     /// 与队列容量无关的停止标志。
     stop: Arc<AtomicBool>,
     /// 尚未连接的线程句柄；关闭或析构时只取出并等待一次。
@@ -88,13 +128,15 @@ impl<T: Send + 'static> Worker<T> {
         let stopping = stop.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let readiness = ready.clone();
+        let running = Running::default();
+        let tracked = running.clone();
         let (done, finished) = tokio::sync::oneshot::channel();
         let thread = thread::Builder::new()
             .name("rime-engine".into())
             .spawn(move || {
                 let result = (|| {
                     // S deliberately has no Send bound: all native state originates here.
-                    let mut processor = create()?;
+                    let mut processor = tracked.track(SERVER_START_LIMIT, create)?;
                     readiness.store(true, Ordering::Release);
                     while !stopping.load(Ordering::Acquire) {
                         match receiver.try_recv() {
@@ -102,22 +144,26 @@ impl<T: Send + 'static> Worker<T> {
                                 if stopping.load(Ordering::Acquire) {
                                     break;
                                 }
-                                processor.process(message);
+                                tracked.track(WORK_LIMIT, || processor.process(message));
                             }
                             Err(mpsc::TryRecvError::Empty) => {
-                                processor.idle();
+                                let next = tracked.track(WORK_LIMIT, || processor.idle());
                                 if !stopping.load(Ordering::Acquire) {
-                                    thread::park();
+                                    match next {
+                                        None => thread::park(),
+                                        Some(Duration::ZERO) => {}
+                                        Some(delay) => thread::park_timeout(delay),
+                                    }
                                 }
                                 continue;
                             }
                             Err(mpsc::TryRecvError::Disconnected) => break,
                         }
-                        processor.idle();
+                        tracked.track(WORK_LIMIT, || processor.idle());
                     }
                     // Drop sessions and finalize before reporting completion.
                     readiness.store(false, Ordering::Release);
-                    drop(processor);
+                    tracked.track(STOP_LIMIT, || drop(processor));
                     Ok(())
                 })();
                 let _ = done.send(());
@@ -130,6 +176,7 @@ impl<T: Send + 'static> Worker<T> {
                 wake: thread.thread().clone(),
             },
             ready,
+            running,
             stop,
             thread: Some(thread),
             finished,
@@ -176,16 +223,16 @@ impl<T> Drop for Worker<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use std::{rc::Rc, sync::Mutex};
+    use std::rc::Rc;
 
     #[tokio::test]
     async fn idle_engine_sleeps_until_explicit_wake_and_shutdown_needs_no_queue_slot() {
         struct Idle(mpsc::Sender<()>);
         impl Processor<()> for Idle {
             fn process(&mut self, _: ()) {}
-            fn idle(&mut self) {
+            fn idle(&mut self) -> Option<Duration> {
                 let _ = self.0.send(());
+                None
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -195,6 +242,43 @@ mod tests {
         (worker.sender.notifier())();
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn starting_and_stopping_are_watched() {
+        struct Slow(mpsc::Receiver<()>);
+        impl Processor<()> for Slow {
+            fn process(&mut self, _: ()) {}
+        }
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+        let wait_until = |is_reached: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !is_reached() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (release, blocked) = mpsc::channel();
+        let worker = Worker::spawn(1, move || {
+            let _ = blocked.recv();
+            Ok(Slow(blocked))
+        })
+        .unwrap();
+        // 将 release 绑定在 worker 之后，确保断言失败提前展开时先释放发送端以解除工作线程阻塞，避免 Worker::drop 无限等待
+        let release = release;
+        let running = worker.running.clone();
+        wait_until(&|| running.time_left().is_some());
+        release.send(()).unwrap();
+        wait_until(&|| worker.ready.load(Ordering::Acquire) && running.time_left().is_none());
+
+        worker.request_stop();
+        wait_until(&|| running.time_left().is_some_and(|left| left < STOP_LIMIT));
+        release.send(()).unwrap();
+        wait_until(&|| running.time_left().is_none());
     }
 
     struct Probe {

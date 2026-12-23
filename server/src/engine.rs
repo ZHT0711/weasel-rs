@@ -4,13 +4,16 @@
 //! 工作队列，再由该线程完成状态变更。引擎据上下文令牌和修订号拒绝过期输入与界面事件。
 use crate::client_connection::ClientConnection;
 use crate::{
+    input::{Hub, Service, Shared},
     librime,
     renderer_bridge::{RendererPublisher, render_snapshot},
     session_route,
     worker::Processor,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,7 +41,7 @@ const MODE_INDICATOR_LAYOUT_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// 全局配置决定哪些模式变化需要显示短暂提示。
-enum InputModeIndicatorPolicy {
+pub(crate) enum InputModeIndicatorPolicy {
     /// 获得可编辑焦点及用户主动切换时显示。
     FocusAndSwitch,
     /// 仅在用户主动切换且最终模式确实变化时显示。
@@ -77,7 +80,7 @@ impl InputModeIndicatorPolicy {
     }
 
     /// 判断指定来源是否应创建模式提示。
-    fn allows(self, reason: ModeIndicatorReason) -> bool {
+    pub fn allows(self, reason: ModeIndicatorReason) -> bool {
         match self {
             Self::FocusAndSwitch => true,
             Self::SwitchOnly => reason == ModeIndicatorReason::UserSwitch,
@@ -151,18 +154,15 @@ struct ClientSession {
 /// 所有实例状态（包括原生会话）由工作线程独占访问；`clients` 先于 `rime` 声明，
 /// 以保证会话在 Rime 引擎析构前销毁。数据目录锁还必须存活到 Rime 的终结回调结束。
 pub(crate) struct Engine {
-    // None 保留每应用行为；Some 为服务生命周期内的共享模式。
-    /// `Some` 表示服务内共享的 ASCII 状态；`None` 表示各应用独立处理。
-    global_ascii: Option<bool>,
-    /// 是否允许在安全输入框中使用 Rime，由配置快照初始化。
-    allow_rime_in_secure_fields: bool,
-    /// 哪些输入模式变化应请求主题显示提示。
-    input_mode_indicator: InputModeIndicatorPolicy,
-    /// 可选配置快照；缺省时使用每应用默认行为。
-    settings: Option<weasel_common::settings::ConfigSnapshot>,
+    /// v1 与 v2 会话共享的配置和输入模式状态。
+    shared: Rc<Shared>,
+    /// v2 输入会话服务；与 `clients` 一样，必须在 `rime` 之前析构。
+    input: Service,
     // Field order is intentional: destroy every session before dropping the engine.
     /// 以引擎内单调递增的会话标识索引活动输入会话。
     clients: HashMap<u64, ClientSession>,
+    /// 常驻的预热会话，用于在引擎生命周期内保持词库打开，避免后续新建会话时重复加载。
+    _warm_session: Option<librime::RimeSession>,
     /// 原生 Rime 所有者，必须晚于 `clients` 析构。
     rime: librime::Librime,
     // Must outlive the Rime owner, including its finalize callback.
@@ -170,36 +170,22 @@ pub(crate) struct Engine {
     _data_lock: crate::data_lock::DataLock,
     /// 当前向渲染器展示的会话标识。
     active_client: Option<u64>,
-    /// 向渲染线程发布快照及查询其预编辑文本能力。
-    renderer: RendererPublisher,
     /// 下一次分配的会话标识；溢出时拒绝继续分配并触发断言。
     next_session: u64,
-    /// 下一次分配的模式提示标识；零保留为“无请求”。
-    next_mode_indicator: u64,
-}
-
-/// 分配非零且不回绕的模式提示标识。
-fn allocate_mode_indicator_id(next: &mut u64) -> u64 {
-    let id = *next;
-    *next = next
-        .checked_add(1)
-        .expect("mode indicator identity exhausted");
-    id
 }
 
 /// 为需要定位的提示建立单槽请求，并把请求标识写入 TIP 响应。
 fn request_mode_indicator(
     client: &mut ClientSession,
     response: &mut KeyEventResponse,
-    next_id: &mut u64,
-    policy: InputModeIndicatorPolicy,
+    shared: &Shared,
     reason: ModeIndicatorReason,
     ascii_mode: bool,
 ) {
-    if !policy.allows(reason) || response.composing {
+    if !shared.indicator_policy.allows(reason) || response.composing {
         return;
     }
-    let id = allocate_mode_indicator_id(next_id);
+    let id = shared.allocate_indicator();
     client.pending_mode_indicator = Some(PendingModeIndicator {
         id,
         ascii_mode,
@@ -381,12 +367,13 @@ impl Engine {
         paths: RuntimePaths,
         renderer: RendererPublisher,
         settings: Option<weasel_common::settings::ConfigSnapshot>,
+        hub: Arc<Hub>,
     ) -> Result<Self, String> {
         let data_lock = crate::data_lock::DataLock::acquire(&paths.user_data)?;
         crate::init_logging(&paths, "server")?;
         let rime = librime::Librime::load(&paths.executable_directory, &paths.user_data)?;
         tracing::info!("librime initialized on engine thread");
-        let input_mode_indicator = InputModeIndicatorPolicy::from_settings(settings.as_ref());
+        let indicator_policy = InputModeIndicatorPolicy::from_settings(settings.as_ref());
         let (global_ascii, allow_rime_in_secure_fields) = match settings.as_ref() {
             Some(settings) => {
                 let global_ascii = bool_setting_or(settings, ".global_ascii_status", false)
@@ -397,18 +384,27 @@ impl Engine {
             }
             None => (None, false),
         };
-        Ok(Self {
-            global_ascii,
+        let shared = Rc::new(Shared {
+            global_ascii: Cell::new(global_ascii),
             allow_rime_in_secure_fields,
-            input_mode_indicator,
+            indicator_policy,
             settings,
+            renderer,
+            next_indicator: Cell::new(1),
+        });
+        let warm_session = rime
+            .new_session()
+            .inspect_err(|error| tracing::error!(%error, "session creation failed"))
+            .ok();
+        Ok(Self {
+            input: Service::new(hub, shared.clone()),
+            shared,
             clients: HashMap::new(),
+            _warm_session: warm_session,
             rime,
             _data_lock: data_lock,
             active_client: None,
-            renderer,
             next_session: 1,
-            next_mode_indicator: 1,
         })
     }
 
@@ -502,10 +498,10 @@ impl Engine {
                     &connection,
                     envelope.request_id,
                     response,
-                    self.allow_rime_in_secure_fields,
+                    self.shared.allow_rime_in_secure_fields,
                 );
                 if self.active_client == Some(client_id) {
-                    self.renderer.publish(RenderSnapshot {
+                    self.shared.renderer.publish(RenderSnapshot {
                         session_id: client_id,
                         token: command.token,
                         revision: client.revision + 1,
@@ -569,33 +565,22 @@ impl Engine {
                         return;
                     }
                 };
-                if let Some(ascii) = self.global_ascii.or_else(|| {
-                    self.settings.as_ref().and_then(|settings| {
-                        settings
-                            .app_bool(connection.client_executable().unwrap_or(""), "ascii_mode")
-                            .map_err(|error| {
-                                tracing::error!(%error, "invalid application setting");
-                                error
-                            })
-                            .ok()
-                    })
-                }) {
+                let executable = connection.client_executable();
+                if let Some(ascii) = self
+                    .shared
+                    .global_ascii
+                    .get()
+                    .or_else(|| self.shared.app_setting(executable, "ascii_mode"))
+                {
                     session.set_ascii_mode(ascii);
                 }
                 self.clients.insert(
                     client_id,
                     ClientSession {
-                        inline_preedit: self.settings.as_ref().is_none_or(|settings| {
-                            settings
-                                .app_bool(
-                                    connection.client_executable().unwrap_or(""),
-                                    "inline_preedit",
-                                )
-                                .unwrap_or_else(|error| {
-                                    tracing::error!(%error, "invalid application setting");
-                                    true
-                                })
-                        }),
+                        inline_preedit: self
+                            .shared
+                            .app_setting(executable, "inline_preedit")
+                            .unwrap_or(true),
                         connection_id,
                         connection: connection.clone(),
                         alive,
@@ -652,7 +637,6 @@ impl Engine {
         match envelope.payload {
             Some(Payload::KeyEvent(key_event)) => {
                 let (response, snapshot) = {
-                    let next_mode_indicator = &mut self.next_mode_indicator;
                     let client = self
                         .clients
                         .get_mut(&client_id)
@@ -669,17 +653,17 @@ impl Engine {
                         let focus_changed = self.active_client != Some(client_id);
                         self.active_client = Some(client_id);
                         client.route.focused = true;
-                        if let Some(ascii) = self.global_ascii {
+                        if let Some(ascii) = self.shared.global_ascii.get() {
                             client.session.set_ascii_mode(ascii);
                         }
                         let mut response = client.session.process_key(&key_event);
-                        if self.global_ascii.is_some()
+                        if self.shared.global_ascii.get().is_some()
                             && let Some(ascii) = response.ascii_mode
                         {
-                            self.global_ascii = Some(ascii);
+                            self.shared.global_ascii.set(Some(ascii));
                         }
                         response.external_preedit = response.composing
-                            && self.renderer.supports_preedit()
+                            && self.shared.renderer.supports_preedit()
                             && !client.inline_preedit;
                         let previous_visible = client.anchor.valid
                             && (!client.last_response.candidates.is_empty()
@@ -719,8 +703,7 @@ impl Engine {
                             request_mode_indicator(
                                 client,
                                 &mut response,
-                                next_mode_indicator,
-                                self.input_mode_indicator,
+                                &self.shared,
                                 ModeIndicatorReason::UserSwitch,
                                 ascii_mode,
                             );
@@ -757,16 +740,15 @@ impl Engine {
                     &connection,
                     envelope.request_id,
                     response,
-                    self.allow_rime_in_secure_fields,
+                    self.shared.allow_rime_in_secure_fields,
                 );
                 if let Some(snapshot) = snapshot {
-                    self.renderer.publish(snapshot);
+                    self.shared.renderer.publish(snapshot);
                 }
             }
             Some(Payload::ContextCommand(command)) => {
                 use weasel_common::message::ContextAction;
                 let (response, snapshot) = {
-                    let next_mode_indicator = &mut self.next_mode_indicator;
                     let client = self
                         .clients
                         .get_mut(&client_id)
@@ -820,7 +802,7 @@ impl Engine {
                         // SetAscii 是旧 TIP 重连时恢复本地记忆的握手，仍按原值确认，
                         // 但不写共享状态；随后的 Focus 再恢复共享值，兼容现有 TIP。
                         if matches!(action, ContextAction::Focus | ContextAction::ToggleAscii)
-                            && let Some(ascii) = self.global_ascii
+                            && let Some(ascii) = self.shared.global_ascii.get()
                         {
                             client.session.set_ascii_mode(ascii);
                         }
@@ -841,13 +823,13 @@ impl Engine {
                             _ => client.session.context_action(action),
                         };
                         if action == ContextAction::ToggleAscii
-                            && self.global_ascii.is_some()
+                            && self.shared.global_ascii.get().is_some()
                             && let Some(ascii) = response.ascii_mode
                         {
-                            self.global_ascii = Some(ascii);
+                            self.shared.global_ascii.set(Some(ascii));
                         }
                         response.external_preedit = response.composing
-                            && self.renderer.supports_preedit()
+                            && self.shared.renderer.supports_preedit()
                             && !client.inline_preedit;
                         client.revision = client.revision.wrapping_add(1);
                         response.token = client.route.token.clone();
@@ -895,8 +877,7 @@ impl Engine {
                             request_mode_indicator(
                                 client,
                                 &mut response,
-                                next_mode_indicator,
-                                self.input_mode_indicator,
+                                &self.shared,
                                 reason,
                                 ascii_mode,
                             );
@@ -925,10 +906,10 @@ impl Engine {
                     &connection,
                     envelope.request_id,
                     response,
-                    self.allow_rime_in_secure_fields,
+                    self.shared.allow_rime_in_secure_fields,
                 );
                 if let Some(snapshot) = snapshot {
-                    self.renderer.publish(snapshot);
+                    self.shared.renderer.publish(snapshot);
                 }
             }
             _ => (),
@@ -954,7 +935,7 @@ impl Engine {
         }
         let mut response = client.session.process_renderer_event(&event);
         response.external_preedit =
-            response.composing && self.renderer.supports_preedit() && !client.inline_preedit;
+            response.composing && self.shared.renderer.supports_preedit() && !client.inline_preedit;
         client.revision = client.revision.wrapping_add(1);
         response.token = client.route.token.clone();
         response.revision = client.revision;
@@ -965,8 +946,13 @@ impl Engine {
         let snapshot =
             render_snapshot(event.session_id, client.revision, &response, &client.anchor);
         let connection = Arc::clone(&client.connection);
-        reply(&connection, 0, response, self.allow_rime_in_secure_fields);
-        self.renderer.publish(snapshot);
+        reply(
+            &connection,
+            0,
+            response,
+            self.shared.allow_rime_in_secure_fields,
+        );
+        self.shared.renderer.publish(snapshot);
     }
 }
 
@@ -985,20 +971,32 @@ impl Processor<Work> for Engine {
             } => {
                 self.message(client_id, connection, alive, envelope);
                 // Reclassify input before dropping the request's eviction guard.
-                self.idle();
+                self.maintain();
                 drop(_request);
             }
             Work::Renderer(event) => self.renderer_event(event),
         }
     }
 
+    fn idle(&mut self) -> Option<Duration> {
+        self.maintain();
+        let (next, shown) = self.input.step(&self.rime);
+        if shown {
+            // 候选窗已切换为 v2 会话的内容，清空 v1 活动会话记录，避免后续迟到的 v1 失焦将其隐藏
+            self.active_client = None;
+        }
+        next
+    }
+}
+
+impl Engine {
     /// 处理能力变化、最新宿主布局和断连会话的清理。
     ///
     /// 每轮仅消费活动上下文的最新布局；版本不匹配的几何不会解除新组合的等待状态。
-    fn idle(&mut self) {
+    fn maintain(&mut self) {
         // Capability changes wake this worker. Restore inline text immediately
         // after a renderer disconnect; do not wait for the next keystroke.
-        if !self.renderer.supports_preedit() {
+        if !self.shared.renderer.supports_preedit() {
             for (id, client) in &mut self.clients {
                 if client.last_response.external_preedit && client.alive.load(Ordering::Acquire) {
                     client.last_response.external_preedit = false;
@@ -1013,10 +1011,10 @@ impl Processor<Work> for Engine {
                         &client.connection,
                         0,
                         response,
-                        self.allow_rime_in_secure_fields,
+                        self.shared.allow_rime_in_secure_fields,
                     );
                     if self.active_client == Some(*id) {
-                        self.renderer.publish(render_snapshot(
+                        self.shared.renderer.publish(render_snapshot(
                             *id,
                             client.revision,
                             &client.last_response,
@@ -1055,7 +1053,7 @@ impl Processor<Work> for Engine {
                             ascii_mode: pending.ascii_mode,
                             reason: pending.reason as i32,
                         });
-                        self.renderer.publish(snapshot);
+                        self.shared.renderer.publish(snapshot);
                     }
                 }
             } else {
@@ -1079,7 +1077,7 @@ impl Processor<Work> for Engine {
                             && (!client.last_response.candidates.is_empty()
                                 || client.last_response.external_preedit)
                         {
-                            self.renderer.publish(render_snapshot(
+                            self.shared.renderer.publish(render_snapshot(
                                 client_id,
                                 client.revision,
                                 &client.last_response,
@@ -1120,7 +1118,7 @@ impl Processor<Work> for Engine {
             if !self.clients.contains_key(&client_id) {
                 self.active_client = None;
                 if let Some(hide) = hide {
-                    self.renderer.publish(hide);
+                    self.shared.renderer.publish(hide);
                 }
             }
         }
