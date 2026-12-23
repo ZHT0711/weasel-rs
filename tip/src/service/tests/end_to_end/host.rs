@@ -47,6 +47,16 @@ pub struct TextStore {
     /// 下次 `SetSelection` 时触发的一次性回调，用于模拟宿主重入。
     on_selection: RefCell<Option<Box<dyn FnOnce()>>>,
     lock: Cell<u32>,
+    /// 记录缺少所需锁权限的访问（实际锁标志, 需要锁标志）。
+    pub(super) invalid_access: Cell<Option<(u32, u32)>>,
+    /// 跟踪宿主侧 composition 生命周期的配对状态。
+    pub(super) composition: super::Lifecycle<()>,
+    /// 剩余需要拒绝 `OnStartComposition` 的次数。
+    pub(super) start_refusals: Cell<u32>,
+    /// `GetTextExt` 返回矩形的顶部纵坐标，用于模拟视图滚动。
+    pub(super) top: Cell<i32>,
+    /// 下次 `GetTextExt` 时触发的一次性回调，用于模拟取样期间重入布局变化。
+    pub(super) on_rect: RefCell<Option<Box<dyn FnOnce()>>>,
     postponed: Cell<u32>,
     /// 记录最近一次进入 composition 时文档中已有的文本内容。
     text_before_composition: RefCell<Option<String>>,
@@ -67,6 +77,11 @@ impl TextStore {
             selection_refusals: Cell::new(0),
             on_selection: RefCell::default(),
             lock: Cell::new(0),
+            invalid_access: Cell::default(),
+            composition: super::Lifecycle::default(),
+            start_refusals: Cell::default(),
+            top: Cell::default(),
+            on_rect: RefCell::default(),
             postponed: Cell::new(0),
             text_before_composition: RefCell::default(),
         })
@@ -85,6 +100,11 @@ impl TextStore {
         if editing == Editing::Allowed {
             self.grant();
         }
+    }
+
+    /// 是否存在挂起且尚未授锁的异步读写请求。
+    pub fn write_pending(&self) -> bool {
+        self.postponed.get() & TS_LF_READWRITE == TS_LF_READWRITE
     }
 
     /// 批准并执行此前挂起的异步编辑锁请求。
@@ -203,6 +223,7 @@ impl TextStore {
         if self.lock.get() & needed == needed {
             Ok(())
         } else {
+            self.invalid_access.set(Some((self.lock.get(), needed)));
             fail(TS_E_NOLOCK)
         }
     }
@@ -236,6 +257,10 @@ unsafe fn read(text: *const u16, length: u32) -> Vec<u16> {
 
 impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
     fn OnStartComposition(&self, _: Ref<'_, ITfCompositionView>) -> Result<windows_core::BOOL> {
+        if refuse(&self.start_refusals).is_err() {
+            return Ok(false.into());
+        }
+        self.composition.begin(());
         *self.text_before_composition.borrow_mut() = Some(self.text());
         Ok(true.into())
     }
@@ -245,10 +270,12 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
         _: Ref<'_, ITfCompositionView>,
         _: Ref<'_, ITfRange>,
     ) -> Result<()> {
+        self.composition.update(());
         Ok(())
     }
 
     fn OnEndComposition(&self, _: Ref<'_, ITfCompositionView>) -> Result<()> {
+        self.composition.end(());
         Ok(())
     }
 }
@@ -448,14 +475,19 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     ) -> Result<()> {
         const WIDTH: i32 = 10;
         const HEIGHT: i32 = 20;
+        self.check_lock(TS_LF_READ)?;
         unsafe {
             *rect = RECT {
                 left: start * WIDTH,
-                top: 0,
+                top: self.top.get(),
                 right: end * WIDTH,
-                bottom: HEIGHT,
+                bottom: self.top.get() + HEIGHT,
             };
             *clipped = false.into();
+        }
+        let callback = self.on_rect.take();
+        if let Some(callback) = callback {
+            callback();
         }
         Ok(())
     }

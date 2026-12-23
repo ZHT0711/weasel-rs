@@ -10,6 +10,7 @@ pub(super) struct TestedKey {
     context: u64,
     code: Code,
     released: bool,
+    repeated: bool,
 }
 
 /// 封装单次 TSF 键盘回调（`OnTestKey*` / `OnKey*`）传入的参数。
@@ -45,10 +46,12 @@ impl TextService {
             callback.lparam.0 as i64,
             callback.released,
         );
+        let repeated = !callback.released && keyboard::is_repeat(callback.lparam.0 as i64);
         // `OnTestKey*` 已消费的按键不能因为后面的 `confirm_field` 等检查又放行给宿主，否则会输入两次
         if let Some(tested) = tested
             && tested.code == key.code
             && tested.released == callback.released
+            && tested.repeated == repeated
             && let Some(state) = self.find_context(&context)?
             && state.id == tested.context
             && self.is_focused(&state)?
@@ -78,8 +81,7 @@ impl TextService {
         let passes = if callback.released {
             self.lock(&self.session)?.key_up(key)
         } else if key.is_modifier() {
-            let is_repeat = keyboard::is_repeat(callback.lparam.0 as i64);
-            self.lock(&self.session)?.modifier_down(key, is_repeat);
+            self.lock(&self.session)?.modifier_down(key, repeated);
             true
         } else {
             self.key_down(&state, key, &owner)?
@@ -90,6 +92,7 @@ impl TextService {
                 context: state.id,
                 code: key.code,
                 released: callback.released,
+                repeated,
             });
         }
         Ok(!passes)
@@ -142,7 +145,7 @@ impl TextService {
         };
         let mut passed = self.lock(&self.passed_replay)?;
         if !released && *passed != Some(id) && self.lock(&self.session)?.key_returned(id) {
-            *passed = Some(id);
+            *passed = (!keyboard::replay_is_combo()).then_some(id);
             self.wake();
         }
         Ok(*passed != Some(id))

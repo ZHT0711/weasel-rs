@@ -1,0 +1,57 @@
+//! 测试专用的线程本地观测钩子。
+//!
+//! 用于检查 `TsfCallbacks` 权限约束（在 TSF 拒绝请求前记录 `RequestEditSession` 参数，并在 `DoEditSession` 入口核对实际授锁权限），
+//! 以及记录 `TsfLayout` 首个发布的锚点纵坐标。
+use std::cell::Cell;
+
+use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
+
+thread_local! {
+    /// 在管道合并相邻布局前记下首个锚点纵坐标，防止后续刷新掩盖短暂的过期发布。
+    pub static FIRST_TOP: Cell<Option<i32>> = const { Cell::new(None) };
+    static READ_ONLY: Cell<bool> = const { Cell::new(false) };
+    static END_EDIT: Cell<bool> = const { Cell::new(false) };
+    static VIOLATION: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// 标记当前线程正处于只读会话或 TSF 通知回调内，离开作用域时恢复外层状态。
+pub struct ReadScope {
+    read_only: bool,
+    end_edit: bool,
+}
+
+impl ReadScope {
+    /// 进入只读作用域；`end_edit` 为 `true` 时同时标记当前位于 `OnEndEdit` 回调内。
+    pub fn enter(end_edit: bool) -> Self {
+        Self {
+            read_only: READ_ONLY.replace(true),
+            end_edit: END_EDIT.replace(end_edit || END_EDIT.get()),
+        }
+    }
+}
+
+impl Drop for ReadScope {
+    fn drop(&mut self) {
+        READ_ONLY.set(self.read_only);
+        END_EDIT.set(self.end_edit);
+    }
+}
+
+/// 记录 `RequestEditSession` 的请求标志；在 `OnEndEdit` 内发起非异步写请求即违反 `AsyncOnEndEdit`。
+pub fn request(flags: u32) {
+    if END_EDIT.get() && flags & TF_ES_READWRITE == TF_ES_READWRITE && flags & TF_ES_ASYNC == 0 {
+        VIOLATION.set(Some("AsyncOnEndEdit"));
+    }
+}
+
+/// 在写会话 `DoEditSession` 入口调用；若外层处于只读或通知回调内则违反 `NoUpgrade`。
+pub fn write_granted() {
+    if READ_ONLY.get() {
+        VIOLATION.set(Some("NoUpgrade"));
+    }
+}
+
+/// 取出并清空当前线程记录的回调权限违规项。
+pub fn take_violation() -> Option<&'static str> {
+    VIOLATION.take()
+}

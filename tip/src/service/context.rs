@@ -32,6 +32,8 @@ pub(super) struct ContextState {
     pub shows_text: AtomicBool,
     /// 是否已请求异步读写 edit session 且尚未执行。
     pub edit_requested: AtomicBool,
+    /// `StartComposition` 被拒后是否已安排过一次延迟重试，避免持续拒写时自旋。
+    pub start_refused: AtomicBool,
     /// 此上下文待处理的布局通知计划。
     pub layout: Mutex<layout::LayoutSchedule>,
     /// 是否正由 TSF 编辑会话修改。
@@ -153,6 +155,7 @@ impl TextService {
             caret_requested: AtomicBool::new(false),
             shows_text: AtomicBool::new(false),
             edit_requested: AtomicBool::new(false),
+            start_refused: AtomicBool::new(false),
             layout: Mutex::default(),
             editing: AtomicBool::new(false),
             secure_field: AtomicU8::new(secure_input::UNAVAILABLE),

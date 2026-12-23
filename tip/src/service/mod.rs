@@ -198,6 +198,7 @@ impl Drop for TextService {
 #[cfg(test)]
 mod tests {
     mod end_to_end;
+    pub(super) mod trace;
 
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};

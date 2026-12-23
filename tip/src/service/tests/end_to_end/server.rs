@@ -33,6 +33,7 @@ const POLL: Duration = Duration::from_millis(5);
 pub struct Server {
     pub pipe_name: String,
     control: Arc<Control>,
+    _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -43,6 +44,8 @@ struct Control {
     private_keys: AtomicUsize,
     /// 模拟服务端挂起：收到客户端消息后暂停处理。
     hangs: AtomicBool,
+    /// 回复下一条模式请求后暂停，使宿主能观察到后续请求尚未完成的状态。
+    pause_after_mode: AtomicBool,
     /// 模拟服务端重启的计数信号：每次递增都会清空全部会话并断开当前管道。
     restarts: AtomicUsize,
     /// 模拟网络闪断的计数信号：每次递增都会断开当前管道，但保留服务端会话状态。
@@ -75,15 +78,32 @@ impl Server {
             .unwrap();
         let listener = PipeListener::new(pipe_name.clone(), PipeAccess::Input);
         runtime.block_on(listener.bind()).unwrap();
+        // 每个生成用例结束时退出 accept 或挂起的请求，避免累积后台线程。
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         thread::spawn({
             let control = control.clone();
-            move || runtime.block_on(serve(listener, control))
+            move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = stopped => {}
+                        _ = serve(listener, control) => {}
+                    }
+                })
+            }
         });
-        Self { pipe_name, control }
+        Self {
+            pipe_name,
+            control,
+            _stop: stop,
+        }
     }
 
     pub fn set_hangs(&self, hangs: bool) {
         self.control.hangs.store(hangs, Ordering::Release);
+    }
+
+    pub fn pause_after_mode(&self) {
+        self.control.pause_after_mode.store(true, Ordering::Release);
     }
 
     pub fn set_floods(&self, floods: bool) {
@@ -200,6 +220,12 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                 }
                 _ => continue,
             };
+            if let ToServer::Input(input) = &message
+                && matches!(input.action, Action::SetMode(_))
+                && control.pause_after_mode.swap(false, Ordering::AcqRel)
+            {
+                control.hangs.store(true, Ordering::Release);
+            }
             if let ToServer::Input(input) = &message
                 && let Action::Key(key) = input.action
             {

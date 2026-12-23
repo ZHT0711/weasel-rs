@@ -188,20 +188,26 @@ impl TextService {
 
     /// 输入模式变化时，尽力同步写入宿主的私有和标准 compartment。
     pub(super) fn remember_input_mode(&self) -> Result<()> {
-        let Some(mode) = self.lock(&self.session)?.mode() else {
-            return Ok(());
+        let mode = {
+            let session = self.lock(&self.session)?;
+            // 旧回复也会更新会话模式，宿主的最新请求完成前不能据此写回 compartment。
+            if session.is_switching_mode() {
+                return Ok(());
+            }
+            let Some(mode) = session.mode() else {
+                return Ok(());
+            };
+            mode
         };
+        let requested = self.lock(&self.requested_mode)?.take();
         let known = self.lock(&self.remembered_mode)?.replace(mode);
-        if known == Some(mode) {
+        if known == Some(mode) && requested.is_none_or(|wanted| wanted == mode) {
             return Ok(());
         }
-        let requested = self.lock(&self.requested_mode)?.take();
         let Some((manager, tid)) = self.thread_client()? else {
             return Ok(());
         };
-        if known.is_none()
-            && let Some(wanted) = requested
-        {
+        if known.is_none() && requested.is_some() {
             // 宿主可能只关闭了键盘而未设置转换模式，写入中文标志后，宿主再次打开键盘时能恢复中文
             let written = read(&manager, &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION).and_then(
                 |conversion| match conversion {
@@ -211,11 +217,6 @@ impl TextService {
             );
             if let Err(error) = written {
                 crate::rpc_diagnostics::report("input-mode-write", None, error);
-            }
-            // 切换完成前不能用 Server 的旧模式覆盖宿主的设置
-            if wanted != mode && self.lock(&self.session)?.is_switching_mode() {
-                *self.lock(&self.requested_mode)? = Some(wanted);
-                return Ok(());
             }
         }
         let written = write(

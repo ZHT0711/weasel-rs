@@ -6566,6 +6566,7 @@ name = "weasel-tip"
 version = "0.1.10"
 dependencies = [
  "embed-resource",
+ "proptest",
  "prost",
  "tokio",
  "weasel-common",

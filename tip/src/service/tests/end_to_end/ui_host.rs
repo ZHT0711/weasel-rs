@@ -8,13 +8,16 @@ use crate::bindings::*;
 
 #[implement(ITfUIElementSink)]
 struct Sink {
+    lifecycle: super::Lifecycle<u32>,
+    updates: Cell<usize>,
     element: Cell<Option<u32>>,
     /// 下次 `BeginUIElement` 时停用该 TIP，用于模拟宿主重入。
     deactivates: Cell<Option<ITfTextInputProcessor>>,
 }
 
 impl ITfUIElementSink_Impl for Sink_Impl {
-    fn BeginUIElement(&self, _: u32, show: *mut BOOL) -> Result<()> {
+    fn BeginUIElement(&self, id: u32, show: *mut BOOL) -> Result<()> {
+        self.lifecycle.begin(id);
         if let Some(processor) = self.deactivates.take() {
             unsafe { processor.Deactivate() }.ok()?;
         }
@@ -24,11 +27,14 @@ impl ITfUIElementSink_Impl for Sink_Impl {
 
     /// 按 UILess Mode Overview 的约定，隐藏候选窗后从首次 `UpdateUIElement` 开始读取候选。
     fn UpdateUIElement(&self, id: u32) -> Result<()> {
+        self.lifecycle.update(id);
+        self.updates.set(self.updates.get() + 1);
         self.element.set(Some(id));
         Ok(())
     }
 
-    fn EndUIElement(&self, _: u32) -> Result<()> {
+    fn EndUIElement(&self, id: u32) -> Result<()> {
+        self.lifecycle.end(id);
         self.element.set(None);
         Ok(())
     }
@@ -43,6 +49,8 @@ pub struct UiHost {
 impl UiHost {
     pub fn attach(thread_mgr: &ITfThreadMgr) -> Self {
         let sink = ComObject::new(Sink {
+            lifecycle: super::Lifecycle::default(),
+            updates: Cell::default(),
             element: Cell::new(None),
             deactivates: Cell::new(None),
         });
@@ -59,6 +67,20 @@ impl UiHost {
     fn list(&self) -> Option<ITfCandidateListUIElement> {
         let element = unsafe { self.manager.GetUIElement(self.sink.element.get()?) };
         Some(element.unwrap().cast().unwrap())
+    }
+
+    pub(super) fn lifecycle(&self) -> &super::Lifecycle<u32> {
+        &self.sink.lifecycle
+    }
+
+    pub fn shown(&self) -> Option<bool> {
+        unsafe { self.list()?.IsShown() }
+            .ok()
+            .map(|value| value.as_bool())
+    }
+
+    pub fn updates(&self) -> usize {
+        self.sink.updates.get()
     }
 
     pub fn candidates(&self) -> Vec<String> {

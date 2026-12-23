@@ -109,6 +109,8 @@ impl ITfTextEditSink_Impl for TextService_Impl {
         peditrecord: Ref<'_, ITfEditRecord>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            #[cfg(test)]
+            let _scope = tests::trace::ReadScope::enter(true);
             self.on_host_edit(pic, ecreadonly, peditrecord)
         })
     }
@@ -123,6 +125,8 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
         _pview: Ref<'_, ITfContextView>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            #[cfg(test)]
+            let _scope = tests::trace::ReadScope::enter(false);
             let Some(context) = pic.to_owned() else {
                 return Ok(());
             };

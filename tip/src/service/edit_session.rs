@@ -2,10 +2,16 @@
 use super::*;
 
 pub(super) enum Work {
-    /// 异步写入队列中的编辑内容；在本次会话执行或销毁前，不会为同一上下文重复提交请求。
-    Scheduled(Arc<ContextState>),
+    /// 异步写入队列中的编辑内容；记录提交时的 `visit` 以忽略过期回调，且在执行或销毁前不会为同一 context 重复提交请求。
+    Scheduled {
+        state: Arc<ContextState>,
+        visit: u64,
+    },
     /// 同步写入队列中的编辑内容（配合 `TF_ES_SYNC` 使用）。
-    Immediate(Arc<ContextState>),
+    Immediate {
+        state: Arc<ContextState>,
+        visit: u64,
+    },
     /// 结束并清理队列中指定的残留 composition。
     Finish(ITfComposition),
     /// 读取并记录上下文获得焦点时的初始插入点位置，供后续检测用户是否主动移动了光标。
@@ -48,7 +54,7 @@ impl Drop for HostEdit {
         // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
         let service = unsafe { &*self.service };
         match work {
-            Some(Work::Scheduled(state)) => {
+            Some(Work::Scheduled { state, .. }) => {
                 state.edit_requested.store(false, Ordering::Release);
                 service.faulted.request_maintenance();
             }
@@ -69,8 +75,18 @@ impl ITfEditSession_Impl for HostEdit_Impl {
             let Some(work) = service.lock(&self.work)?.take() else {
                 return Ok(());
             };
+            #[cfg(test)]
+            let _scope = match &work {
+                Work::RememberCaret { .. } => Some(tests::trace::ReadScope::enter(false)),
+                _ => {
+                    tests::trace::write_granted();
+                    None
+                }
+            };
             match &work {
-                Work::Scheduled(state) => state.edit_requested.store(false, Ordering::Release),
+                Work::Scheduled { state, .. } => {
+                    state.edit_requested.store(false, Ordering::Release)
+                }
                 Work::RememberCaret { state, .. } => {
                     state.caret_requested.store(false, Ordering::Release);
                 }
@@ -90,8 +106,8 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                 return Ok(());
             }
             match work {
-                Work::Scheduled(state) | Work::Immediate(state) => {
-                    service.write(&state, ec, &self.owner)?;
+                Work::Scheduled { state, visit } | Work::Immediate { state, visit } => {
+                    service.write(&state, ec, &self.owner, visit)?;
                 }
                 Work::Finish(_) => {}
                 Work::RememberCaret { state, visit } => {

@@ -249,6 +249,8 @@ impl ITfEditSession_Impl for SecureFieldProbe_Impl {
     /// 消费有效探测请求，在 TSF 提供的读 cookie 下查询输入范围并更新状态。
     fn DoEditSession(&self, ec: TfEditCookie) -> Result<()> {
         boundary::guard(None, || {
+            #[cfg(test)]
+            let _scope = super::tests::trace::ReadScope::enter(false);
             let requested = self
                 .state
                 .secure_probe
@@ -460,6 +462,42 @@ impl TextService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// 旧探测会话的 `DoEditSession` 和 `Drop` 可能在新请求提交前后乱序到达，均不得消费新 ticket。
+        #[test]
+        fn late_probe_cannot_consume_a_new_ticket(
+            serial in prop_oneof![Just(u64::MAX), any::<u64>()],
+            steps in prop::collection::vec((any::<bool>(), any::<bool>(), any::<proptest::sample::Index>()), 2..40),
+        ) {
+            let mut probes = SecureProbeSchedule { serial, pending: None };
+            let mut stale = Vec::new();
+            for (submit, sync, index) in steps {
+                let Some(ticket) = probes.queue() else {
+                    return Err(TestCaseError::fail("旧请求仍占用队列"));
+                };
+                prop_assert_eq!(probes.queue(), None);
+                if submit {
+                    prop_assert_eq!(probes.submit(), Some(ticket));
+                }
+                let current = if sync {
+                    stale.push(ticket);
+                    probes.supersede()
+                } else {
+                    ticket
+                };
+                if !stale.is_empty() {
+                    prop_assert!(!probes.take(stale[index.index(stale.len())]));
+                }
+                prop_assert_eq!(probes.submit(), (!submit && !sync).then_some(ticket));
+                prop_assert_eq!(probes.submit(), None);
+                prop_assert!(probes.take(current));
+                prop_assert!(!probes.take(current));
+                stale.push(current);
+            }
+        }
+    }
 
     #[test]
     fn private_scope_does_not_request_password_mode() {

@@ -2,6 +2,7 @@
 //! 按键状态机规则另由 `ipc-core` 的测试覆盖。
 
 mod host;
+mod properties;
 mod server;
 mod ui_host;
 
@@ -41,6 +42,35 @@ const F4: u16 = VK_F4 as u16;
 /// 端到端测试等待条件成立的上限超时时间，远大于正常处理耗时。
 const PATIENCE: Duration = INSPECT_INTERVAL.saturating_mul(3);
 
+/// 跟踪成对生命周期（单文档 composition 或 UIElement 候选列表）的 Begin/Update/End 顺序。
+///
+/// COM 回调内仅记录违规，留待返回测试线程后统一断言。
+#[derive(Default)]
+struct Lifecycle<Id> {
+    active: Cell<Option<Id>>,
+    violation: Cell<Option<&'static str>>,
+}
+
+impl<Id: Copy + Eq> Lifecycle<Id> {
+    fn begin(&self, id: Id) {
+        if self.active.replace(Some(id)).is_some() {
+            self.violation.set(Some("重复 Begin"));
+        }
+    }
+
+    fn update(&self, id: Id) {
+        if self.active.get() != Some(id) {
+            self.violation.set(Some("Update 没有对应的 Begin"));
+        }
+    }
+
+    fn end(&self, id: Id) {
+        if self.active.take() != Some(id) {
+            self.violation.set(Some("End 没有对应的 Begin"));
+        }
+    }
+}
+
 struct Document {
     store: ComObject<TextStore>,
     manager: ITfDocumentMgr,
@@ -72,6 +102,7 @@ impl Desk {
 
     /// 激活 TIP，但不等待其连接到 Server。
     fn activate(server: Server) -> Self {
+        super::trace::take_violation();
         let apartment = ComApartment::initialize_sta().unwrap();
         test_pipe::set(server.pipe_name.clone());
 
@@ -189,28 +220,26 @@ impl Desk {
         self.pump();
     }
 
-    /// 模拟系统的 TSF 按键派发流程：先调用 `OnTestKey*` 询问 TIP，仅当 TIP 不拦截时才交给宿主默认处理。
-    fn key_event(&self, virtual_key: u16, released: bool, extra_info: usize) {
-        const EXTENDED_INFO: LPARAM = LPARAM(0);
-        unsafe { SetMessageExtraInfo(LPARAM(extra_info as isize)) };
+    fn callback(&self, virtual_key: u16, released: bool, test: bool, lparam: LPARAM) -> bool {
         let context = &self.documents[self.focused].context;
         let wparam = WPARAM(virtual_key.into());
         let eaten = unsafe {
-            if released {
-                self.keys.OnTestKeyUp(context, wparam, EXTENDED_INFO)
-            } else {
-                self.keys.OnTestKeyDown(context, wparam, EXTENDED_INFO)
+            match (test, released) {
+                (true, false) => self.keys.OnTestKeyDown(context, wparam, lparam),
+                (true, true) => self.keys.OnTestKeyUp(context, wparam, lparam),
+                (false, false) => self.keys.OnKeyDown(context, wparam, lparam),
+                (false, true) => self.keys.OnKeyUp(context, wparam, lparam),
             }
         };
-        if eaten.unwrap().as_bool() {
-            let eaten = unsafe {
-                if released {
-                    self.keys.OnKeyUp(context, wparam, EXTENDED_INFO)
-                } else {
-                    self.keys.OnKeyDown(context, wparam, EXTENDED_INFO)
-                }
-            };
-            assert!(eaten.unwrap().as_bool());
+        eaten.unwrap().as_bool()
+    }
+
+    /// 仅在预检拦截时继续调用正式回调，否则执行宿主默认处理。
+    fn key_event(&self, virtual_key: u16, released: bool, extra_info: usize) -> bool {
+        unsafe { SetMessageExtraInfo(LPARAM(extra_info as isize)) };
+        let eaten = self.callback(virtual_key, released, true, LPARAM(0));
+        if eaten {
+            assert!(self.callback(virtual_key, released, false, LPARAM(0)));
         } else if !released && virtual_key != VK_SHIFT as u16 {
             let text = match virtual_key {
                 ENTER => "\n".to_owned(),
@@ -219,30 +248,26 @@ impl Desk {
             self.store().type_natively(&text);
         }
         unsafe { SetMessageExtraInfo(LPARAM(0)) };
+        eaten
     }
 
     /// 只调用 `OnTestKeyDown` 或 `OnKeyDown`，返回 TIP 是否拦截。
     fn key_down_callback(&self, virtual_key: u16, is_test: bool) -> bool {
-        let context = &self.documents[self.focused].context;
-        let wparam = WPARAM(virtual_key.into());
-        let eaten = unsafe {
-            if is_test {
-                self.keys.OnTestKeyDown(context, wparam, LPARAM(0))
-            } else {
-                self.keys.OnKeyDown(context, wparam, LPARAM(0))
-            }
-        };
-        eaten.unwrap().as_bool()
+        self.callback(virtual_key, false, is_test, LPARAM(0))
     }
 
     // ------------------------------------------------------------ 系统
 
+    fn dispatch_messages(&self) {
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE as u32) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+
     fn pump(&self) {
         loop {
-            let mut message = MSG::default();
-            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE as u32) }.as_bool() {
-                unsafe { DispatchMessageW(&message) };
-            }
+            self.dispatch_messages();
             let sent = system::take_sent();
             if sent.is_empty() {
                 return;
@@ -285,6 +310,8 @@ impl Desk {
 
 impl Drop for Desk {
     fn drop(&mut self) {
+        system::hold(None);
+        system::take_sent();
         let _ = unsafe { self.processor.Deactivate() };
         let _ = unsafe { self.thread_mgr.Deactivate() };
     }
@@ -909,6 +936,34 @@ fn a_refused_commit_leaves_neither_text_nor_composition() {
     }
 }
 
+/// 宿主持续拒绝 `StartComposition` 时只主动重试一次，不会在维护周期中反复自旋。
+#[test]
+fn repeated_composition_refusals_do_not_spin() {
+    const REFUSALS: u32 = 100;
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("n");
+    desk.wait_for("等待获锁", || {
+        desk.store().write_pending() && desk.server.keys() == 2
+    });
+    desk.pump();
+    desk.store().start_refusals.set(REFUSALS);
+    desk.store().set_editing(Editing::Allowed);
+    desk.wait_for("首次重试", || {
+        desk.store().start_refusals.get() <= REFUSALS - 2
+    });
+    let remaining = desk.store().start_refusals.get();
+    assert!(remaining > 0);
+    // 再等一个维护周期，持续拒绝不应自行唤醒下一轮。
+    std::thread::sleep(Duration::from_millis(350));
+    desk.pump();
+    assert_eq!(desk.store().start_refusals.get(), remaining);
+    assert_eq!(desk.text(0), "");
+    desk.store().start_refusals.set(0);
+    desk.press(SPACE);
+    desk.wait_for_text(0, "N");
+}
+
 /// 临时 composition 的范围是用户原先选中的文字，拒写后不能清空。
 #[test]
 fn a_refused_commit_keeps_the_selected_text() {
@@ -987,6 +1042,46 @@ fn a_finish_approved_after_deactivation_still_ends_the_composition() {
     desk.store().set_editing(Editing::Allowed);
     assert!(!desk.is_composing());
     assert_eq!(desk.text(0), "ni");
+}
+
+#[test]
+fn missing_client_id_releases_the_pending_request() {
+    let desk = Desk::new();
+    let state = desk.service.focused_state().unwrap().unwrap();
+    state.caret.try_lock().unwrap().take();
+    let id = desk.service.keystroke_client_id.try_lock().unwrap().take();
+    desk.service
+        .request_caret(&state, &desk.service.to_interface())
+        .unwrap();
+    *desk.service.keystroke_client_id.try_lock().unwrap() = id;
+    assert!(!state.caret_requested.load(Ordering::Acquire));
+}
+
+#[test]
+fn switching_focus_during_commit_cancels_the_following_preedit() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("a b");
+    desk.wait_for("提交和下一段组字同时就绪", || {
+        desk.store().write_pending()
+            && desk
+                .service
+                .session
+                .try_lock()
+                .is_ok_and(|s| s.candidates().is_some_and(|page| page.candidates == ["B"]))
+    });
+    let events: ITfThreadMgrEventSink = desk.service.to_interface();
+    let from = desk.documents[0].manager.clone();
+    let to = desk.documents[1].manager.clone();
+    desk.store().on_next_selection(move || {
+        let _ = unsafe { events.OnSetFocus(&to, &from) };
+    });
+    desk.store().grant();
+    let focused = desk.service.focused_state().unwrap().unwrap();
+    assert_eq!(focused.context, desk.documents[1].context);
+    assert_eq!(desk.text(0), "A");
+    assert!(!desk.is_composing_in(0));
+    assert_eq!(desk.text(1), "");
 }
 
 #[test]

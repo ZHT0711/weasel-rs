@@ -1,6 +1,6 @@
 //! 在 TSF edit session 中执行 [`Session`] 产出的文本写入操作，对应规约 `HostText.tla` 中的宿主侧状态转移。
 //!
-//! 每次 `Edit` 都会在同一个 edit session 中完整应用，确保宿主不会观察到撕裂的中间状态。
+//! 每次 `Edit` 在同一个 edit session 中应用，若 commit 期间切换焦点则跳过后续 preedit。
 //! 调用 TSF 接口期间宿主可能发生同步重入，因此调用时不持有内部锁，返回后也会重新校验当前 composition 是否仍有效。
 use super::*;
 use crate::rpc_diagnostics::report;
@@ -43,7 +43,10 @@ impl TextService {
         {
             return Ok(());
         }
-        let work = edit_session::Work::Scheduled(state.clone());
+        let work = edit_session::Work::Scheduled {
+            state: state.clone(),
+            visit: state.visit.load(Ordering::Acquire),
+        };
         self.run_edit(state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)
     }
 
@@ -52,7 +55,10 @@ impl TextService {
         if !self.lock(&self.session)?.needs_edit() {
             return Ok(());
         }
-        let work = edit_session::Work::Immediate(state.clone());
+        let work = edit_session::Work::Immediate {
+            state: state.clone(),
+            visit: state.visit.load(Ordering::Acquire),
+        };
         self.run_edit(state, work, TF_ES_SYNC | TF_ES_READWRITE, owner)
     }
 
@@ -77,10 +83,13 @@ impl TextService {
         flags: u32,
         owner: &IUnknown,
     ) -> Result<()> {
+        // 即使没有可用的 client ID，也由 HostEdit::drop 归还排队名额。
+        let session: ITfEditSession = edit_session::HostEdit::new(self, work, owner).into();
         let Some(tid) = *self.lock(&self.keystroke_client_id)? else {
             return Ok(());
         };
-        let session: ITfEditSession = edit_session::HostEdit::new(self, work, owner).into();
+        #[cfg(test)]
+        tests::trace::request(flags);
         let requested = unsafe { state.context.RequestEditSession(tid, &session, flags) };
         if let Err(error) = requested.and_then(|result| result.ok()) {
             report("edit-request", None, error);
@@ -94,25 +103,61 @@ impl TextService {
         state: &Arc<ContextState>,
         ec: TfEditCookie,
         owner: &IUnknown,
+        visit: u64,
     ) -> Result<()> {
-        if !self.is_focused(state)? || self.leave_if_caret_moved(state, ec)? {
+        if !state.is_same_visit(visit) || !self.is_focused(state)? {
             return Ok(());
         }
-        if self.lock(&self.session)?.needs_edit() && !self.accepts_output(state, ec)? {
-            return self.leave(Uncommitted::Discard);
+        let moved = self.caret_moved(state, ec)?;
+        if !state.is_same_visit(visit) {
+            return Ok(());
+        }
+        if moved {
+            return self.leave(Uncommitted::Keep);
+        }
+        if self.lock(&self.session)?.needs_edit() {
+            let accepts = self.accepts_output(state, ec)?;
+            if !state.is_same_visit(visit) {
+                return Ok(());
+            }
+            if !accepts {
+                return self.leave(Uncommitted::Discard);
+            }
         }
         self.finish_leftovers_of(state, ec)?;
+        if !state.is_same_visit(visit) || !self.lock(&self.session)?.needs_edit() {
+            return Ok(());
+        }
+        let shows_preedit = self.lock(&state.composition)?.is_some();
+        if !shows_preedit {
+            // StartComposition 可被宿主拒绝，成功前不能从输出队列取走文本。
+            state.editing.store(true, Ordering::Release);
+            let started = self.composition(state, ec, owner);
+            state.editing.store(false, Ordering::Release);
+            if let Err(error) = started {
+                // 连续拒绝时只主动重试一次，后续由新输入或协议超时驱动。
+                if !state.start_refused.swap(true, Ordering::AcqRel) {
+                    self.faulted.request_maintenance();
+                }
+                return Err(error);
+            }
+            state.start_refused.store(false, Ordering::Release);
+        }
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
         };
         state.editing.store(true, Ordering::Release);
-        let written = self.apply(state, edit, ec, owner);
-        let _ = self.remember_caret(state, ec);
+        let written = self.apply(state, edit, ec, owner, shows_preedit, visit);
+        if state.is_same_visit(visit) {
+            let _ = self.remember_caret(state, ec);
+        }
         state.editing.store(false, Ordering::Release);
         if let Err(error) = written {
             // 写入中途失败时无法确定宿主实际接收了多少字符，放弃重试以免造成文本重复
             report("edit-write", None, error);
-            self.leave(Uncommitted::Deleted)?;
+            if state.is_same_visit(visit) {
+                self.leave(Uncommitted::Deleted)?;
+            }
         }
         Ok(())
     }
@@ -123,10 +168,11 @@ impl TextService {
         edit: Edit<String, Preedit>,
         ec: TfEditCookie,
         owner: &IUnknown,
+        shows_preedit: bool,
+        visit: u64,
     ) -> Result<()> {
-        let has_composition = self.lock(&state.composition)?.is_some();
-        if !edit.text.is_empty() || (has_composition && edit.preedit.is_none()) {
-            let moved_caret = self.commit(state, &edit.text, ec, owner)?;
+        if !edit.text.is_empty() || edit.preedit.is_none() {
+            let moved_caret = self.commit(state, &edit.text, ec, shows_preedit)?;
             if let Err(error) = moved_caret {
                 // 上屏后光标没移到文本末尾；如果后面还要写 preedit，继续写入会错位
                 if edit.preedit.is_some() {
@@ -135,7 +181,10 @@ impl TextService {
                 report("commit-caret", None, error);
             }
         }
-        if let Some(preedit) = edit.preedit {
+        // commit 中的 SetSelection 等调用可能重入并切换焦点。
+        if let Some(preedit) = edit.preedit
+            && state.is_same_visit(visit)
+        {
             self.show(state, &preedit, ec, owner)?;
             // 此时若暂时无法获取文本几何，后续收到 TSF 布局变更通知时会再次查询
             let _ = self.request_composition_layout(state);
@@ -156,13 +205,14 @@ impl TextService {
         state: &Arc<ContextState>,
         text: &str,
         ec: TfEditCookie,
-        owner: &IUnknown,
+        shows_preedit: bool,
     ) -> Result<Result<()>> {
-        let shows_preedit = self.lock(&state.composition)?.is_some();
-        let composition = self.composition(state, ec, owner)?;
         self.lock(&state.layout)?.clear_point_anchor();
         // 提前清空本地 composition 引用，避免写入过程中宿主触发 OnCompositionTerminated 造成重复收尾
-        *self.lock(&state.composition)? = None;
+        let composition = self
+            .lock(&state.composition)?
+            .take()
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
         let mut leftover = Leftover {
             state: state.clone(),
             composition,
@@ -256,11 +306,17 @@ impl TextService {
         if let Some(active) = self.lock(&state.composition)?.clone() {
             return Ok(active);
         }
+        let visit = state.visit.load(Ordering::Acquire);
         let insert: ITfInsertAtSelection = state.context.cast()?;
         let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, ptr::null(), 0)? };
         let compositions: ITfContextComposition = state.context.cast()?;
         let sink: ITfCompositionSink = owner.cast()?;
         let started = unsafe { compositions.StartComposition(ec, &range, &sink)? };
+        // StartComposition 期间宿主可能重入并切换焦点，若 visit 已变化则立即结束新建的 composition。
+        if !state.is_same_visit(visit) {
+            let _ = unsafe { started.EndComposition(ec) };
+            return Err(Error::from_hresult(boundary::E_PENDING));
+        }
         *self.lock(&state.composition)? = Some(started.clone());
         self.lock(&state.layout)?.clear_point_anchor();
         Ok(started)
@@ -277,6 +333,7 @@ impl TextService {
             return Ok(());
         };
         state.visit.fetch_add(1, Ordering::AcqRel);
+        state.start_refused.store(false, Ordering::Release);
         state.secure_field_stale.store(true, Ordering::Release);
         self.lock(&state.layout)?.clear_point_anchor();
         self.lock(&state.layout)?.cancel_indicator();
@@ -425,20 +482,16 @@ impl TextService {
         }
     }
 
-    /// 若检测到用户已将选区或光标移出当前 composition 范围，则先退出该 composition 并返回 `true`。
-    fn leave_if_caret_moved(&self, state: &Arc<ContextState>, ec: TfEditCookie) -> Result<bool> {
+    /// 检测用户是否已将选区或光标移出当前 composition 范围。
+    fn caret_moved(&self, state: &ContextState, ec: TfEditCookie) -> Result<bool> {
         let Some(active) = self.lock(&state.composition)?.clone() else {
             return Ok(false);
         };
         let range = unsafe { active.GetRange()? };
-        let moved = matches!(
+        Ok(matches!(
             selection(&state.context, ec),
             Ok(Some((selected, _))) if is_outside(&selected, &range, ec)?
-        );
-        if moved {
-            self.leave(Uncommitted::Keep)?;
-        }
-        Ok(moved)
+        ))
     }
 }
 

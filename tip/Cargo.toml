@@ -21,3 +21,6 @@ windows-registry = "0.100.0"
 embed-resource = "3"
 windows-bindgen = "0.100.0"
 windows-rdl = "0.100.0"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
