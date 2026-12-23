@@ -31,6 +31,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::bindings::{
@@ -84,6 +85,8 @@ pub(crate) struct TextService {
     contexts: Mutex<Vec<Arc<ContextState>>>,
     /// 当前焦点上下文 ID；无焦点时为空。
     focused_context: Mutex<Option<u64>>,
+    /// 组字期间宿主把焦点设为空的时刻；此时 `focused_context` 仍保留原上下文。
+    focus_lost_at: Mutex<Option<Instant>>,
     /// 配对 TSF 测试按键与实际按键回调的单项缓存。
     tested_key: Mutex<Option<key_event::TestedKey>>,
     /// 当前服务持有 TSF 写锁的回调层数，跨 context 重入时仍有效。
@@ -162,6 +165,7 @@ impl TextService {
         Self {
             contexts: Mutex::new(Vec::new()),
             focused_context: Mutex::new(None),
+            focus_lost_at: Mutex::new(None),
             tested_key: Mutex::new(None),
             write_depth: AtomicU32::new(0),
             activated: AtomicBool::new(false),

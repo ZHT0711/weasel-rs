@@ -201,7 +201,12 @@ impl TextService {
         owner: &IUnknown,
     ) -> Result<()> {
         let id = next.as_ref().map(|state| state.id);
+        let returned = self.lock(&self.focus_lost_at)?.take().is_some();
         if *self.lock(&self.focused_context)? == id {
+            if returned && let Some(state) = next {
+                state.secure_field_stale.store(true, Ordering::Release);
+                let _ = self.request_composition_layout(&state);
+            }
             return Ok(());
         }
         if let Some(previous) = self.focused_state()? {

@@ -4,6 +4,9 @@
 //! 再以可重入安全的方式提取资源。若锁正被同步回调占用，资源保持原位并由 compartment 更新窗口重试。
 use super::*;
 
+/// 组字期间焦点为空的最长等待时间，超过后按失焦处理。
+const FOCUS_RETURN_TIMEOUT: Duration = Duration::from_millis(50);
+
 #[cfg(not(test))]
 fn advise_key_sink(
     keystroke_mgr: &ITfKeystrokeMgr,
@@ -140,7 +143,45 @@ impl TextService {
         owner: &IUnknown,
     ) -> Result<()> {
         let context = document.and_then(|document| unsafe { document.GetTop().ok() });
+        if context.is_none() && self.awaits_focus_return()? {
+            return Ok(());
+        }
         self.focus_top(context, owner)
+    }
+
+    /// 判断是否暂不处理空焦点。
+    ///
+    /// Excel 从选中单元格进入编辑状态时会先把焦点设为空，再还给同一个 context，期间不终止 composition。
+    /// 只有 composition 仍在时才等待：它的范围固定了写入位置，不会写进复用该 context 的其他输入框。
+    fn awaits_focus_return(&self) -> Result<bool> {
+        let Some(state) = self.focused_state()? else {
+            return Ok(false);
+        };
+        if self.lock(&state.composition)?.is_none() {
+            return Ok(false);
+        }
+        let lost_at = *self
+            .lock(&self.focus_lost_at)?
+            .get_or_insert_with(Instant::now);
+        if lost_at.elapsed() >= FOCUS_RETURN_TIMEOUT {
+            return Ok(false);
+        }
+        // 由更新窗口设置定时器，避免覆盖更早的截止时间
+        Ok(self.wake())
+    }
+
+    /// 返回空焦点的剩余等待时间；已超时则按失焦处理。
+    pub(super) fn check_focus_return(&self, owner: &IUnknown) -> Result<Option<Duration>> {
+        let Some(lost_at) = *self.lock(&self.focus_lost_at)? else {
+            return Ok(None);
+        };
+        let time_left = FOCUS_RETURN_TIMEOUT.saturating_sub(lost_at.elapsed());
+        if time_left.is_zero() {
+            // 收到空焦点通知后 GetFocus 仍可能返回旧文档，因此以通知为准
+            self.focus_context(None, owner)?;
+            return Ok(None);
+        }
+        Ok(Some(time_left))
     }
 
     pub(super) fn focus_top(&self, context: Option<ITfContext>, owner: &IUnknown) -> Result<()> {
@@ -246,10 +287,12 @@ impl TextService {
             let mut leftovers = try_teardown(&self.leftovers)?;
             let mut atom = try_teardown(&self.display_attribute_atom)?;
             let mut focus = try_teardown(&self.focused_context)?;
+            let mut focus_lost_at = try_teardown(&self.focus_lost_at)?;
             let mut contexts = try_teardown(&self.contexts)?;
             tested.take();
             atom.take();
             focus.take();
+            focus_lost_at.take();
             Some((
                 std::mem::replace(&mut *session, Session::new(None)),
                 window.take(),

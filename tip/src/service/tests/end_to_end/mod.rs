@@ -145,6 +145,13 @@ impl Desk {
         unsafe { events.OnSetFocus(manager(document), manager(previous)) }.unwrap();
     }
 
+    /// 模拟宿主把焦点设为空，不泵窗口消息。
+    fn lose_focus(&self) {
+        unsafe { self.thread_mgr.SetFocus(None) }.unwrap();
+        let events: ITfThreadMgrEventSink = self.service.to_interface();
+        unsafe { events.OnSetFocus(None, &self.documents[self.focused].manager) }.unwrap();
+    }
+
     fn focus_document(&self) {
         let manager = &self.documents[self.focused].manager;
         unsafe { self.thread_mgr.SetFocus(manager) }.unwrap();
@@ -1042,6 +1049,31 @@ fn a_refused_caret_move_keeps_the_committed_text() {
     desk.type_keys(" ");
     desk.wait_for_text(0, "NI");
     assert!(!desk.is_composing());
+}
+
+#[test]
+fn a_brief_loss_of_focus_keeps_composing() {
+    let mut desk = Desk::new();
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    desk.lose_focus();
+    desk.pump();
+    assert!(desk.is_composing());
+    desk.focus_at_once(0);
+    desk.type_keys("i ");
+    desk.wait_for_text(0, "NI");
+    assert!(!desk.is_composing());
+}
+
+#[test]
+fn a_lasting_loss_of_focus_stops_composing() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.lose_focus();
+    desk.wait_for("结束组字", || !desk.is_composing());
+    assert_eq!(desk.text(0), "ni");
+    assert!(desk.service.focused_state().unwrap().is_none());
 }
 
 #[test]

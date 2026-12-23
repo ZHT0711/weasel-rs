@@ -121,6 +121,8 @@ EndEdit ==
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfthreadmgreventsink-onsetfocus
 \* Blur 在 doc 中保留的 raw 属于协议层逻辑结果；未在聚焦期间实际写入的内容不计入 delivered。
 \* 若失焦时仍存在已建立的 composition（shown 非空），将旧上下文记入 leftovers 等待后续清理。
+\* pdimFocus 为空不等于失焦：shown 非空时宿主可能随即把焦点还给同一个 context（如 Excel 进入单元格编辑），
+\* 实现可以限时等待。期间没有状态变化，按 stuttering 处理，焦点转到别处或超时才对应 Focus。
 Focus ==
   /\ Idle /\ Blur /\ History /\ shown' = <<>>
   /\ leftovers' = IF shown = <<>> THEN leftovers ELSE leftovers \cup {ctx}
