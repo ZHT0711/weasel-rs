@@ -23,7 +23,7 @@
 
 ## 运行检查
 
-运行依赖 Python 3、Java 以及 `tla2tools.jar`（默认路径 `/usr/local/lib/tla2tools.jar`，可通过环境变量 `TLA2TOOLS` 指定）。在仓库根目录执行：
+运行依赖 Python 3.10+、Java 以及 `tla2tools.jar`（默认路径 `/usr/local/lib/tla2tools.jar`，可通过环境变量 `TLA2TOOLS` 指定）。在仓库根目录执行：
 
 ```sh
 python3 spec/tsf/check.py --list
@@ -31,7 +31,7 @@ python3 spec/tsf/check.py
 python3 spec/tsf/check.py --keep callback/ fault/lock
 ```
 
-[check.py](check.py) 按场景为每项检查设置有限边界，用例分为四类：
+[tsf_cases.py](tsf_cases.py) 按场景为每项检查设置有限边界，用例分为四类：
 
 - **安全性检查**（`ipc/`、`callback/`、`keys/`、`layout/`、`lifetime/`、`ui/`）：验证对应模块的不变式、动作性质与精化关系成立。
 - **活性检查**（`live/`）：仅对已获准的本地回调和协议任务施加公平性，不假设宿主必然授锁或 Server 必然应答。
