@@ -7,6 +7,10 @@ use std::cell::Cell;
 use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
 
 thread_local! {
+    /// 最近一次进入 DoEditSession 的正文写请求所携带的 visit。
+    pub static WRITE_VISIT: Cell<Option<u64>> = const { Cell::new(None) };
+    pub static WRITE_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+    pub static SYNC_WRITES: Cell<usize> = const { Cell::new(0) };
     pub static WAITS: Cell<usize> = const { Cell::new(0) };
     /// 在管道合并相邻布局前记下首个锚点纵坐标，防止后续刷新掩盖短暂的过期发布。
     pub static FIRST_TOP: Cell<Option<i32>> = const { Cell::new(None) };
@@ -40,6 +44,9 @@ impl Drop for ReadScope {
 
 /// 记录 `RequestEditSession` 的请求标志；在 `OnEndEdit` 内发起非异步写请求即违反 `AsyncOnEndEdit`。
 pub fn request(flags: u32) {
+    if flags & TF_ES_READWRITE == TF_ES_READWRITE && flags & crate::bindings::TF_ES_SYNC != 0 {
+        SYNC_WRITES.set(SYNC_WRITES.get() + 1);
+    }
     if END_EDIT.get() && flags & TF_ES_READWRITE == TF_ES_READWRITE && flags & TF_ES_ASYNC == 0 {
         VIOLATION.set(Some("AsyncOnEndEdit"));
     }
@@ -47,6 +54,7 @@ pub fn request(flags: u32) {
 
 /// 在写会话 `DoEditSession` 入口调用；若外层处于只读或通知回调内则违反 `NoUpgrade`。
 pub fn write_granted() {
+    WRITE_CALLBACKS.set(WRITE_CALLBACKS.get() + 1);
     if READ_ONLY.get() {
         VIOLATION.set(Some("NoUpgrade"));
     }

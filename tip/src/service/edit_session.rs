@@ -99,6 +99,9 @@ impl ITfEditSession_Impl for HostEdit_Impl {
             let _scope = match &work {
                 Work::RememberCaret { .. } => Some(tests::trace::ReadScope::enter(false)),
                 _ => {
+                    if let Work::Scheduled { visit, .. } | Work::Immediate { visit, .. } = &work {
+                        tests::trace::WRITE_VISIT.set(Some(*visit));
+                    }
                     tests::trace::write_granted();
                     None
                 }

@@ -3,6 +3,7 @@
 
 mod host;
 mod properties;
+mod refinement;
 mod server;
 mod ui_host;
 
