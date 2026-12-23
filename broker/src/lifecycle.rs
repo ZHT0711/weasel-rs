@@ -12,8 +12,12 @@ pub enum Operation {
     Idle,
     /// 部署过程中暂停 server 监控，但继续监控 renderer。
     Deploy,
+    /// 在服务已停止状态下执行部署，部署完成后仍保持停止状态。
+    DeployWhileStopped,
     /// 正在重启服务，不执行常规存活监控。
     Restart,
+    /// 用户主动停止服务，在重新启动前不再自动拉起。
+    Stop,
     /// 生命周期操作已失败。
     Failed,
     /// 正在关闭 broker。
@@ -29,6 +33,38 @@ impl Operation {
     /// 当前操作是否允许监督 renderer。
     pub fn monitors_renderer(self) -> bool {
         matches!(self, Self::Idle | Self::Deploy)
+    }
+
+    /// 当前操作是否需要同时接管并停止 renderer。
+    pub fn owns_renderer(self) -> bool {
+        matches!(self, Self::Restart | Self::Stop)
+    }
+
+    /// 根据当前状态与请求的操作，计算进入的新状态。
+    pub fn begin(self, operation: Self) -> Self {
+        if self == Self::Stop && operation == Self::Deploy {
+            Self::DeployWhileStopped
+        } else {
+            operation
+        }
+    }
+
+    /// 返回操作结束后的目标状态；若停止操作失败，则恢复为正常运行并继续监控。
+    pub fn finished(self, failed: bool) -> Self {
+        match self {
+            Self::Stop if !failed => Self::Stop,
+            Self::DeployWhileStopped => Self::Stop,
+            Self::Restart if failed => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+
+    /// 判断服务按预期是否处于运行状态（包括执行部署、重启等过渡操作期间）。
+    pub fn is_running(self) -> bool {
+        !matches!(
+            self,
+            Self::Stop | Self::DeployWhileStopped | Self::Failed | Self::Shutdown
+        )
     }
 }
 
@@ -150,10 +186,31 @@ mod tests {
     fn deployment_preserves_renderer_supervision() {
         assert!(!Operation::Deploy.monitors_server());
         assert!(Operation::Deploy.monitors_renderer());
-        for operation in [Operation::Restart, Operation::Shutdown] {
+        for operation in [Operation::Restart, Operation::Stop, Operation::Shutdown] {
             assert!(!operation.monitors_server());
             assert!(!operation.monitors_renderer());
         }
+    }
+
+    #[test]
+    fn service_stays_stopped_only_when_it_really_stopped() {
+        assert!(!Operation::Stop.finished(false).is_running());
+        assert!(Operation::Stop.finished(true).is_running());
+        assert!(Operation::Restart.finished(false).is_running());
+        assert!(!Operation::Restart.finished(true).is_running());
+    }
+
+    #[test]
+    fn deployment_does_not_start_a_stopped_service() {
+        let deploying = Operation::Stop.begin(Operation::Deploy);
+        assert!(!deploying.is_running());
+        assert!(!deploying.monitors_server() && !deploying.monitors_renderer());
+        for failed in [false, true] {
+            assert_eq!(deploying.finished(failed), Operation::Stop);
+            let restarting = Operation::Stop.begin(Operation::Restart);
+            assert_ne!(restarting.finished(failed), Operation::Stop);
+        }
+        assert_eq!(Operation::Idle.begin(Operation::Deploy), Operation::Deploy);
     }
 
     #[test]

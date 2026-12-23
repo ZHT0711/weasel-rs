@@ -89,6 +89,7 @@ fn main() {
             "Windows.Win32.NIF_MESSAGE",
             "Windows.Win32.NIF_ICON",
             "Windows.Win32.NIF_TIP",
+            "Windows.Win32.MF_CHECKED",
             "Windows.Win32.MF_STRING",
             "Windows.Win32.MF_SEPARATOR",
             "Windows.Win32.TPM_RIGHTBUTTON",

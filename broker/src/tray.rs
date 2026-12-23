@@ -190,14 +190,21 @@ fn show_menu(window: HWND) {
     }
     let menu = unsafe { CreatePopupMenu() };
     let busy = operations::is_busy();
+    let running = service_supervisor::is_running();
     unsafe {
         for (id, label) in command_menu::items(weasel_common::about::shift_pressed()) {
-            let disabled = busy && matches!(id, command_menu::DEPLOY | command_menu::RESTART);
+            let disabled = busy
+                && matches!(
+                    id,
+                    command_menu::DEPLOY | command_menu::RESTART | command_menu::SERVICE
+                );
+            let checked = running && id == command_menu::SERVICE;
             let flags = if id == 0 {
                 MF_SEPARATOR as u32
             } else {
                 MF_STRING as u32
-            } | if disabled { MF_GRAYED as u32 } else { 0 };
+            } | if disabled { MF_GRAYED as u32 } else { 0 }
+                | if checked { MF_CHECKED as u32 } else { 0 };
             let label = HSTRING::from(label);
             let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(label.as_ptr()));
         }
@@ -235,6 +242,14 @@ fn handle_command(window: HWND, command: u32) {
         command_menu::DIAGNOSTICS => show_diagnostics(window),
         command_menu::DEPLOY => begin_operation(window, Operation::Deploy),
         command_menu::RESTART => begin_operation(window, Operation::Restart),
+        command_menu::SERVICE => {
+            let operation = if service_supervisor::is_running() {
+                Operation::Stop
+            } else {
+                Operation::Restart
+            };
+            begin_operation(window, operation);
+        }
         command_menu::CHECK_UPDATES => UPDATER.with(|cell| {
             if let Some(updater) = cell.borrow().as_ref() {
                 updater.check_with_ui();

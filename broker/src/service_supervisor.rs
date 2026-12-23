@@ -67,9 +67,9 @@ struct BrokerState {
     operation: Operation,
 }
 
-/// 后台部署或重启期间从监督器临时借出的服务资源。
+/// 后台部署、停止或重启期间从监督器临时借出的服务资源。
 ///
-/// `Deploy` 只取得 server，`Restart` 同时取得 server 和 renderer。操作完成后必须调用
+/// `Deploy` 只取得 server，`Restart` 与 `Stop` 同时取得 server 和 renderer。操作完成后必须调用
 /// [`restore_after_operation`] 归还资源；这样耗时操作无需长期占用共享状态锁。
 pub(crate) struct OperationServices {
     pub(crate) settings: crate::settings_rpc::SettingsStore,
@@ -77,6 +77,8 @@ pub(crate) struct OperationServices {
     pub(crate) paths: RuntimePaths,
     pub(crate) server: Option<Child>,
     pub(crate) renderer: Option<Child>,
+    /// 操作结束后是否需要恢复并保持服务运行。
+    pub(crate) keeps_running: bool,
 }
 
 /// 初始化监督器的日志器和 Windows 唤醒事件。
@@ -154,6 +156,14 @@ pub(crate) fn wake_monitor() {
     }
 }
 
+/// 返回服务按当前状态是否处于运行中；当用户手动停止或重启失败时返回 `false`。
+pub(crate) fn is_running() -> bool {
+    BROKER_STATE.get().is_some_and(|state| {
+        let state = state.lock().unwrap_or_else(|error| error.into_inner());
+        state.operation.is_running()
+    })
+}
+
 /// 生成供诊断对话框显示的服务状态摘要。
 pub(crate) fn diagnostic_summary() -> String {
     let Some(state) = BROKER_STATE.get() else {
@@ -174,17 +184,18 @@ pub(crate) fn diagnostic_summary() -> String {
 pub(crate) fn acquire_for_operation(operation: Operation) -> Option<OperationServices> {
     let state = BROKER_STATE.get()?;
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-    state.operation = operation;
+    state.operation = state.operation.begin(operation);
     let services = OperationServices {
         settings: state.settings.clone(),
         notifications: state.notifications.clone(),
         paths: state.paths.clone(),
         server: state.server.take(),
-        renderer: if operation == Operation::Restart {
+        renderer: if operation.owns_renderer() {
             state.renderer.take()
         } else {
             None
         },
+        keeps_running: state.operation.is_running(),
     };
     drop(state);
     wake_monitor();
@@ -203,15 +214,11 @@ pub(crate) fn restore_after_operation(
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     state.server = services.server;
     state.server_retry.started(Instant::now());
-    if operation == Operation::Restart {
+    if operation.owns_renderer() {
         state.renderer = services.renderer;
         state.renderer_retry.started(Instant::now());
     }
-    state.operation = if operation == Operation::Restart && failed {
-        Operation::Failed
-    } else {
-        Operation::Idle
-    };
+    state.operation = state.operation.finished(failed);
     drop(state);
     wake_monitor();
 }

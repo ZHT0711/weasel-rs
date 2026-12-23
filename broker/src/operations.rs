@@ -1,4 +1,4 @@
-//! Broker 后台部署与服务重启操作。
+//! Broker 后台部署、停止与重启服务的操作。
 
 use std::{
     process::Stdio,
@@ -77,7 +77,7 @@ pub(crate) fn take_result() -> Option<OperationOutcome> {
     result
 }
 
-/// 启动串行的部署或重启工作线程。
+/// 启动串行的后台工作线程。
 ///
 /// `notify` 仅表示“结果可读取”，可安全地把通知转发到任意 UI 消息循环。并发请求会被忽略。
 pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'static) {
@@ -105,6 +105,12 @@ pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'sta
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
                     Operation::Deploy => deploy(&mut services),
                     Operation::Restart => restart_components(&mut services),
+                    Operation::Stop => {
+                        match stop_components(&mut services, "user stopped the service") {
+                            Ok(()) => OperationOutcome::success(),
+                            Err(error) => OperationOutcome::error(error),
+                        }
+                    }
                     _ => OperationOutcome::error("Unsupported broker operation"),
                 }))
                 .unwrap_or_else(|_| {
@@ -219,7 +225,7 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
     })();
 
     let mut restoration = Ok(());
-    if services.server.is_none() {
+    if services.server.is_none() && services.keeps_running {
         // 部署 UI 崩溃后，其工作线程仍可能短暂持有 Rime 数据锁。
         if !service_supervisor::is_stopping() {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -296,22 +302,23 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
     }
 }
 
+/// 依次请求停止 server 与 renderer。
+fn stop_components(services: &mut OperationServices, reason: &str) -> Result<(), String> {
+    service_supervisor::shutdown_component(&mut services.server, default_pipe_name(), reason)
+        .map_err(|error| format!("无法停止 server：{error}"))?;
+    service_supervisor::shutdown_component(
+        &mut services.renderer,
+        default_renderer_pipe_name(),
+        reason,
+    )
+    .map_err(|error| format!("无法停止 renderer：{error}"))
+}
+
 /// 停止并重新启动两项服务，同时刷新设置和通知状态。
 fn restart_components(services: &mut OperationServices) -> OperationOutcome {
     let mut errors = Vec::new();
-    if let Err(error) = service_supervisor::shutdown_component(
-        &mut services.server,
-        default_pipe_name(),
-        "broker requested restart",
-    ) {
-        return OperationOutcome::error(format!("无法停止 server，已取消重启：{error}"));
-    }
-    if let Err(error) = service_supervisor::shutdown_component(
-        &mut services.renderer,
-        default_renderer_pipe_name(),
-        "broker requested restart",
-    ) {
-        return OperationOutcome::error(format!("无法停止 renderer，已取消重启：{error}"));
+    if let Err(error) = stop_components(services, "broker requested restart") {
+        return OperationOutcome::error(format!("已取消重启：{error}"));
     }
 
     // renderer 启动时会立即查询主题，因此必须先同步发布新设置。

@@ -8,11 +8,14 @@ pub const PROGRAM_DIRECTORY: u32 = 1004;
 pub const LOG_DIRECTORY: u32 = 1005;
 pub const HELP: u32 = 1006;
 pub const FORUM: u32 = 1007;
+/// 不显示在托盘菜单中，仅供设置应用触发重启。
 pub const RESTART: u32 = 1008;
 pub const ABOUT: u32 = 1009;
 pub const DIAGNOSTICS: u32 = 1010;
 pub const SETTINGS: u32 = 1011;
 pub const CHECK_UPDATES: u32 = 1012;
+/// 切换算法服务的运行与停止状态；菜单项勾选时表示服务正在运行。
+pub const SERVICE: u32 = 1013;
 
 pub const ITEMS: &[(u32, &str)] = &[
     (SETTINGS, "设置 (&S)"),
@@ -27,8 +30,8 @@ pub const ITEMS: &[(u32, &str)] = &[
     (CHECK_UPDATES, "检查更新 (&C)"),
     // 分隔线
     (0, ""),
+    (SERVICE, "算法服务 (&E)"),
     (DEPLOY, "重新部署Rime (&D)"),
-    (RESTART, "重启算法服务 (&R)"),
     (EXIT, "退出 (&X)"),
 ];
 

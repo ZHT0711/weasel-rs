@@ -72,6 +72,7 @@ fn main() {
             "Windows.Win32.TPM_NONOTIFY",
             "Windows.Win32.TPM_RETURNCMD",
             "Windows.Win32.TPM_RIGHTBUTTON",
+            "Windows.Win32.MF_CHECKED",
             "Windows.Win32.MF_STRING",
             "Windows.Win32.MF_SEPARATOR",
             "Windows.Win32.WM_SETTINGCHANGE",

@@ -17,7 +17,7 @@ const SINK_COOKIE: u32 = 1;
 ///
 /// 菜单句柄由局部守卫确保销毁。弹出菜单期间不持有服务锁，因为菜单循环会运行嵌套消息泵，
 /// 可能重入 TIP；没有焦点窗口时直接返回，菜单创建、填充或命令投递失败则返回系统错误。
-fn show_command_menu(point: &POINT) -> Result<()> {
+fn show_command_menu(point: &POINT, is_service_running: bool) -> Result<()> {
     struct Menu(HMENU);
     impl Drop for Menu {
         fn drop(&mut self) {
@@ -32,7 +32,12 @@ fn show_command_menu(point: &POINT) -> Result<()> {
     }
     for (id, label) in weasel_common::command_menu::items(weasel_common::about::shift_pressed()) {
         let label = HSTRING::from(label);
-        let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+        let is_checked = is_service_running && id == weasel_common::command_menu::SERVICE;
+        let flags = match id {
+            0 => MF_SEPARATOR,
+            _ if is_checked => MF_STRING | MF_CHECKED,
+            _ => MF_STRING,
+        };
         if !unsafe { AppendMenuW(menu.0, flags as u32, id as usize, PCWSTR(label.as_ptr())) }
             .as_bool()
         {
@@ -338,7 +343,7 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn OnClick(&self, click: TfLBIClick, point: &POINT, _area: *const RECT) -> Result<()> {
         boundary::guard(None, || {
             if click == TF_LBI_CLK_RIGHT {
-                return show_command_menu(point);
+                return show_command_menu(point, self.connected.load(Ordering::Acquire));
             }
             if click != TF_LBI_CLK_LEFT
                 || !self.available.load(Ordering::Acquire)
