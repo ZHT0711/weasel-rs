@@ -77,7 +77,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .name("weasel-service-monitor".into())
         .spawn(service_supervisor::monitor_children)?;
 
-    let tray = match tray::create() {
+    let tray = match tray::create(settings_service.settings()) {
         Ok(tray) => tray,
         Err(error) => {
             service_supervisor::request_stop();

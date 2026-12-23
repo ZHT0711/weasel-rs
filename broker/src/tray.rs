@@ -1,12 +1,14 @@
 //! Windows 通知区域图标、隐藏窗口和菜单消息循环。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::{bindings::*, lifecycle::Operation, operations, service_supervisor};
+use crate::{
+    bindings::*, lifecycle::Operation, operations, service_supervisor, settings_rpc::SettingsStore,
+};
 use weasel_common::{
     command_menu,
     logging::ComponentLogger,
@@ -14,6 +16,7 @@ use weasel_common::{
 };
 use windows_strings::{HSTRING, PCWSTR, w};
 
+const ICON_ID: u32 = 1;
 /// 托盘图标向隐藏窗口发送回调的私有消息号。
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP as u32 + 1;
 /// 后台操作向消息线程报告“结果可读取”的私有消息号。
@@ -24,12 +27,13 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// 更新器由创建托盘窗口的线程持有。
     static UPDATER: RefCell<Option<crate::updater::Updater>> = const { RefCell::new(None) };
+    static SETTINGS: RefCell<Option<SettingsStore>> = const { RefCell::new(None) };
+    static ICON_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 隐藏窗口及其通知区域图标数据。
+/// 隐藏的消息窗口及其可选的通知区域图标。
 pub(crate) struct TrayIcon {
     window: HWND,
-    data: NOTIFYICONDATAW,
 }
 
 impl TrayIcon {
@@ -41,15 +45,15 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
+        remove_icon(self.window);
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE as u32, &self.data);
             let _ = DestroyWindow(self.window);
         }
     }
 }
 
-/// 注册隐藏窗口并向通知区域添加 broker 图标。
-pub(crate) fn create() -> Result<TrayIcon, Box<dyn std::error::Error>> {
+/// 创建接收菜单命令的隐藏窗口，并按配置向通知区域添加 broker 图标。
+pub(crate) fn create(settings: SettingsStore) -> Result<TrayIcon, Box<dyn std::error::Error>> {
     let taskbar = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     if taskbar == 0 {
         return Err("RegisterWindowMessageW(TaskbarCreated) failed".into());
@@ -86,14 +90,36 @@ pub(crate) fn create() -> Result<TrayIcon, Box<dyn std::error::Error>> {
     if window.0.is_null() {
         return Err("CreateWindowExW failed".into());
     }
-    match add_icon(window) {
-        Ok(data) => Ok(TrayIcon { window, data }),
-        Err(error) => {
-            unsafe {
-                let _ = DestroyWindow(window);
-            }
-            Err(error)
+    let tray = TrayIcon { window };
+    SETTINGS.with(|cell| *cell.borrow_mut() = Some(settings));
+    sync_icon(window)?;
+    Ok(tray)
+}
+
+/// 配置无效时按默认值隐藏图标。
+fn icon_enabled() -> bool {
+    let Some(settings) = SETTINGS.with(|cell| cell.borrow().as_ref().map(SettingsStore::snapshot))
+    else {
+        return false;
+    };
+    settings
+        .required::<bool>(".show_tray_icon")
+        .unwrap_or_else(|error| {
+            service_supervisor::diagnostic(&format!(
+                "invalid show_tray_icon: {error}; hiding tray icon"
+            ));
+            false
+        })
+}
+
+fn sync_icon(window: HWND) -> Result<(), Box<dyn std::error::Error>> {
+    match (icon_enabled(), ICON_SHOWN.get()) {
+        (true, false) => add_icon(window),
+        (false, true) => {
+            remove_icon(window);
+            Ok(())
         }
+        _ => Ok(()),
     }
 }
 
@@ -136,13 +162,13 @@ pub(crate) fn message_loop() {
 }
 
 /// 向 Windows 通知区域注册图标及回调消息。
-fn add_icon(window: HWND) -> Result<NOTIFYICONDATAW, Box<dyn std::error::Error>> {
+fn add_icon(window: HWND) -> Result<(), Box<dyn std::error::Error>> {
     let hinstance = unsafe { GetModuleHandleW(None) };
     let icon = unsafe { LoadIconW(Some(hinstance), w!("WEASEL_ICON")) };
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
-        uID: 1,
+        uID: ICON_ID,
         uFlags: (NIF_MESSAGE | NIF_ICON | NIF_TIP) as u32,
         uCallbackMessage: TRAY_CALLBACK_MESSAGE,
         hIcon: icon,
@@ -154,7 +180,23 @@ fn add_icon(window: HWND) -> Result<NOTIFYICONDATAW, Box<dyn std::error::Error>>
     if !unsafe { Shell_NotifyIconW(NIM_ADD as u32, &data).as_bool() } {
         return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
     }
-    Ok(data)
+    ICON_SHOWN.set(true);
+    Ok(())
+}
+
+fn remove_icon(window: HWND) {
+    if !ICON_SHOWN.replace(false) {
+        return;
+    }
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE as u32, &data);
+    }
 }
 
 /// 隐藏窗口的系统回调。
@@ -165,13 +207,20 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message != 0 && message == TASKBAR_CREATED.load(Ordering::Acquire) {
-        if let Err(error) = add_icon(window) {
+        ICON_SHOWN.set(false);
+        if let Err(error) = sync_icon(window) {
             eprintln!("weasel-broker: could not restore tray after Explorer restart: {error}");
         }
         return LRESULT(0);
     }
     match message {
-        OPERATION_COMPLETE => show_operation_result(window),
+        OPERATION_COMPLETE => {
+            // 重启服务会重新加载配置。
+            if let Err(error) = sync_icon(window) {
+                service_supervisor::diagnostic(&format!("could not update tray icon: {error}"));
+            }
+            show_operation_result(window);
+        }
         TRAY_CALLBACK_MESSAGE if lparam.0 as u32 == WM_RBUTTONUP as u32 => show_menu(window),
         message if message == WM_COMMAND as u32 => {
             handle_command(window, (wparam.0 & 0xffff) as u32)

@@ -60,6 +60,12 @@
       "title": "允许 Rime 处理安全输入区域",
       "default": false
     },
+    "show_tray_icon": {
+      "description": "在系统托盘区显示小狼毫图标。隐藏后仍可右键输入法状态指示器打开同一菜单。",
+      "type": "boolean",
+      "title": "显示托盘图标",
+      "default": false
+    },
     "inline_preedit": {
       "description": "是否在宿主编辑框内联显示预编辑文本",
       "type": "boolean",
@@ -236,6 +242,7 @@
     "input_mode_indicator": "switch_only",
     "input_mode_indicator_duration_ms": 800,
     "allow_rime_in_secure_fields": false,
+    "show_tray_icon": false,
     "themeSettings": {
       "abc": {},
       "eleven": {},

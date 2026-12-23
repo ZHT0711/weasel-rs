@@ -47,7 +47,7 @@ impl SettingsStore {
     }
 
     /// 克隆当前完整快照，使调用方在释放读锁后仍可独立查询。
-    fn snapshot(&self) -> Settings {
+    pub(crate) fn snapshot(&self) -> Settings {
         self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }

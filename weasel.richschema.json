@@ -55,6 +55,11 @@
         "type": "boolean",
         "title": "允许 Rime 处理安全输入区域"
       },
+      "show_tray_icon": {
+        "description": "在系统托盘区显示小狼毫图标。隐藏后仍可右键输入法状态指示器打开同一菜单。",
+        "type": "boolean",
+        "title": "显示托盘图标"
+      },
       "inline_preedit": {
         "description": "是否在宿主编辑框内联显示预编辑文本",
         "type": "boolean",
@@ -186,6 +191,9 @@
       },
       "/preedit_type": {
         "order": 40
+      },
+      "/show_tray_icon": {
+        "order": 45
       },
       "/app_options": {
         "order": 50

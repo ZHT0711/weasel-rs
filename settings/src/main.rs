@@ -386,7 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if update_changed {
                 messages.push(
-                    "自动检查更新设置已保存；退出并重新启动托盘中的算法服务后生效。".to_owned(),
+                    "自动检查更新设置已保存，从菜单中退出小狼毫并重新启动后生效。".to_owned(),
                 );
             }
             if messages.is_empty() {
