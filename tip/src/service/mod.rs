@@ -86,6 +86,8 @@ pub(crate) struct TextService {
     focused_context: Mutex<Option<u64>>,
     /// 配对 TSF 测试按键与实际按键回调的单项缓存。
     tested_key: Mutex<Option<key_event::TestedKey>>,
+    /// 当前服务持有 TSF 写锁的回调层数，跨 context 重入时仍有效。
+    write_depth: AtomicU32,
     /// 服务是否已激活并可接收输入。
     activated: AtomicBool,
     /// 释放资源因重入而延后时置位，供后续维护重试。
@@ -98,8 +100,8 @@ pub(crate) struct TextService {
     generation: Arc<AtomicU64>,
     /// 当前聚焦上下文的输入状态机与 Server 连接。
     session: Arc<Mutex<Session>>,
-    /// 最近一个已放行给宿主的补发按键编号，其对应的按键抬起事件也需一并放行。
-    passed_replay: Mutex<Option<u16>>,
+    /// 已放行补发 Down 的标记与激活代次；重复预检仅限同代，Up 可跨代配对。
+    passed_replay: Mutex<Option<(u16, u64)>>,
     /// 已退出但仍等待宿主批准 edit session 收尾的残留 composition 列表。
     leftovers: Mutex<Vec<composition::Leftover>>,
     /// 已持久化写入宿主 compartment 的输入模式缓存，用于避免重复写入。
@@ -161,6 +163,7 @@ impl TextService {
             contexts: Mutex::new(Vec::new()),
             focused_context: Mutex::new(None),
             tested_key: Mutex::new(None),
+            write_depth: AtomicU32::new(0),
             activated: AtomicBool::new(false),
             teardown_pending: AtomicBool::new(false),
             tearing_down: AtomicBool::new(false),

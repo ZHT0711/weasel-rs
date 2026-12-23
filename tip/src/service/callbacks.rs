@@ -266,6 +266,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
         boundary::guard(Some(&self.faulted), || {
+            let _write = edit_session::WriteScope::enter(self);
             let Some(terminated) = pcomposition.to_owned() else {
                 return Ok(());
             };

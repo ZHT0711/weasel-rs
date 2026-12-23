@@ -84,7 +84,7 @@ impl TextService {
         if let Some(state) = self.focused_state()?
             && self.lock(&state.composition)?.as_ref() == Some(terminated)
         {
-            self.leave(Uncommitted::Keep)?;
+            self.leave(Uncommitted::Terminated)?;
         }
         match self.take_leftover(terminated)? {
             Some(leftover) => self.finish(leftover, ec, true),

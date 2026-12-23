@@ -288,6 +288,67 @@ proptest! {
         desk.check_store()?;
     }
 
+    /// 正文已提交但重建 composition 被拒绝时，只重试新 preedit，不重复提交正文。
+    #[test]
+    fn retry_after_commit(first in "[a-z]{1,3}", next in "[a-z]{1,3}", extra in any::<bool>()) {
+        let desk = Desk::new();
+        desk.type_keys(&first);
+        desk.wait_for_text(0, &first);
+        desk.store().set_editing(Editing::Postponed);
+        desk.press(SPACE);
+        if extra {
+            desk.type_keys("k ");
+        }
+        desk.type_keys(&next);
+        desk.wait_for("提交及下一段就绪", || desk.queued());
+        desk.store().start_refusals.set(1);
+        desk.store().grant();
+        let mut committed = first.to_ascii_uppercase();
+        if extra {
+            committed.push('K');
+        }
+        prop_assert_eq!(desk.store().start_refusals.get(), 0);
+        prop_assert_eq!(desk.text(0), committed.as_str());
+        prop_assert!(!desk.is_composing());
+        prop_assert!(desk.has_text_to_write());
+        prop_assert_eq!(desk.pending_edit(), (0, next.clone()));
+        desk.store().set_editing(Editing::Allowed);
+        desk.wait_for_text(0, &format!("{committed}{next}"));
+        desk.press(SPACE);
+        desk.wait_for_text(0, &format!("{committed}{}", next.to_ascii_uppercase()));
+        desk.check_store()?;
+    }
+
+    /// 重新激活后只放行旧 Down 尚未送达的 Up，旧补发不能消费新会话的补发。
+    #[test]
+    fn replay_after_reactivation(delivered in 0..=2usize) {
+        let mut desk = Desk::new();
+        let old = desk.delayed_enter()?;
+        for released in [false, true].into_iter().take(delivered) {
+            prop_assert!(!desk.key_event(ENTER, released, old));
+        }
+        unsafe { desk.processor.Deactivate() }.ok()?;
+        desk.focused = 1;
+        desk.focus_document();
+        let clients: ITfClientId = desk.thread_mgr.cast()?;
+        let tip = unsafe { clients.GetClientId(&CLSID_TIP) }?;
+        unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.ok()?;
+        desk.wait_for("重新连接", || desk.mode().is_some());
+        let new = desk.delayed_enter()?;
+        prop_assert_ne!(old, new);
+        prop_assert!(desk.key_event(ENTER, false, old));
+        if delivered == 1 {
+            prop_assert!(!desk.key_event(ENTER, true, old));
+        }
+        prop_assert!(desk.key_event(ENTER, true, old));
+        for released in [false, true] {
+            prop_assert!(!desk.key_event(ENTER, released, new));
+        }
+        prop_assert_eq!(desk.text(1), "NI\n");
+        prop_assert_eq!(desk.pending_edit().0, 0);
+        desk.check_store()?;
+    }
+
     /// 对应 `TsfLayout!CurrentAnchor` 与 `SendFresh`：`GetTextExt` 取样期间同视图发生重入滚动时，必须丢弃旧坐标并发布最新位置。
     #[test]
     fn current_anchor(top in 1..=2000i32, scrolls in 1..4usize) {

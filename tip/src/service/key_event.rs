@@ -61,21 +61,44 @@ impl TextService {
             }
             return Ok(true);
         }
-        // 同一个上下文可能对应网页中不可编辑的部分，随后又变为可编辑
-        if !context_is_writable(unsafe { context.GetStatus() }) {
-            return Ok(false);
-        }
-        let state = self.ensure_context(context, &owner)?;
-        self.focus_context(Some(state.clone()), &owner)?;
-        self.request_caret(&state, &owner)?;
-        if !callback.released && !self.confirm_field(&state, &owner)? {
-            return Ok(false);
-        }
-        if self.should_bypass_secure_field(&state)? {
-            self.reconcile_secure_field(&owner)?;
-            self.refresh_language_bar()?;
-            return Ok(false);
-        }
+        // 写锁内只维护当前 context 的按键配对，不启动新输入或等待 Server
+        let writing = self.write_depth.load(Ordering::Acquire) != 0;
+        let state = if writing {
+            if tested.is_some() {
+                *self.lock(&self.tested_key)? = tested;
+            }
+            let Some(state) = self.find_context(&context)? else {
+                return Ok(false);
+            };
+            if !state.alive.load(Ordering::Acquire)
+                || !self.is_focused(&state)?
+                || state.secure_bypass_active.load(Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            if !callback.released {
+                self.lock(&self.session)?.passed_down(key.code);
+                return Ok(false);
+            }
+            state
+        } else {
+            // 同一个上下文可能对应网页中不可编辑的部分，随后又变为可编辑
+            if !context_is_writable(unsafe { context.GetStatus() }) {
+                return Ok(false);
+            }
+            let state = self.ensure_context(context, &owner)?;
+            self.focus_context(Some(state.clone()), &owner)?;
+            self.request_caret(&state, &owner)?;
+            if !callback.released && !self.confirm_field(&state, &owner)? {
+                return Ok(false);
+            }
+            if self.should_bypass_secure_field(&state)? {
+                self.reconcile_secure_field(&owner)?;
+                self.refresh_language_bar()?;
+                return Ok(false);
+            }
+            state
+        };
         let key = key.with_privacy(!callback.released && self.is_private_field(&state));
 
         let passes = if callback.released {
@@ -86,7 +109,11 @@ impl TextService {
         } else {
             self.key_down(&state, key, &owner)?
         };
-        self.after_callback(&owner)?;
+        if writing {
+            self.wake();
+        } else {
+            self.after_callback(&owner)?;
+        }
         if !passes && callback.is_test {
             *self.lock(&self.tested_key)? = Some(TestedKey {
                 context: state.id,
@@ -100,11 +127,16 @@ impl TextService {
 
     /// 处理非修饰键按下事件，返回 `true` 表示放行给宿主，返回 `false` 表示由 TIP 拦截。
     fn key_down(&self, state: &Arc<ContextState>, key: Key, owner: &IUnknown) -> Result<bool> {
+        let visit = state.visit.load(Ordering::Acquire);
         let mut hand = Some(key);
         self.receive(&mut hand, owner)?;
         let Some(key) = hand else {
             return Ok(false);
         };
+        // `receive` 可能同步写入，宿主可在写入期间切换焦点
+        if !state.is_same_visit(visit) || !self.is_focused(state)? {
+            return Ok(true);
+        }
         let mut verdict = self.lock(&self.session)?.key_down(key);
         if verdict == Verdict::Wait {
             verdict = self.wait()?;
@@ -114,7 +146,9 @@ impl TextService {
             Verdict::Eat | Verdict::Wait => false,
             Verdict::PassOnceWritten => {
                 self.edit_now(state, owner)?;
-                self.lock(&self.session)?.take_back_key()
+                state.is_same_visit(visit)
+                    && self.is_focused(state)?
+                    && self.lock(&self.session)?.take_back_key()
             }
         })
     }
@@ -122,6 +156,8 @@ impl TextService {
     /// 在有限时间窗口 `WAIT` 内同步等待 Server 返回当前按键的判定结果；
     /// 等待期间不持有任何锁且不泵送窗口消息，避免触发 TSF 重入。
     fn wait(&self) -> Result<Verdict> {
+        #[cfg(test)]
+        super::tests::trace::WAITS.set(super::tests::trace::WAITS.get() + 1);
         let deadline = Instant::now() + WAIT;
         let inbox = self.lock(&self.session)?.inbox();
         // 超过等待期限后仍最后读取一次收件箱，避免错过恰好在超时瞬间到达的结果
@@ -140,15 +176,21 @@ impl TextService {
     /// 处理由本服务通过 `SendInput` 注入后重新到达 TIP 的按键；
     /// 已被状态机放弃的过期补发键必须拦截，防止其误落入已切换的新输入框。
     fn on_injected_key(&self, injected: Injected, released: bool) -> Result<bool> {
-        let Injected::Replayed(id) = injected else {
+        let Injected::Replayed(tag) = injected else {
             return Ok(false);
         };
-        let mut passed = self.lock(&self.passed_replay)?;
-        if !released && *passed != Some(id) && self.lock(&self.session)?.key_returned(id) {
-            *passed = (!keyboard::replay_is_combo()).then_some(id);
-            self.wake();
+        if released {
+            let mut passed = self.lock(&self.passed_replay)?;
+            return Ok(passed.take_if(|(id, _)| *id == tag).is_none());
         }
-        Ok(*passed != Some(id))
+        let replay = (tag, self.generation.load(Ordering::Acquire));
+        if !self.lock(&self.session)?.key_returned(tag) {
+            return Ok(*self.lock(&self.passed_replay)? != Some(replay));
+        }
+        let blocked = keyboard::replay_is_combo();
+        *self.lock(&self.passed_replay)? = (!blocked).then_some(replay);
+        self.wake();
+        Ok(blocked)
     }
 }
 

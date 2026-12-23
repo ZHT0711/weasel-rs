@@ -29,6 +29,8 @@ const MAX_LEFTOVERS: usize = context::MAX_CONTEXTS;
 pub(super) enum Uncommitted {
     /// 保留未提交的原始文本（详见 [`Session::leave`]）。
     Keep,
+    /// 宿主主动终止当前 composition，回调内可立即写入待提交文本。
+    Terminated,
     /// 宿主或用户已主动删除 composition 内容，收尾时不应将其重新写回。
     Deleted,
     /// 输入框已变成密码框：保留已显示的文字，丢弃尚未写入的 preedit 和上屏文本。
@@ -185,7 +187,20 @@ impl TextService {
         if let Some(preedit) = edit.preedit
             && state.is_same_visit(visit)
         {
-            self.show(state, &preedit, ec, owner)?;
+            let active = match self.composition(state, ec, owner) {
+                Ok(active) => active,
+                Err(error) => {
+                    // 正文已提交，重建 composition 失败只能重试新 preedit。
+                    if state.is_same_visit(visit) {
+                        self.lock(&self.session)?.preedit_refused();
+                        // 本次写入结束时会唤醒更新窗口触发一次重试，提前置位避免持续拒绝时反复自旋。
+                        state.start_refused.store(true, Ordering::Release);
+                        report("preedit-start", None, error);
+                    }
+                    return Ok(());
+                }
+            };
+            self.show(state, &preedit, ec, &active)?;
             // 此时若暂时无法获取文本几何，后续收到 TSF 布局变更通知时会再次查询
             let _ = self.request_composition_layout(state);
         }
@@ -277,16 +292,15 @@ impl TextService {
         Ok(())
     }
 
-    /// 在宿主文档中显示 `preedit` 文本并设置显示属性和光标位置，必要时自动启动 composition。
+    /// 在当前 composition 中显示 `preedit`，设置显示属性和光标位置。
     fn show(
         &self,
         state: &ContextState,
         preedit: &Preedit,
         ec: TfEditCookie,
-        owner: &IUnknown,
+        active: &ITfComposition,
     ) -> Result<()> {
         let context = &state.context;
-        let active = self.composition(state, ec, owner)?;
         let range = unsafe { active.GetRange()? };
         state
             .shows_text
@@ -328,7 +342,9 @@ impl TextService {
     ///
     /// 实际的结束操作延迟到 [`Self::finish_leftovers`] 执行，因为部分调用方（如 `OnEndEdit`）无权直接请求新的 edit session。
     pub(super) fn leave(&self, uncommitted: Uncommitted) -> Result<()> {
-        let text = self.lock(&self.session)?.leave();
+        let text = self
+            .lock(&self.session)?
+            .leave(uncommitted == Uncommitted::Terminated);
         let Some(state) = self.focused_state()? else {
             return Ok(());
         };
@@ -339,7 +355,8 @@ impl TextService {
         self.lock(&state.layout)?.cancel_indicator();
         let composition = self.lock(&state.composition)?.take();
         if let Some(composition) = composition {
-            let text = text.filter(|_| uncommitted == Uncommitted::Keep);
+            let text =
+                text.filter(|_| matches!(uncommitted, Uncommitted::Keep | Uncommitted::Terminated));
             self.keep_leftover(Leftover {
                 state,
                 composition,

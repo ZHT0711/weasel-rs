@@ -1,6 +1,22 @@
 //! 封装提交给 TSF 的 edit session 实现；宿主可能同步执行、异步延后执行，也可能直接丢弃不执行。
 use super::*;
 
+/// 标记当前处于持有 TSF 写锁的回调内，离开作用域时递减 [`TextService::write_depth`]。
+pub(super) struct WriteScope<'a>(&'a AtomicU32);
+
+impl<'a> WriteScope<'a> {
+    pub(super) fn enter(service: &'a TextService) -> Self {
+        service.write_depth.fetch_add(1, Ordering::AcqRel);
+        Self(&service.write_depth)
+    }
+}
+
+impl Drop for WriteScope<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) enum Work {
     /// 异步写入队列中的编辑内容；记录提交时的 `visit` 以忽略过期回调，且在执行或销毁前不会为同一 context 重复提交请求。
     Scheduled {
@@ -72,9 +88,13 @@ impl ITfEditSession_Impl for HostEdit_Impl {
         // SAFETY: `owner` 保证服务对象存活，且 TSF 保证在发起请求的同一线程上执行 `DoEditSession`。
         let service = unsafe { &*self.service };
         boundary::guard(Some(&service.faulted), || {
+            // `work` 释放 COM 引用时仍可能重入，写锁标记需最后撤销。
+            let _write;
             let Some(work) = service.lock(&self.work)?.take() else {
                 return Ok(());
             };
+            _write =
+                (!matches!(work, Work::RememberCaret { .. })).then(|| WriteScope::enter(service));
             #[cfg(test)]
             let _scope = match &work {
                 Work::RememberCaret { .. } => Some(tests::trace::ReadScope::enter(false)),

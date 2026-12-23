@@ -7,6 +7,7 @@ use std::cell::Cell;
 use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
 
 thread_local! {
+    pub static WAITS: Cell<usize> = const { Cell::new(0) };
     /// 在管道合并相邻布局前记下首个锚点纵坐标，防止后续刷新掩盖短暂的过期发布。
     pub static FIRST_TOP: Cell<Option<i32>> = const { Cell::new(None) };
     static READ_ONLY: Cell<bool> = const { Cell::new(false) };

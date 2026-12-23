@@ -434,6 +434,11 @@ impl<Host: Types> Keyboard<Host> {
         true
     }
 
+    /// 记录未经引擎直接放行的按键按下或自动重复，使对应的释放事件也放行给宿主。
+    pub fn passed_down(&mut self, code: <Host::Key as Key>::Code) {
+        self.pairs.down(code, true);
+    }
+
     /// 处理按键释放事件，返回是否应将释放事件放行给宿主。
     pub fn key_up(
         &mut self,
@@ -496,6 +501,11 @@ impl<Host: Types> Keyboard<Host> {
         self.outputs.edit(self.preedit.as_ref())
     }
 
+    /// 正文写入成功但宿主拒绝建立下一段 `composition` 时调用，保留目标 `preedit` 供下次编辑。
+    pub fn preedit_refused(&mut self) {
+        self.outputs.preedit_refused();
+    }
+
     /// 取出下一个待补发给系统的按键及其非零跟踪 ID（短时间内不会回绕重复）。
     pub fn next_key(&mut self) -> Option<(u16, Host::Key)> {
         self.outputs.retain_keys(|key| key.kind() != KeyKind::Combo);
@@ -507,11 +517,22 @@ impl<Host: Types> Keyboard<Host> {
         self.outputs.returned(id)
     }
 
-    /// 离开当前输入上下文时调用（如切换输入框、移动光标或宿主主动结束 `composition`）。
+    /// 切换输入框或移动光标时调用，丢弃未能同步写入的输出。
     ///
     /// 返回应保留在原组合范围内的文本；`None` 表示当前没有显示 `preedit`，无需写入。
     /// 若调用时允许同步编辑，应先写入 [`Self::edit`]。
     pub fn leave(&mut self) -> Option<Host::Text> {
+        self.finish(false)
+    }
+
+    /// 宿主直接终止当前 `composition` 并授予写权限时调用。
+    ///
+    /// 返回应在本次回调中写入原组合范围的文本（含队列前部尚未写入的文本）；`None` 表示当前没有显示 `preedit`，无需写入。
+    pub fn terminate(&mut self) -> Option<Host::Text> {
+        self.finish(true)
+    }
+
+    fn finish(&mut self, ended_by_host: bool) -> Option<Host::Text> {
         let picked = self
             .client
             .pending()
@@ -529,7 +550,7 @@ impl<Host: Types> Keyboard<Host> {
         self.held.clear();
         self.pairs.clear();
         self.resume();
-        self.outputs.finish(stay)
+        self.outputs.finish(stay, ended_by_host)
     }
 
     // ------------------------------------------------------------ 收发

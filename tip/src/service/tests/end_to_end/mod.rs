@@ -187,6 +187,27 @@ impl Desk {
         self.service.session.try_lock().unwrap().needs_edit()
     }
 
+    fn pending_edit(&self) -> (usize, String) {
+        let session = self.service.session.try_lock().unwrap();
+        let keyboard = session.keyboard();
+        (
+            keyboard.output_len(),
+            keyboard
+                .preedit()
+                .map(|p| p.text.clone())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn queued(&self) -> bool {
+        self.store().write_pending()
+            && self
+                .service
+                .session
+                .try_lock()
+                .is_ok_and(|s| !s.keyboard().has_pending())
+    }
+
     fn is_composing(&self) -> bool {
         self.is_composing_in(self.focused)
     }
@@ -940,28 +961,31 @@ fn a_refused_commit_leaves_neither_text_nor_composition() {
 #[test]
 fn repeated_composition_refusals_do_not_spin() {
     const REFUSALS: u32 = 100;
-    let desk = Desk::new();
-    desk.store().set_editing(Editing::Postponed);
-    desk.type_keys("n");
-    desk.wait_for("等待获锁", || {
-        desk.store().write_pending() && desk.server.keys() == 2
-    });
-    desk.pump();
-    desk.store().start_refusals.set(REFUSALS);
-    desk.store().set_editing(Editing::Allowed);
-    desk.wait_for("首次重试", || {
-        desk.store().start_refusals.get() <= REFUSALS - 2
-    });
-    let remaining = desk.store().start_refusals.get();
-    assert!(remaining > 0);
-    // 再等一个维护周期，持续拒绝不应自行唤醒下一轮。
-    std::thread::sleep(Duration::from_millis(350));
-    desk.pump();
-    assert_eq!(desk.store().start_refusals.get(), remaining);
-    assert_eq!(desk.text(0), "");
-    desk.store().start_refusals.set(0);
-    desk.press(SPACE);
-    desk.wait_for_text(0, "N");
+    for (keys, committed) in [("n", ""), (" n", "A")] {
+        let desk = Desk::new();
+        if !committed.is_empty() {
+            desk.type_keys("a");
+            desk.wait_for_text(0, "a");
+        }
+        desk.store().set_editing(Editing::Postponed);
+        desk.type_keys(keys);
+        desk.wait_for("等待获锁", || desk.queued());
+        desk.store().start_refusals.set(REFUSALS);
+        desk.store().grant();
+        assert_eq!(desk.store().start_refusals.get(), REFUSALS - 1);
+        desk.wait_for("首次重试", || desk.queued());
+        desk.store().grant();
+        assert_eq!(desk.store().start_refusals.get(), REFUSALS - 2);
+        // 再等一个维护周期，持续拒绝不应自行唤醒下一轮。
+        std::thread::sleep(Duration::from_millis(350));
+        desk.pump();
+        assert!(!desk.store().write_pending(), "{keys:?}");
+        assert_eq!(desk.text(0), committed);
+        desk.store().start_refusals.set(0);
+        desk.store().set_editing(Editing::Allowed);
+        desk.press(SPACE);
+        desk.wait_for_text(0, &format!("{committed}N"));
+    }
 }
 
 /// 临时 composition 的范围是用户原先选中的文字，拒写后不能清空。
@@ -1009,25 +1033,56 @@ fn a_refused_finish_is_requested_again() {
     assert_eq!(desk.text(0), "ni");
 }
 
-/// 对应 `HostText.tla` 的 `Terminate`：收尾请求未执行前宿主提前终止 composition，仍应写入已有结果。
+/// 对应 `HostText!Terminate`：宿主直接终止当前 composition 时，可在回调内写入已有结果。
 #[test]
-fn a_termination_before_the_finish_writes_the_result() {
-    for editing in [Editing::Refused, Editing::Postponed] {
+fn terminating_the_current_composition_writes_the_result() {
+    let desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.store().set_editing(Editing::Refused);
+    desk.type_keys(" ");
+    desk.wait_for("得到结果", || desk.has_text_to_write());
+    let services: ITfContextOwnerCompositionServices = desk.documents[0].context.cast().unwrap();
+    desk.store().set_editing(Editing::Allowed);
+    assert!(desk.is_composing());
+    unsafe { services.TerminateComposition(None) }.unwrap();
+    assert!(!desk.is_composing());
+    assert_eq!(desk.text(0), "NI");
+    desk.pump();
+    assert_eq!(desk.text(0), "NI");
+}
+
+/// 对应 `TsfIpc!HostEndsOld` 和 `Finish`：失焦后只能清理旧范围，不得补交排队的文本。
+#[test]
+fn finishing_after_blur_drops_unwritten_results() {
+    for (editing, keys, count, preedit) in [
+        (Editing::Refused, " ", 1, ""),
+        (Editing::Postponed, " b ", 2, ""),
+        (Editing::Postponed, " b", 1, "b"),
+    ] {
         let mut desk = Desk::new();
-        desk.type_keys("ni");
-        desk.wait_for_text(0, "ni");
+        desk.type_keys("a");
+        desk.wait_for_text(0, "a");
         desk.store().set_editing(editing);
-        desk.type_keys(" ");
-        desk.wait_for("得到结果", || desk.has_text_to_write());
+        desk.type_keys(keys);
+        desk.wait_for("等待上屏", || {
+            desk.pending_edit() == (count, preedit.into())
+        });
         desk.focus_at_once(1);
-        let services: ITfContextOwnerCompositionServices =
-            desk.documents[0].context.cast().unwrap();
+        desk.type_keys("d");
+        desk.wait_for_text(1, "d");
+        assert_eq!(desk.text(0), "a");
         desk.documents[0].store.set_editing(Editing::Allowed);
-        unsafe { services.TerminateComposition(None) }.unwrap();
-        assert!(!desk.is_composing_in(0));
-        assert_eq!(desk.text(0), "NI");
+        if editing == Editing::Refused {
+            let services: ITfContextOwnerCompositionServices =
+                desk.documents[0].context.cast().unwrap();
+            unsafe { services.TerminateComposition(None) }.unwrap();
+        }
+        desk.wait_for("结束旧组字", || !desk.is_composing_in(0));
         desk.pump();
-        assert_eq!(desk.text(0), "NI");
+        assert_eq!(desk.text(0), "");
+        assert_eq!(desk.text(1), "d");
+        assert!(desk.is_composing_in(1));
     }
 }
 
@@ -1055,6 +1110,64 @@ fn missing_client_id_releases_the_pending_request() {
         .unwrap();
     *desk.service.keystroke_client_id.try_lock().unwrap() = id;
     assert!(!state.caret_requested.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_key_reentering_during_commit_passes_without_waiting() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.press(b'A'.into());
+    assert!(desk.key_down_callback(SPACE, true));
+    desk.wait_for("提交等待写锁", || desk.queued());
+    let keys = desk.keys.clone();
+    let context = desk.documents[0].context.clone();
+    let eaten = Rc::new(Cell::new([None; 5]));
+    let observed = eaten.clone();
+    desk.store().on_next_selection(move || {
+        let space = WPARAM(SPACE.into());
+        let results = unsafe {
+            [
+                keys.OnTestKeyDown(&context, WPARAM(b'B'.into()), LPARAM(0)),
+                keys.OnTestKeyUp(&context, WPARAM(b'B'.into()), LPARAM(0)),
+                keys.OnKeyDown(&context, space, LPARAM(0)),
+                keys.OnTestKeyUp(&context, space, LPARAM(0)),
+                keys.OnKeyUp(&context, space, LPARAM(0)),
+            ]
+        };
+        observed.set(results.map(|result| result.ok().map(|value| value.as_bool())));
+    });
+    let waits = super::trace::WAITS.get();
+    desk.store().set_editing(Editing::Allowed);
+    assert_eq!(
+        eaten.get(),
+        [Some(false), Some(false), Some(true), Some(true), Some(true)]
+    );
+    assert_eq!(super::trace::WAITS.get(), waits);
+    desk.type_keys("c ");
+    desk.wait_for_text(0, "AC");
+}
+
+#[test]
+fn a_repeat_passed_during_write_also_passes_key_up() {
+    let desk = Desk::new();
+    let key = u16::from(b'A');
+    desk.store().set_editing(Editing::Postponed);
+    assert!(desk.key_event(key, false, 0));
+    desk.wait_for("组字等待写锁", || desk.queued());
+    let keys = desk.keys.clone();
+    let context = desk.documents[0].context.clone();
+    let eaten = Rc::new(Cell::new(None));
+    let observed = eaten.clone();
+    desk.store().on_next_selection(move || {
+        let flags = LPARAM(crate::keyboard::REPEATED as isize);
+        let repeat = unsafe { keys.OnTestKeyDown(&context, WPARAM(key.into()), flags) };
+        observed.set(repeat.ok().map(|value| value.as_bool()));
+    });
+    let waits = super::trace::WAITS.get();
+    desk.store().set_editing(Editing::Allowed);
+    assert_eq!(eaten.get(), Some(false));
+    assert!(!desk.key_event(key, true, 0));
+    assert_eq!(super::trace::WAITS.get(), waits);
 }
 
 #[test]

@@ -4,7 +4,10 @@
 
 use std::{
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,7 +22,7 @@ use weasel_ipc_core::{
 
 use crate::{
     bindings::HWND,
-    keyboard::Key,
+    keyboard::{Code, Key},
     link::{Event, Inbox, Link},
 };
 
@@ -130,6 +133,8 @@ pub(crate) struct Requests {
 
 pub(crate) struct Session {
     keyboard: Keyboard<Host>,
+    /// 队首唯一在途的补发按键，记录 `SendInput` 标记和状态机内的 ID。
+    pending_replay: Option<(u16, u16)>,
     /// 当前 TIP 实例的随机标识；若生成失败则为 `None`，仅影响 Server 在断线重连后识别同一实例。
     id: Option<TipId>,
     /// 更新窗口当前已设置的下一次定时器截止时间。
@@ -157,6 +162,7 @@ impl Session {
     pub fn new(mode: Option<Mode>) -> Self {
         Self {
             keyboard: Keyboard::new(mode),
+            pending_replay: None,
             id: TipId::random().ok(),
             armed: None,
             link: Link::default(),
@@ -234,6 +240,11 @@ impl Session {
         self.keyboard
             .deadline()
             .is_some_and(|deadline| deadline <= self.now())
+    }
+
+    #[cfg(test)]
+    pub fn keyboard(&self) -> &Keyboard<Host> {
+        &self.keyboard
     }
 
     /// 仅用于测试：模拟状态机误判连接已断开，但底层命名管道仍保持打开的场景。
@@ -455,6 +466,11 @@ impl Session {
         self.keyboard.take_back_key()
     }
 
+    /// 记录未送入状态机而直接放行给宿主的按键按下，确保后续按键抬起能配对放行。
+    pub fn passed_down(&mut self, code: Code) {
+        self.keyboard.passed_down(code);
+    }
+
     /// 处理按键抬起事件，返回是否应将该事件放行给宿主。
     pub fn key_up(&mut self, key: Key) -> bool {
         let passes = self.keyboard.key_up(&key.code, key.into(), self.now());
@@ -549,19 +565,41 @@ impl Session {
         Some(edit)
     }
 
-    pub fn next_key(&mut self) -> Option<(u16, Key)> {
-        self.keyboard.next_key()
-    }
-
-    pub fn key_returned(&mut self, id: u16) -> bool {
-        self.keyboard.key_returned(id)
-    }
-
-    /// 离开当前输入上下文并清理待办请求（详见 [`Keyboard::leave`]），返回需要保留在宿主中的未提交文本。
-    pub fn leave(&mut self) -> Option<String> {
-        self.requests = Requests::default();
+    /// 正文已提交但新建 composition 失败时调用，保留新 preedit 待重试并重置内联状态。
+    pub fn preedit_refused(&mut self) {
+        self.keyboard.preedit_refused();
         self.is_inline = None;
-        let text = self.keyboard.leave();
+    }
+
+    /// 取出下一个待通过 `SendInput` 补发的按键，并分配跨会话唯一的标记。
+    pub fn next_key(&mut self) -> Option<(u16, Key)> {
+        // 重新激活会重建状态机，仍在系统队列中的旧按键不能与新按键共用标记
+        static NEXT_TAG: AtomicU16 = AtomicU16::new(1);
+        let (id, key) = self.keyboard.next_key()?;
+        let tag = NEXT_TAG.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(1).unwrap_or(1)
+        });
+        self.pending_replay = Some((tag, id));
+        Some((tag, key))
+    }
+
+    /// 核对通过 `SendInput` 回流的补发按键标记；仅当与当前在途补发一致时通知状态机并返回 `true`。
+    pub fn key_returned(&mut self, tag: u16) -> bool {
+        self.pending_replay
+            .take_if(|(pending, _)| *pending == tag)
+            .is_some_and(|(_, id)| self.keyboard.key_returned(id))
+    }
+
+    /// 离开当前输入上下文并清理待办请求，返回收尾时需写入宿主的文本；仅 `ended_by_host` 为 `true` 时保留排队待提交的文本。
+    pub fn leave(&mut self, ended_by_host: bool) -> Option<String> {
+        self.requests = Requests::default();
+        self.pending_replay = None;
+        self.is_inline = None;
+        let text = if ended_by_host {
+            self.keyboard.terminate()
+        } else {
+            self.keyboard.leave()
+        };
         self.send();
         text
     }

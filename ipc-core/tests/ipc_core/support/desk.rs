@@ -1064,8 +1064,9 @@ impl Desk {
         Ok(())
     }
 
-    /// 离开输入框时，如果前序被拒的控制键尚未送达，后续的 `preedit` 原始输入不能越过它提前保留。
+    /// 离开输入框时不得补交转换结果，后续 `preedit` 也不能越过尚未送达的控制键。
     fn check_left(&self, text: &str) -> TestCaseResult {
+        prop_assert!(ids(CONVERTED, text).is_empty(), "NoExpiredEdit");
         if self.now >= OUTPUT_TIMEOUT || self.lost_sent_keys {
             return Ok(());
         }
@@ -1131,6 +1132,39 @@ impl Desk {
         }
         Ok(())
     }
+}
+
+/// 放弃等待后失焦且不可编辑时，仅保留宿主已显示且未被选词覆盖的 `preedit` 原始输入。
+#[test]
+fn blur_after_give_up_keeps_only_shown_unpicked_text() -> TestCaseResult {
+    let press = |kind| Step::Type {
+        kind,
+        fate: Fate::Compose,
+    };
+    let deliver = |handled| Step::Deliver {
+        writable: false,
+        handled,
+    };
+    for (kind, expected) in [
+        (KeyKind::Letter, glyph(RAW, 0)),
+        (KeyKind::Pick, String::new()),
+    ] {
+        let mut desk = Desk::new();
+        for step in [
+            Step::Connect,
+            press(KeyKind::Letter),
+            deliver(2),
+            Step::Grant,
+            press(kind),
+            deliver(0),
+            Step::Elapse(GIVE_UP),
+            Step::Blur { writable: false },
+        ] {
+            desk.step(step)?;
+        }
+        prop_assert_eq!(&desk.documents[0], &expected, "NothingLost / NoRawFallback");
+    }
+    Ok(())
 }
 
 fn glyph(section: u32, id: KeyId) -> String {
