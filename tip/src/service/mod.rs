@@ -14,8 +14,6 @@ use context::ContextState;
 use range::{collapse_end, restore_selection, selection, set_range_text, set_selection};
 mod display_attribute;
 mod edit_session;
-#[cfg(test)]
-mod end_to_end;
 mod input_mode;
 mod key_event;
 mod language_bar;
@@ -186,6 +184,8 @@ impl Drop for TextService {
 
 #[cfg(test)]
 mod tests {
+    mod end_to_end;
+
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

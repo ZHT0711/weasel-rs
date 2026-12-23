@@ -15,10 +15,10 @@ use self::{
     host::{Editing, TextStore},
     server::Server,
 };
-use super::TextService;
 use crate::{
     bindings::*,
     keyboard::system::{self, Sent},
+    service::{TextService, context::MAX_CONTEXTS},
     session::test_pipe,
 };
 
@@ -433,7 +433,7 @@ fn popping_a_focused_context_restores_only_the_remaining_context() {
 #[test]
 fn switching_across_many_documents_keeps_accepting_keys() {
     let mut desk = Desk::new();
-    for _ in 0..super::context::MAX_CONTEXTS {
+    for _ in 0..MAX_CONTEXTS {
         desk.documents.push(document(&desk.thread_mgr, desk.client));
         desk.focus(desk.documents.len() - 1);
         for mode in [Mode::Ascii, Mode::Chinese] {
@@ -443,7 +443,7 @@ fn switching_across_many_documents_keeps_accepting_keys() {
             });
         }
     }
-    assert!(desk.service.contexts.try_lock().unwrap().len() <= super::context::MAX_CONTEXTS);
+    assert!(desk.service.contexts.try_lock().unwrap().len() <= MAX_CONTEXTS);
     desk.focus(0);
     desk.type_keys("ni ");
     desk.wait_for_text(desk.focused, "NI");
