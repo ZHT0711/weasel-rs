@@ -216,6 +216,7 @@ impl TextService {
         }
         self.lock(&self.session)?.set_focused(id.is_some());
         self.finish_leftovers(owner)?;
+        self.publish_candidates()?;
         self.refresh_language_bar()
     }
 

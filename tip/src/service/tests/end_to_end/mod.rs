@@ -3,6 +3,7 @@
 
 mod host;
 mod server;
+mod ui_host;
 
 use std::{
     cell::Cell,
@@ -19,6 +20,7 @@ use windows_core::{ComObject, GUID, IUnknown, Interface};
 use self::{
     host::{Editing, FailingRead, TextStore},
     server::Server,
+    ui_host::UiHost,
 };
 use crate::{
     bindings::*,
@@ -967,4 +969,99 @@ fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
         !desk.service.teardown_pending.load(Ordering::Acquire)
     });
     desk.wait_for("结束组字", || !desk.is_composing());
+}
+
+#[test]
+fn a_host_drawing_its_own_ui_receives_the_candidates() {
+    let desk = Desk::new();
+    let host = UiHost::attach(&desk.thread_mgr);
+    desk.type_keys("n");
+    desk.wait_for("首次候选", || host.candidates() == ["N"]);
+    desk.type_keys("i");
+    desk.wait_for("候选", || host.candidates() == ["NI"]);
+    assert_eq!(desk.text(0), "ni");
+    std::thread::sleep(Duration::from_millis(50));
+    desk.pump();
+    assert_eq!(desk.server.located(), 0);
+
+    host.show(true);
+    desk.wait_for("报告位置", || desk.server.has_anchor());
+    desk.type_keys(" ");
+    desk.wait_for("撤回候选", || host.candidates().is_empty());
+    desk.wait_for_text(0, "NI");
+}
+
+/// `inline_preedit: false` 时编码由 Renderer 显示，外部候选窗被隐藏后须改为写入文档。
+#[test]
+fn a_host_drawing_its_own_ui_still_shows_the_code() {
+    let desk = Desk::new();
+    desk.server.set_draws_preedit(true);
+    let host = UiHost::attach(&desk.thread_mgr);
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    desk.wait_for("候选", || host.candidates() == ["N"]);
+    // 没有候选时 Renderer 仍会为编码显示窗口，因此须继续由宿主控制显隐
+    desk.type_keys("x");
+    desk.wait_for_text(0, "nx");
+    assert!(host.candidates().is_empty());
+    assert_eq!(host.selection_status(), S_FALSE);
+    std::thread::sleep(Duration::from_millis(50));
+    desk.pump();
+    assert_eq!(desk.server.located(), 0);
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NX");
+}
+
+#[test]
+fn the_code_moves_when_the_host_shows_or_hides_the_list() {
+    let desk = Desk::new();
+    desk.server.set_draws_preedit(true);
+    let host = UiHost::attach(&desk.thread_mgr);
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    host.show(true);
+    desk.wait_for("报告位置", || desk.server.has_anchor());
+    desk.wait_for_text(0, "");
+    assert!(desk.is_composing());
+    host.show(false);
+    desk.wait_for_text(0, "n");
+    desk.wait_for("清空位置", || !desk.server.has_anchor());
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "N");
+}
+
+#[test]
+fn hiding_the_list_needs_no_access_to_the_document() {
+    let desk = Desk::new();
+    let host = UiHost::attach(&desk.thread_mgr);
+    desk.type_keys("n");
+    desk.wait_for("候选", || host.candidates() == ["N"]);
+    host.show(true);
+    desk.wait_for("报告位置", || desk.server.has_anchor());
+    desk.store().set_editing(Editing::Refused);
+    host.show(false);
+    desk.wait_for("清空位置", || !desk.server.has_anchor());
+}
+
+#[test]
+fn deactivating_while_the_list_begins_leaves_no_list() {
+    let desk = Desk::new();
+    let host = UiHost::attach(&desk.thread_mgr);
+    host.deactivate_on_begin(desk.processor.clone());
+    desk.key_down_callback(b'N'.into(), true);
+    desk.wait_for("停用", || !desk.service.activated.load(Ordering::Acquire));
+    desk.pump();
+    assert!(desk.service.candidate_list.try_lock().unwrap().is_none());
+    assert!(host.candidates().is_empty());
+}
+
+#[test]
+fn the_code_drawn_by_the_renderer_stays_out_of_the_document() {
+    let desk = Desk::new();
+    desk.server.set_draws_preedit(true);
+    desk.type_keys("nx");
+    desk.wait_for("报告位置", || desk.server.has_anchor());
+    assert_eq!(desk.text(0), "");
+    desk.type_keys(" ");
+    desk.wait_for_text(0, "NX");
 }

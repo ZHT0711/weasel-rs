@@ -14,7 +14,9 @@ use weasel_common::{
     data_frame,
     input::{
         Action, Composition, FromTip, Mode, Output, SessionId, candidate_action,
-        proto::{CandidateAction, ClientFrame, Policy, ServerFrame},
+        proto::{
+            CandidateAction, CandidatePage, ClientFrame, Policy, RendererPreedit, ServerFrame,
+        },
     },
     pipe::{PipeAccess, PipeListener},
 };
@@ -49,10 +51,14 @@ struct Control {
     floods: AtomicBool,
     /// 最近一次收到有效候选窗锚点位置（`Layout`）的连接编号（从 1 开始）。
     located: AtomicUsize,
+    /// 最近一次 `Layout` 是否带有有效的候选窗锚点位置。
+    has_anchor: AtomicBool,
     /// 累计观察到客户端从失焦变为聚焦的次数。
     focus_gains: AtomicUsize,
     /// 模拟异常状态：置位后在下一次查询时让引擎返回空的 composition。
     forgets: Arc<AtomicBool>,
+    /// 模拟由 Renderer 显示 preedit（`inline_preedit: false`）。
+    draws_preedit: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -98,12 +104,20 @@ impl Server {
         self.control.keys.load(Ordering::Acquire)
     }
 
+    pub fn has_anchor(&self) -> bool {
+        self.control.has_anchor.load(Ordering::Acquire)
+    }
+
     pub fn located(&self) -> usize {
         self.control.located.load(Ordering::Acquire)
     }
 
     pub fn forget_composition(&self) {
         self.control.forgets.store(true, Ordering::Release);
+    }
+
+    pub fn set_draws_preedit(&self, draws: bool) {
+        self.control.draws_preedit.store(draws, Ordering::Release);
     }
 
     pub fn restart(&self) {
@@ -170,6 +184,9 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                     message
                 }
                 FromTip::Layout(layout) => {
+                    control
+                        .has_anchor
+                        .store(layout.anchor.is_some(), Ordering::Release);
                     if layout.anchor.is_some() {
                         control.located.store(connection, Ordering::Release);
                     }
@@ -193,6 +210,7 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                     (!is_refused).then(|| {
                         let engine = Uppercase {
                             forgets: control.forgets.clone(),
+                            draws_preedit: control.draws_preedit.clone(),
                             ..Uppercase::default()
                         };
                         (SessionId::random().unwrap(), engine)
@@ -213,6 +231,7 @@ struct Uppercase {
     composing: String,
     is_ascii: bool,
     forgets: Arc<AtomicBool>,
+    draws_preedit: Arc<AtomicBool>,
 }
 
 impl Engine for Uppercase {
@@ -237,10 +256,22 @@ impl Engine for Uppercase {
         if self.forgets.swap(false, Ordering::AcqRel) {
             return None;
         }
-        (!self.composing.is_empty()).then(|| Composition {
-            preedit: self.composing.clone(),
-            cursor_utf16: self.composing.len() as u32,
-            raw_input: self.composing.clone(),
+        (!self.composing.is_empty()).then(|| {
+            let cursor = self.composing.len() as u32;
+            let draws_preedit = self.draws_preedit.load(Ordering::Acquire);
+            Composition {
+                preedit: if draws_preedit {
+                    String::new()
+                } else {
+                    self.composing.clone()
+                },
+                cursor_utf16: if draws_preedit { 0 } else { cursor },
+                raw_input: self.composing.clone(),
+                renderer_preedit: draws_preedit.then(|| RendererPreedit {
+                    text: self.composing.clone(),
+                    cursor_utf16: cursor,
+                }),
+            }
         })
     }
 
@@ -271,11 +302,20 @@ impl Engine for Uppercase {
             _ => true,
         };
         let composition = self.composition();
+        let candidates = CandidatePage {
+            candidates: composition
+                .iter()
+                .filter(|composition| !composition.raw_input.contains('x'))
+                .map(|composition| composition.raw_input.to_uppercase())
+                .collect(),
+            selected: 0,
+        };
         Reaction {
             output: Output {
                 handled,
                 commit,
                 composition,
+                candidates,
                 open_emoji_panel: false,
                 mode_indicator: None,
             },

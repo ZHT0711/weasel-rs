@@ -163,6 +163,9 @@ impl TextService {
     /// TSF 要求在 `Deactivate` 返回前释放这些 COM 对象，不能等待进行中的编辑结束。
     fn release_thread_manager(&self) {
         use boundary::{cleanup, try_teardown};
+        cleanup(|| {
+            let _ = self.withdraw_candidates();
+        });
         let bar = try_teardown(&self.language_bar).and_then(|mut bar| bar.take());
         cleanup(|| {
             if let Some(bar) = bar {

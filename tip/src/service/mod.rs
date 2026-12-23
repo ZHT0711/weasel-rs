@@ -7,6 +7,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 mod callbacks;
+mod candidate_list;
 mod composition;
 mod context;
 mod host_edit;
@@ -105,6 +106,8 @@ pub(crate) struct TextService {
     remembered_mode: Mutex<Option<Mode>>,
     /// 用于在 TSF 回调之外请求维护的窗口。
     update_window: Mutex<Option<update_window::UpdateWindow>>,
+    /// 当前通过 TSF UIElement 接口向宿主暴露的候选列表。
+    candidate_list: Mutex<Option<candidate_list::Published>>,
     /// TSF 语言栏对象。
     language_bar: Mutex<Option<Arc<language_bar::LanguageBar>>>,
     /// 当前宿主线程管理器 COM 接口。
@@ -162,6 +165,7 @@ impl TextService {
             leftovers: Mutex::new(Vec::new()),
             remembered_mode: Mutex::new(None),
             update_window: Mutex::new(None),
+            candidate_list: Mutex::new(None),
             language_bar: Mutex::new(None),
             thread_mgr: Mutex::new(None),
             thread_mgr_event_sink_cookie: Mutex::new(None),

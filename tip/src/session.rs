@@ -10,7 +10,7 @@ use std::{
 
 use weasel_common::input::{
     self, Action, FromServer, Mode, Output, Sender, SessionId, TipId, detach,
-    proto::{ClientFrame, Layout, Policy},
+    proto::{CandidatePage, ClientFrame, Layout, Policy, RendererPreedit},
 };
 use weasel_ipc_core::{
     keyboard::{self, Edit, Keyboard, Reply, Verdict},
@@ -43,6 +43,8 @@ pub(crate) struct Preedit {
     pub text: String,
     pub cursor_utf16: usize,
     raw: String,
+    /// preedit 由 Renderer 显示时的实际内容，仅在宿主隐藏外部候选窗时写入文档。
+    in_renderer: Option<RendererPreedit>,
 }
 
 impl keyboard::Preedit for Preedit {
@@ -54,25 +56,39 @@ impl keyboard::Preedit for Preedit {
 }
 
 impl Preedit {
-    /// 从协议的 `Composition` 构造 [`Preedit`]；若光标偏移落在 UTF-16 代理对中间或越界，则向下对齐到前一个有效字符边界。
     fn new(composition: input::Composition) -> Self {
-        let limit = composition.cursor_utf16 as usize;
-        let cursor_utf16 = composition
-            .preedit
-            .chars()
-            .scan(0, |end, character| {
-                *end += character.len_utf16();
-                Some(*end)
-            })
-            .take_while(|&end| end <= limit)
-            .last()
-            .unwrap_or(0);
         Self {
+            cursor_utf16: align_cursor(&composition.preedit, composition.cursor_utf16),
             text: composition.preedit,
-            cursor_utf16,
             raw: composition.raw_input,
+            in_renderer: composition.renderer_preedit,
         }
     }
+
+    /// 将原本由 Renderer 显示的内容改为写入文档。
+    fn into_inline(self) -> Self {
+        match self.in_renderer {
+            Some(RendererPreedit { text, cursor_utf16 }) => Self {
+                cursor_utf16: align_cursor(&text, cursor_utf16),
+                text,
+                raw: self.raw,
+                in_renderer: None,
+            },
+            None => self,
+        }
+    }
+}
+
+/// 若光标偏移落在 UTF-16 代理对中间或越界，则向下对齐到前一个有效字符边界。
+fn align_cursor(text: &str, cursor_utf16: u32) -> usize {
+    text.chars()
+        .scan(0, |end, character| {
+            *end += character.len_utf16();
+            Some(*end)
+        })
+        .take_while(|&end| end <= cursor_utf16 as usize)
+        .last()
+        .unwrap_or(0)
 }
 
 #[cfg(not(test))]
@@ -124,8 +140,14 @@ pub(crate) struct Session {
     unavailable: bool,
     policy: Policy,
     requests: Requests,
+    /// 最近一次 Update 附带的当前页候选，仅在 composition 期间有效。
+    candidates: CandidatePage,
+    /// 宿主是否要求隐藏外部候选窗（自行绘制）；为 `true` 时不上报候选窗锚点。
+    hides_candidates: bool,
     /// 最近一次写入宿主的编辑结果对应的输入序号 `seq`。
     written: Seq,
+    /// 宿主当前显示的 preedit 可由 Renderer 显示时，记录它是否已改为写入文档。
+    is_inline: Option<bool>,
 }
 
 impl Session {
@@ -141,7 +163,10 @@ impl Session {
             unavailable: false,
             policy: Policy::default(),
             requests: Requests::default(),
+            candidates: CandidatePage::default(),
+            hides_candidates: false,
             written: Seq::default(),
+            is_inline: None,
         }
     }
 
@@ -299,6 +324,7 @@ impl Session {
         let is_awaited = self.keyboard.awaits(update.seq);
         let result = update.result.map(|Outcome { output, candidates }| {
             if is_awaited {
+                self.candidates = output.candidates;
                 self.requests.open_emoji_panel |= output.open_emoji_panel;
                 self.requests.mode_indicator =
                     output.mode_indicator.or(self.requests.mode_indicator);
@@ -349,7 +375,36 @@ impl Session {
         self.keyboard.disconnected();
     }
 
-    pub fn send_layout(&self, layout: Layout) {
+    /// 返回当前页候选；Renderer 不会显示窗口时返回 `None`。
+    ///
+    /// preedit 由 Renderer 显示时，即使没有候选也会显示窗口，因此仍返回空页，由宿主决定显隐。
+    pub fn candidates(&self) -> Option<&CandidatePage> {
+        let preedit = self.keyboard.preedit()?;
+        (preedit.in_renderer.is_some() || !self.candidates.candidates.is_empty())
+            .then_some(&self.candidates)
+    }
+
+    /// 切换是否隐藏外部候选窗，并在状态变化时重新上报布局以通知 Server。
+    pub fn hide_candidates(&mut self, hides: bool) {
+        if self.hides_candidates != hides {
+            self.hides_candidates = hides;
+            self.requests.composition_layout = true;
+            if hides {
+                // 清空锚点无需读取文档，不能等待宿主批准 edit session
+                self.send_layout(Layout {
+                    applied_seq: self.shown_seq().0,
+                    ..Layout::default()
+                });
+            }
+            self.link.wake();
+        }
+    }
+
+    pub fn send_layout(&self, mut layout: Layout) {
+        if self.hides_candidates && layout.mode_indicator_id.is_none() {
+            // 清空锚点后，Server 不会让 Renderer 显示候选窗
+            layout.anchor = None;
+        }
         self.link.send_layout(layout);
     }
 
@@ -427,13 +482,33 @@ impl Session {
     // ------------------------------------------------------------ 写入宿主
 
     pub fn needs_edit(&self) -> bool {
-        self.keyboard.needs_edit()
+        self.keyboard.needs_edit() || self.needs_redraw()
+    }
+
+    /// 判断已写入的 preedit 是否因候选窗显隐变化而需要移入或移出文档。
+    fn needs_redraw(&self) -> bool {
+        self.is_inline
+            .is_some_and(|is_inline| is_inline != self.hides_candidates)
     }
 
     pub fn edit(&mut self) -> Option<Edit<String, Preedit>> {
-        let edit = self.keyboard.edit();
+        let edit = self.keyboard.edit().or_else(|| {
+            self.needs_redraw().then(|| Edit {
+                text: String::new(),
+                preedit: self.keyboard.preedit().cloned(),
+            })
+        });
         self.written = self.keyboard.applied();
-        edit
+        let mut edit = edit?;
+        self.is_inline = edit
+            .preedit
+            .as_ref()
+            .and_then(|preedit| preedit.in_renderer.as_ref())
+            .map(|_| self.hides_candidates);
+        if self.hides_candidates {
+            edit.preedit = edit.preedit.map(Preedit::into_inline);
+        }
+        Some(edit)
     }
 
     pub fn next_key(&mut self) -> Option<(u16, Key)> {
@@ -447,6 +522,7 @@ impl Session {
     /// 离开当前输入上下文并清理待办请求（详见 [`Keyboard::leave`]），返回需要保留在宿主中的未提交文本。
     pub fn leave(&mut self) -> Option<String> {
         self.requests = Requests::default();
+        self.is_inline = None;
         let text = self.keyboard.leave();
         self.send();
         text
@@ -477,6 +553,7 @@ mod tests {
                 preedit: "a😀b".into(),
                 cursor_utf16: cursor,
                 raw_input: String::new(),
+                renderer_preedit: None,
             });
             assert_eq!(preedit.cursor_utf16, expected);
         }

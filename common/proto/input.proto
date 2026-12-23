@@ -216,6 +216,13 @@ message Update {
   // 发送时的最新安全策略，每条 Update 均携带；补发历史结果时同样刷新为最新值。
   // 因此即使该 Update 对应的输入已作废，TIP 仍会采纳其中的策略。
   Policy policy = 9;
+  // 当前页的候选列表，供 TIP 通过 TSF UIElement 接口提供给自行绘制 UI 的宿主。
+  CandidatePage candidate_page = 10;
+}
+
+message CandidatePage {
+  repeated string candidates = 1;
+  uint32 selected = 2;
 }
 
 message Composition {
@@ -228,6 +235,15 @@ message Composition {
   // 当前候选列表的版本号：记录最后一次变更候选列表的输入序号（seq）。
   // 按键释放等不改变候选列表的输入不会递增此字段，防止按键抬起后导致随后的鼠标选词被误判为过期。
   uint64 candidates_seq = 4;
+  // preedit 由 Renderer 显示（此时 preedit 字段为空）时的实际内容。
+  // 宿主通过 TSF UIElement 接口隐藏外部候选窗后，TIP 改为将其写入文档。
+  RendererPreedit renderer_preedit = 5;
+}
+
+message RendererPreedit {
+  string text = 1;
+  // 按 UTF-16 code unit 计算的光标偏移量。
+  uint32 cursor_utf16 = 2;
 }
 
 message Policy {

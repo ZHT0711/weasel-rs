@@ -20,6 +20,8 @@ impl TextService {
 
     pub(super) fn after_callback(&self, owner: &IUnknown) -> Result<()> {
         self.finish_leftovers(owner)?;
+        // 先同步 UIElement 以确认宿主是否自绘候选，否则后续写入文本上报位置时会误弹候选窗
+        self.publish_candidates()?;
         if let Some(state) = self.focused_state()? {
             self.request_edit(&state, owner)?;
             self.request_caret(&state, owner)?;

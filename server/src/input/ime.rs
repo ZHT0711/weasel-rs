@@ -147,21 +147,51 @@ impl RimeIme {
             .flatten()
     }
 
+    /// 生成传给 TIP 的当前页候选；未在组字或文本总长超限时返回空页。
+    fn candidate_page(&self) -> proto::CandidatePage {
+        let candidates = &self.view.candidates;
+        let bytes: usize = candidates
+            .iter()
+            .map(|candidate| candidate.text.len())
+            .sum();
+        if !self.view.composing || bytes > MAX_TEXT_BYTES {
+            return proto::CandidatePage::default();
+        }
+        proto::CandidatePage {
+            candidates: candidates
+                .iter()
+                .map(|candidate| candidate.text.clone())
+                .collect(),
+            selected: self.view.selected_candidate,
+        }
+    }
+
     fn current_composition(&self) -> Option<Composition> {
         self.view.composing.then(|| {
             let raw_input = self.view.raw_input.clone().unwrap_or_default();
-            let (preedit, cursor_utf16) = if self.shows_preedit_in_renderer() {
-                (String::new(), 0)
-            } else if let Some(preview) = self.inline_preview() {
+            let (preedit, cursor_utf16) = if let Some(preview) = self.inline_preview() {
                 let end = preview.encode_utf16().count() as u32;
                 (preview, end)
             } else {
                 (self.view.composition.clone(), self.view.composition_cursor)
             };
-            Composition {
-                preedit,
-                cursor_utf16,
-                raw_input,
+            if self.shows_preedit_in_renderer() {
+                Composition {
+                    preedit: String::new(),
+                    cursor_utf16: 0,
+                    raw_input,
+                    renderer_preedit: Some(proto::RendererPreedit {
+                        text: preedit,
+                        cursor_utf16,
+                    }),
+                }
+            } else {
+                Composition {
+                    preedit,
+                    cursor_utf16,
+                    raw_input,
+                    renderer_preedit: None,
+                }
             }
         })
     }
@@ -237,6 +267,7 @@ impl Engine for RimeIme {
                 handled,
                 commit,
                 composition: self.reported.clone(),
+                candidates: self.candidate_page(),
                 open_emoji_panel,
                 mode_indicator,
             },
