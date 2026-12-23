@@ -15,8 +15,8 @@
 
 mod output;
 
-use alloc::collections::{BTreeMap, VecDeque};
-use core::{mem, time::Duration};
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::{borrow::Borrow, mem, time::Duration};
 
 pub use output::{Edit, OUTPUT_TIMEOUT};
 use output::{Item, Outputs};
@@ -120,11 +120,22 @@ pub enum Verdict {
 
 /// 已发往 Server、正在等待结果的本地输入记录。
 #[derive(Clone, Debug)]
-struct Pending<Key> {
+struct Entry<Action, Key> {
+    action: Action,
     input: Input<Key>,
     since: Time,
-    /// 前序文本已被宿主超时拒绝，因此后续关联的控制键不能再补发给宿主。
-    muted: bool,
+}
+
+impl<Action, Key> Entry<Action, Key> {
+    fn is_key(&self) -> bool {
+        matches!(self.input, Input::Key { .. })
+    }
+}
+
+impl<Action, Key> Borrow<Action> for Entry<Action, Key> {
+    fn borrow(&self) -> &Action {
+        &self.action
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,11 +158,12 @@ type Incoming<Host> = ToTip<
 >;
 type Outgoing<Host> =
     ToServer<<Host as Types>::SessionId, <Host as Types>::Action, <Host as Types>::Mode>;
+type PendingInput<Host> = Entry<<Host as Types>::Action, <Host as Types>::Key>;
 
 pub struct Keyboard<Host: Types> {
-    client: Client<Host::SessionId, Host::Action, Host::Mode>,
-    /// 与 `client` 中待确认输入一一对应的本地元数据队列。
-    pending: VecDeque<Pending<Host::Key>>,
+    client: Client<Host::SessionId, Host::Action, Host::Mode, PendingInput<Host>>,
+    /// 宿主拒绝前序文本时，禁止补发当时已入队的控制键。
+    muted_through: Seq,
     /// 宿主线程当前是否正阻塞等待 `pending` 中唯一的按键。
     waiting: bool,
     /// 是否处于放弃等待的直通模式（`bypass`）；该模式下新按键直接放行给宿主。
@@ -186,8 +198,8 @@ impl<Host: Types> Keyboard<Host> {
     /// 创建键盘状态机。`mode` 为之前获知的输入法模式，将在新建会话时传给 Server。
     pub fn new(mode: Option<Host::Mode>) -> Self {
         Self {
-            client: Client::new(mode),
-            pending: VecDeque::new(),
+            client: Client::with_entries(mode),
+            muted_through: Seq::default(),
             waiting: false,
             bypass: false,
             preedit: None,
@@ -227,13 +239,17 @@ impl<Host: Types> Keyboard<Host> {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        self.client.has_pending()
     }
 
     /// 判断状态机是否已完全稳定：没有待写入或待补发的输出，也没有等待结果的按键或点击。
     pub fn is_settled(&self) -> bool {
-        let awaits_text = |pending: &Pending<_>| !matches!(pending.input, Input::Event);
-        self.outputs.is_empty() && !self.needs_edit() && !self.pending.iter().any(awaits_text)
+        self.outputs.is_empty()
+            && !self.needs_edit()
+            && self
+                .client
+                .pending()
+                .all(|p| matches!(p.input, Input::Event))
     }
 
     /// 判断下一个收到的回复如果对应 `seq`，是否会被状态机采纳。
@@ -243,17 +259,13 @@ impl<Host: Types> Keyboard<Host> {
 
     /// 返回下一次需要调用 [`Self::tick`] 的最早截止时刻（可能已早于当前时间）。
     pub fn deadline(&self) -> Option<Time> {
-        let give_up = self
-            .pending
-            .front()
-            .map(|oldest| oldest.since.saturating_add(GIVE_UP));
         let resume = self
             .can_resume()
             .then(|| self.last_key.saturating_add(PAUSE));
         let postponed = self.postponed.is_some().then_some(Time::ZERO);
         [
             postponed,
-            give_up,
+            self.give_up_deadline(),
             resume,
             self.outputs.deadline(),
             self.stall_deadline(),
@@ -293,6 +305,11 @@ impl<Host: Types> Keyboard<Host> {
         stalled.into_iter().chain(probe).min()
     }
 
+    fn give_up_deadline(&self) -> Option<Time> {
+        let first = self.client.pending().next()?;
+        Some(first.since.saturating_add(GIVE_UP))
+    }
+
     fn inspect_deadline(&self) -> Option<Time> {
         Some(self.inspected?.saturating_add(INSPECT_INTERVAL))
     }
@@ -327,11 +344,10 @@ impl<Host: Types> Keyboard<Host> {
             self.mute(hand);
         }
         let expired = self
-            .pending
-            .front()
-            .is_some_and(|oldest| oldest.since.saturating_add(GIVE_UP) <= now);
+            .give_up_deadline()
+            .is_some_and(|deadline| deadline <= now);
         let blocked = hand.as_ref().is_some_and(|key| {
-            let stuck = self.client.is_full() && !self.pending.is_empty();
+            let stuck = self.client.is_full() && self.has_pending();
             let pick_is_lost =
                 key.kind() == KeyKind::Pick && self.is_composing() && !self.has_room();
             !self.bypass && stuck || pick_is_lost
@@ -368,7 +384,7 @@ impl<Host: Types> Keyboard<Host> {
         }
 
         let english = self.is_english(&key);
-        let is_idle = self.pending.is_empty() && !self.client.is_behind();
+        let is_idle = !self.has_pending() && !self.client.is_behind();
         if is_idle && self.outputs.is_empty() {
             self.queue_key(key, english, now);
             self.waiting = true;
@@ -385,7 +401,6 @@ impl<Host: Types> Keyboard<Host> {
         }
         // 队列中仅剩无输出事件，直接取消它们并放行当前按键
         let seq = self.client.pass(key.clone().into());
-        self.pending.clear();
         self.held.insert(key.code(), seq);
         if !english {
             self.last_switch = seq;
@@ -398,8 +413,7 @@ impl<Host: Types> Keyboard<Host> {
         if !mem::take(&mut self.waiting) || self.loses_text_if_passed() {
             return Verdict::Eat;
         }
-        let key = self.take_waiting_key();
-        self.client.cancel();
+        let key = Self::waiting_key(self.client.cancel());
         key.map_or(Verdict::Eat, |key| self.pass(key, now))
     }
 
@@ -461,7 +475,7 @@ impl<Host: Types> Keyboard<Host> {
 
     /// 处理鼠标点击候选词。当存在待处理输入或候选版本号不匹配时说明画面已过时，直接忽略。
     pub fn click(&mut self, candidates: Seq, action: Host::Action, now: Time) {
-        if self.pending.is_empty() && self.preedit.is_some() && candidates == self.candidates {
+        if !self.has_pending() && self.preedit.is_some() && candidates == self.candidates {
             self.send(Input::Click, action, now);
         }
     }
@@ -494,18 +508,17 @@ impl<Host: Types> Keyboard<Host> {
     /// 若调用时允许同步编辑，应先写入 [`Self::edit`]。
     pub fn leave(&mut self) -> Option<Host::Text> {
         let picked = self
-            .pending
-            .iter()
-            .any(|pending| pending.input.picks(self.preedit.is_some()));
+            .client
+            .pending()
+            .any(|p| p.input.picks(self.preedit.is_some()));
         let stay = self.preedit.as_ref().filter(|_| !picked).map(Preedit::raw);
-        let engine_is_clean = self.pending.is_empty()
+        let engine_is_clean = !self.has_pending()
             && self.preedit.is_none()
             && self.held.values().all(|&seq| self.client.is_void(seq));
         if !engine_is_clean {
             self.client.cancel();
         }
         self.client.outdate_probe();
-        self.pending.clear();
         self.preedit = None;
         self.waiting = false;
         self.held.clear();
@@ -581,12 +594,12 @@ impl<Host: Types> Keyboard<Host> {
                     });
                     return Some(Verdict::Eat);
                 }
-                self.client.attached(session, position, probes)?;
+                let pending = self.client.attached(session, position, probes)?;
                 if mem::take(&mut self.waiting) {
-                    let key = self.take_waiting_key()?;
+                    let key = Self::waiting_key(pending)?;
                     return Some(self.pass(key, now));
                 }
-                self.abandon(now, hand);
+                self.abandon(pending, now, hand);
                 None
             }
             ToTip::Refused => None,
@@ -603,10 +616,9 @@ impl<Host: Types> Keyboard<Host> {
                 None
             }
             ToTip::Update(update) => {
-                let outcome = self.client.updated(update)?;
-                let pending = self.pending.pop_front()?;
+                let (outcome, pending) = self.client.updated_with_entry(update)?;
                 self.candidates = outcome.candidates;
-                self.apply(outcome.output, pending, now)
+                self.apply(outcome.output, pending.input, now)
             }
         }
     }
@@ -634,7 +646,6 @@ impl<Host: Types> Keyboard<Host> {
             return;
         }
         self.client.abandon_session();
-        self.pending.clear();
         self.preedit = None;
         self.candidates = Seq::default();
         self.outputs.discard_shown();
@@ -653,7 +664,7 @@ impl<Host: Types> Keyboard<Host> {
     fn apply(
         &mut self,
         reply: Reply<Host::Text, Host::Preedit>,
-        pending: Pending<Host::Key>,
+        input: Input<Host::Key>,
         now: Time,
     ) -> Option<Verdict> {
         let waited = mem::take(&mut self.waiting);
@@ -662,7 +673,7 @@ impl<Host: Types> Keyboard<Host> {
             self.outputs.discard_shown();
         }
         self.write(reply.commit, now);
-        let Input::Key { key, .. } = pending.input else {
+        let Input::Key { key, .. } = input else {
             return None;
         };
         if reply.handled {
@@ -671,7 +682,7 @@ impl<Host: Types> Keyboard<Host> {
         if waited {
             return Some(self.pass(key, now));
         }
-        if !(pending.muted && key.is_control()) {
+        if self.applied() > self.muted_through || !key.is_control() {
             self.push_key(key, now);
         }
         None
@@ -722,21 +733,21 @@ impl<Host: Types> Keyboard<Host> {
         if self.bypass {
             return None;
         }
-        let seq = self.client.queue(action);
-        if !matches!(input, Input::Key { english: true, .. }) {
-            self.last_switch = seq;
-        }
-        self.pending.push_back(Pending {
+        let may_switch = !matches!(input, Input::Key { english: true, .. });
+        let seq = self.client.queue(Entry {
+            action,
             input,
             since: now,
-            muted: false,
         });
+        if may_switch {
+            self.last_switch = seq;
+        }
         Some(seq)
     }
 
     fn give_up(&mut self, now: Time, hand: &mut Option<Host::Key>) {
-        self.abandon(now, hand);
-        self.client.cancel();
+        let pending = self.client.cancel();
+        self.abandon(pending, now, hand);
         self.bypass = true;
     }
 
@@ -744,9 +755,14 @@ impl<Host: Types> Keyboard<Host> {
     ///
     /// 组合状态下按下选词键代表用户期望上屏候选词；若因超时或断线未拿到转换结果，
     /// 这段未完成的选词应直接丢弃，避免退化成原始字母。
-    fn abandon(&mut self, now: Time, hand: &mut Option<Host::Key>) {
+    fn abandon(
+        &mut self,
+        pending: Vec<PendingInput<Host>>,
+        now: Time,
+        hand: &mut Option<Host::Key>,
+    ) {
         // 当前没有需要保护的组合状态时，回调中的按键留给后续流程正常处理
-        let hand = if self.is_composing() {
+        let hand = if self.preedit.is_some() || pending.iter().any(Entry::is_key) {
             self.eat(hand, |_| true)
         } else {
             None
@@ -757,9 +773,9 @@ impl<Host: Types> Keyboard<Host> {
             .preedit
             .take()
             .map_or_else(Host::Text::default, |preedit| preedit.raw());
-        let inputs = mem::take(&mut self.pending)
+        let inputs = pending
             .into_iter()
-            .map(|pending| pending.input)
+            .map(|p| p.input)
             .chain(hand.map(|key| Input::Key {
                 key,
                 english: false,
@@ -786,9 +802,7 @@ impl<Host: Types> Keyboard<Host> {
     /// 文本因宿主拒绝编辑而超时丢弃后，屏蔽已入队的控制键（如 Enter），避免误发送不完整的文本。
     fn mute(&mut self, hand: &mut Option<Host::Key>) {
         self.outputs.retain_keys(|_| false);
-        for pending in &mut self.pending {
-            pending.muted = true;
-        }
+        self.muted_through = self.client.last_seq();
         self.eat(hand, |key| key.is_control());
     }
 
@@ -813,8 +827,8 @@ impl<Host: Types> Keyboard<Host> {
         }
     }
 
-    fn take_waiting_key(&mut self) -> Option<Host::Key> {
-        match self.pending.pop_front()?.input {
+    fn waiting_key(pending: Vec<PendingInput<Host>>) -> Option<Host::Key> {
+        match pending.into_iter().next()?.input {
             Input::Key { key, .. } => Some(key),
             Input::Click | Input::Event => None,
         }
@@ -823,9 +837,9 @@ impl<Host: Types> Keyboard<Host> {
     /// 判断如果将当前等待中的按键直接放行给宿主，是否会导致 `preedit` 残留或丢失引擎的转换结果。
     fn loses_text_if_passed(&self) -> bool {
         self.preedit.is_some()
-            || self.pending.front().is_some_and(|pending| {
-                matches!(&pending.input, Input::Key { key, english: false } if !key.is_control())
-            })
+            || self.client.pending().next().is_some_and(
+                |p| matches!(&p.input, Input::Key { key, english: false } if !key.is_control()),
+            )
     }
 
     fn is_english(&self, key: &Host::Key) -> bool {
@@ -837,20 +851,12 @@ impl<Host: Types> Keyboard<Host> {
 
     /// 判断当前是否处于组合状态，或队列中存在可能产生文本输出的待处理按键。
     fn is_composing(&self) -> bool {
-        self.preedit.is_some()
-            || self
-                .pending
-                .iter()
-                .any(|pending| matches!(pending.input, Input::Key { .. }))
+        self.preedit.is_some() || self.client.pending().any(Entry::is_key)
     }
 
     /// 判断再接纳一个按键后，无论引擎返回何种结果，待输出队列都不会超过 [`OUTPUT_CAPACITY`]。
     fn has_room(&self) -> bool {
-        let keys = self
-            .pending
-            .iter()
-            .filter(|pending| matches!(pending.input, Input::Key { .. }))
-            .count();
+        let keys = self.client.pending().filter(|p| p.is_key()).count();
         self.outputs.len() + keys + usize::from(self.preedit.is_some()) < OUTPUT_CAPACITY
     }
 }

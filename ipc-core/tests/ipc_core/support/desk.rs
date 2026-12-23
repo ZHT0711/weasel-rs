@@ -384,7 +384,8 @@ impl Desk {
         }
     }
 
-    pub fn run(mut self, steps: &[Step]) -> TestCaseResult {
+    /// 返回恢复检查前，当前输入框实际收到的按键编号。
+    pub fn run(mut self, steps: &[Step]) -> Result<Vec<KeyId>, TestCaseError> {
         for &step in steps {
             self.step(step)?;
         }
@@ -691,7 +692,7 @@ impl Desk {
     }
 
     /// 故障停止后，验证所有按键都落到正确位置，并且切换新输入框后能恢复正常输入。
-    fn settle(mut self) -> TestCaseResult {
+    fn settle(mut self) -> Result<Vec<KeyId>, TestCaseError> {
         self.step(Step::Focus(false))?;
         self.work_undisturbed()?;
         let excuses = Excuses {
@@ -709,6 +710,7 @@ impl Desk {
         prop_assert_eq!(self.keyboard.deadline(), None, "KeysResolve");
         prop_assert_eq!(self.shown.as_ref(), self.keyboard.preedit(), "NothingLost");
         self.check_places(&excuses)?;
+        let delivered = all_ids(self.document());
 
         // 切换到新的输入框，验证字母键能重新正常进入组合状态
         self.step(Step::Blur { writable: true })?;
@@ -727,7 +729,7 @@ impl Desk {
             handled: 1,
         })?;
         prop_assert!(self.keyboard.preedit().is_some(), "UsableTakesLetter");
-        Ok(())
+        Ok(delivered)
     }
 
     fn work_undisturbed(&mut self) -> TestCaseResult {
