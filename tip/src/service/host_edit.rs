@@ -81,17 +81,12 @@ impl TextService {
         terminated: &ITfComposition,
         ec: TfEditCookie,
     ) -> Result<()> {
-        let Some(state) = self.focused_state()? else {
-            return Ok(());
-        };
-        if self.lock(&state.composition)?.as_ref() != Some(terminated) {
-            return Ok(());
+        if let Some(state) = self.focused_state()?
+            && self.lock(&state.composition)?.as_ref() == Some(terminated)
+        {
+            self.leave(Uncommitted::Keep)?;
         }
-        self.leave(Uncommitted::Keep)?;
-        let leftover = self
-            .lock(&self.leftovers)?
-            .pop_if(|leftover| leftover.composition == *terminated);
-        match leftover {
+        match self.take_leftover(terminated)? {
             Some(leftover) => self.finish(leftover, ec, true),
             None => Ok(()),
         }

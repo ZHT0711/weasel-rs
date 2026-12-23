@@ -15,10 +15,14 @@ pub(super) struct Leftover {
     pub text: Option<String>,
     /// 已尝试收尾的次数，达到 [`FINISH_ATTEMPTS`] 后不再主动重试。
     pub attempts: u32,
+    /// 是否已向宿主提交待执行的收尾 edit session。
+    pub is_requested: bool,
 }
 
 /// 单个残留 composition 的最大主动重试次数。
 const FINISH_ATTEMPTS: u32 = 8;
+
+const MAX_LEFTOVERS: usize = context::MAX_CONTEXTS;
 
 /// 退出当前 composition 时，对尚未 commit 的 preedit 文本的处理策略。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +101,7 @@ impl TextService {
         if self.lock(&self.session)?.needs_edit() && !self.accepts_output(state, ec)? {
             return self.leave(Uncommitted::Discard);
         }
+        self.finish_leftovers_of(state, ec)?;
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
         };
@@ -163,6 +168,7 @@ impl TextService {
             composition,
             text: Some(text.to_owned()),
             attempts: 0,
+            is_requested: false,
         };
         let written = self.settle_text(&mut leftover, ec, shows_preedit);
         let moved_caret = written
@@ -215,7 +221,7 @@ impl TextService {
                 Err(error) => error.code() == bindings::E_UNEXPECTED,
             };
         if !is_ended && !is_last {
-            self.lock(&self.leftovers)?.push(leftover);
+            self.keep_leftover(leftover)?;
             self.faulted.request_maintenance();
         }
         Ok(())
@@ -277,24 +283,89 @@ impl TextService {
         let composition = self.lock(&state.composition)?.take();
         if let Some(composition) = composition {
             let text = text.filter(|_| uncommitted == Uncommitted::Keep);
-            self.lock(&self.leftovers)?.push(Leftover {
+            self.keep_leftover(Leftover {
                 state,
                 composition,
                 text,
                 attempts: 0,
-            });
+                is_requested: false,
+            })?;
             self.wake();
         }
         Ok(())
     }
 
-    /// 为所有已退出但尚未结束的残留 composition 请求异步读写 edit session 进行收尾。
+    /// 将残留 composition 放入待收尾队列；队列满时丢弃最早的一项。
+    fn keep_leftover(&self, leftover: Leftover) -> Result<()> {
+        let evicted = {
+            let mut leftovers = self.lock(&self.leftovers)?;
+            let evicted = (leftovers.len() >= MAX_LEFTOVERS).then(|| leftovers.remove(0));
+            leftovers.push(leftover);
+            evicted
+        };
+        drop(evicted);
+        Ok(())
+    }
+
+    /// 从待收尾队列中取出对应的 `Leftover`；若已处理则返回 `None`。
+    pub(super) fn take_leftover(&self, composition: &ITfComposition) -> Result<Option<Leftover>> {
+        let mut leftovers = self.lock(&self.leftovers)?;
+        let index = leftovers
+            .iter()
+            .position(|leftover| leftover.composition == *composition);
+        Ok(index.map(|index| leftovers.remove(index)))
+    }
+
+    /// 为队列中尚未发起请求的残留 composition 申请异步读写 edit session。
+    ///
+    /// 条目在真正结束前保留在队列里，这样即使请求被拒或宿主提前终止 composition 也能找回并处理。
     pub(super) fn finish_leftovers(&self, owner: &IUnknown) -> Result<()> {
-        let leftovers = std::mem::take(&mut *self.lock(&self.leftovers)?);
-        for leftover in leftovers {
-            let state = leftover.state.clone();
-            let work = edit_session::Work::Finish(leftover);
+        if self.lock(&self.keystroke_client_id)?.is_none() {
+            return Ok(());
+        }
+        let requests: Vec<_> = self
+            .lock(&self.leftovers)?
+            .iter_mut()
+            .filter(|leftover| !leftover.is_requested)
+            .map(|leftover| {
+                leftover.is_requested = true;
+                (leftover.state.clone(), leftover.composition.clone())
+            })
+            .collect();
+        for (state, composition) in requests {
+            let work = edit_session::Work::Finish(composition);
             self.run_edit(&state, work, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, owner)?;
+        }
+        Ok(())
+    }
+
+    /// 收尾 edit session 未被宿主执行时重置请求标记，准备下次重试。
+    ///
+    /// 超过重试上限后不再触发定时维护，仅在后续回调中顺带再试；所属 context 已销毁时直接丢弃。
+    pub(super) fn finish_refused(&self, composition: &ITfComposition) {
+        let Ok(Some(mut leftover)) = self.take_leftover(composition) else {
+            return;
+        };
+        leftover.is_requested = false;
+        leftover.attempts = leftover.attempts.saturating_add(1);
+        if leftover.attempts < FINISH_ATTEMPTS {
+            self.faulted.request_maintenance();
+        } else if !leftover.state.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.keep_leftover(leftover);
+    }
+
+    /// 写入新内容前先结束 `state` 下的残留 composition，避免与新的 preedit 重叠。
+    fn finish_leftovers_of(&self, state: &ContextState, ec: TfEditCookie) -> Result<()> {
+        let leftovers: Vec<_> = self
+            .lock(&self.leftovers)?
+            .extract_if(.., |leftover| leftover.state.id == state.id)
+            .collect();
+        for leftover in leftovers {
+            if let Err(error) = self.finish(leftover, ec, false) {
+                report("edit-finish", None, error);
+            }
         }
         Ok(())
     }
@@ -306,7 +377,8 @@ impl TextService {
         ec: TfEditCookie,
         ended_by_host: bool,
     ) -> Result<()> {
-        leftover.attempts += 1;
+        leftover.attempts = leftover.attempts.saturating_add(1);
+        leftover.is_requested = false;
         let state = leftover.state.clone();
         let selection = selection(&state.context, ec);
         let is_deleted = unsafe { leftover.composition.GetRange() }

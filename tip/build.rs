@@ -145,6 +145,7 @@ fn main() {
             // 以下绑定供端到端测试中的 TSF 模拟宿主使用
             "Windows.Win32.ITextStoreACP",
             "Windows.Win32.ITextStoreACPSink",
+            "Windows.Win32.ITfContextOwnerCompositionServices",
             "Windows.Win32.ITfContextOwnerCompositionSink",
             "Windows.Win32.CoTaskMemAlloc",
             "Windows.Win32.SetMessageExtraInfo",

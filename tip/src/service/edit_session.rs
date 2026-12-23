@@ -1,13 +1,13 @@
 //! 封装提交给 TSF 的 edit session 实现；宿主可能同步执行、异步延后执行，也可能直接丢弃不执行。
 use super::*;
-use composition::Leftover;
 
 pub(super) enum Work {
     /// 异步写入队列中的编辑内容；在本次会话执行或销毁前，不会为同一上下文重复提交请求。
     Scheduled(Arc<ContextState>),
     /// 同步写入队列中的编辑内容（配合 `TF_ES_SYNC` 使用）。
     Immediate(Arc<ContextState>),
-    Finish(Leftover),
+    /// 结束并清理队列中指定的残留 composition。
+    Finish(ITfComposition),
     /// 读取并记录上下文获得焦点时的初始插入点位置，供后续检测用户是否主动移动了光标。
     RememberCaret {
         state: Arc<ContextState>,
@@ -45,12 +45,14 @@ impl Drop for HostEdit {
             .work
             .get_mut()
             .map_or_else(|p| p.into_inner().take(), Option::take);
+        // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
+        let service = unsafe { &*self.service };
         match work {
             Some(Work::Scheduled(state)) => {
                 state.edit_requested.store(false, Ordering::Release);
-                // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
-                unsafe { &*self.service }.faulted.request_maintenance();
+                service.faulted.request_maintenance();
             }
+            Some(Work::Finish(composition)) => service.finish_refused(&composition),
             Some(Work::RememberCaret { state, .. }) => {
                 state.caret_requested.store(false, Ordering::Release);
             }
@@ -83,7 +85,11 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                 Work::Scheduled(state) | Work::Immediate(state) => {
                     service.write(&state, ec, &self.owner)?;
                 }
-                Work::Finish(leftover) => service.finish(leftover, ec, false)?,
+                Work::Finish(composition) => {
+                    if let Some(leftover) = service.take_leftover(&composition)? {
+                        service.finish(leftover, ec, false)?;
+                    }
+                }
                 Work::RememberCaret { state, visit } => {
                     if state.is_same_visit(visit) && service.is_focused(&state)? {
                         // 宿主当前没有有效选区时跳过记录，待后续回调再试

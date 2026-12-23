@@ -886,3 +886,38 @@ fn a_refused_caret_move_keeps_the_committed_text() {
     desk.wait_for_text(0, "NI");
     assert!(!desk.is_composing());
 }
+
+#[test]
+fn a_refused_finish_is_requested_again() {
+    let mut desk = Desk::new();
+    desk.type_keys("ni");
+    desk.wait_for_text(0, "ni");
+    desk.store().set_editing(Editing::Refused);
+    desk.focus_at_once(1);
+    desk.pump();
+    desk.documents[0].store.set_editing(Editing::Allowed);
+    desk.wait_for("结束组字", || !desk.is_composing_in(0));
+    assert_eq!(desk.text(0), "ni");
+}
+
+/// 对应 `HostText.tla` 的 `Terminate`：收尾请求未执行前宿主提前终止 composition，仍应写入已有结果。
+#[test]
+fn a_termination_before_the_finish_writes_the_result() {
+    for editing in [Editing::Refused, Editing::Postponed] {
+        let mut desk = Desk::new();
+        desk.type_keys("ni");
+        desk.wait_for_text(0, "ni");
+        desk.store().set_editing(editing);
+        desk.type_keys(" ");
+        desk.wait_for("得到结果", || desk.has_text_to_write());
+        desk.focus_at_once(1);
+        let services: ITfContextOwnerCompositionServices =
+            desk.documents[0].context.cast().unwrap();
+        desk.documents[0].store.set_editing(Editing::Allowed);
+        unsafe { services.TerminateComposition(None) }.unwrap();
+        assert!(!desk.is_composing_in(0));
+        assert_eq!(desk.text(0), "NI");
+        desk.pump();
+        assert_eq!(desk.text(0), "NI");
+    }
+}
