@@ -1425,6 +1425,23 @@ fn text_expiring_while_a_key_is_checked_is_still_written() {
     assert_eq!(desk.server.keys(), 7);
 }
 
+/// 补发的 Enter 迟迟未回流而到期时，排在其后的正文仍须尝试写入，不能随之丢弃。
+#[test]
+fn text_behind_an_expired_key_is_still_written() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni \na ");
+    desk.wait_for("正文、Enter、正文", || desk.pending_edit().0 == 3);
+    desk.store().allow_editing_later();
+    desk.store().grant();
+    desk.dispatch_messages();
+    assert!(!system::take_sent().is_empty());
+    assert_eq!(desk.text(0), "NI");
+    std::thread::sleep(OUTPUT_TIMEOUT);
+    assert!(desk.key_down_callback(b'H'.into(), true));
+    desk.wait_for_text(0, "NIAh");
+}
+
 #[test]
 fn a_focus_change_during_another_one_wins() {
     for (reentered, returns) in [(0, false), (0, true), (1, false), (1, true)] {

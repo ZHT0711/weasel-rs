@@ -16,7 +16,7 @@ use weasel_common::input::{
     proto::{CandidatePage, ClientFrame, Layout, Policy, RendererPreedit},
 };
 use weasel_ipc_core::{
-    keyboard::{self, Edit, Keyboard, Reply, Verdict},
+    keyboard::{self, Batch, Edit, Keyboard, Reply, Tick, Verdict},
     message::{Outcome, Seq, Snapshot, ToTip, Update},
 };
 
@@ -441,21 +441,17 @@ impl Session {
 
     /// 推进状态机时间逻辑（详见 [`Keyboard::tick`]），并在检测到孤立或停滞连接时主动触发重连。
     ///
-    /// 待写内容到期且 `has_tried_writing` 为 `false` 时返回 `false`，提示调用方先尝试同步写入。
-    #[must_use = "返回 `false` 时须先尝试写入"]
-    pub fn tick(&mut self, hand: &mut Option<Key>, has_tried_writing: bool) -> bool {
+    /// 返回 [`Tick::NeedsWrite`] 时，调用方须请求宿主同步写入一次，再以其中的 [`Batch`] 重新调用。
+    pub fn tick(&mut self, hand: &mut Option<Key>, tried: Option<Batch>) -> Tick {
         let now = self.now();
-        if !has_tried_writing && self.keyboard.is_output_overdue(now) {
-            return false;
-        }
         let is_orphaned = self.link.is_open() && self.keyboard.is_orphaned(now);
         if is_orphaned || self.keyboard.is_stalled(now) {
             self.replace_link();
         }
-        self.keyboard.tick(now, hand);
+        let tick = self.keyboard.tick(now, hand, tried);
         self.renew_mode_request();
         self.send();
-        true
+        tick
     }
 
     pub fn key_down(&mut self, key: Key) -> Verdict {
@@ -513,7 +509,7 @@ impl Session {
         let Some((mode, seq)) = self.mode_request else {
             return;
         };
-        if seq.is_some_and(|seq| !self.keyboard.is_void(seq)) {
+        if seq.is_some_and(|seq| !self.keyboard.is_input_settled(seq)) {
             return;
         }
         self.mode_request = if seq.is_some() && self.mode() == Some(mode) {

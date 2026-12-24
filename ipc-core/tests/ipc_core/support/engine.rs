@@ -48,6 +48,8 @@ pub struct Probe {
     pub mode: Cell<Mode>,
     /// 引擎累计处理的输入条数。
     pub processed: Cell<usize>,
+    /// 引擎收到多余按键释放的次数。
+    pub stray_releases: Cell<usize>,
 }
 
 impl Default for Probe {
@@ -55,6 +57,7 @@ impl Default for Probe {
         Self {
             mode: Cell::new(Mode::Native),
             processed: Cell::default(),
+            stray_releases: Cell::default(),
         }
     }
 }
@@ -72,6 +75,10 @@ impl Engine for FakeEngine {
     type Mode = Mode;
     type Output = Output;
     type Composition = String;
+
+    fn is_release(action: &Action) -> bool {
+        matches!(action, Action::Key(Key::ShiftUp))
+    }
 
     fn reset(&mut self) {
         self.composition.clear();
@@ -108,6 +115,8 @@ impl Engine for FakeEngine {
                         Mode::Ascii => Mode::Native,
                     });
                     self.temporary_mode = !self.composition.is_empty();
+                } else {
+                    self.probe.stray_releases.update(|count| count + 1);
                 }
             }
             // 按住 Shift 期间引擎不消费字母键，便于验证重置后按键状态是否已清空

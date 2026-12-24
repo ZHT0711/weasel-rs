@@ -1,18 +1,23 @@
 //! 封装每次 TSF 回调前后的通用收发与收尾流程：收取 Server 消息、推进超时状态、请求宿主执行编辑及刷新定时器。
 use super::*;
 use crate::keyboard;
+use weasel_ipc_core::keyboard::Tick;
 
 impl TextService {
     /// 在按键回调之外收取已到达的 Server 消息并推进超时状态机。
     pub(super) fn receive(&self, owner: &IUnknown) -> Result<()> {
         self.lock(&self.session)?.receive(&mut None);
-        if !self.lock(&self.session)?.tick(&mut None, false) {
+        let mut tried = None;
+        loop {
+            let tick = self.lock(&self.session)?.tick(&mut None, tried);
+            let Tick::NeedsWrite(batch) = tick else {
+                return Ok(());
+            };
+            tried = Some(batch);
             if let Some(state) = self.focused_state()? {
                 self.edit_now(&state, owner)?;
             }
-            let _ = self.lock(&self.session)?.tick(&mut None, true);
         }
-        Ok(())
     }
 
     pub(super) fn after_callback(&self, owner: &IUnknown) -> Result<()> {

@@ -3,7 +3,7 @@ use super::*;
 use crate::keyboard::{self, Code, Injected, Key};
 use secure_input::{Decision, context_rejects_tip};
 use std::time::Instant;
-use weasel_ipc_core::keyboard::{Key as _, Verdict, WAIT};
+use weasel_ipc_core::keyboard::{Key as _, Tick, Verdict, WAIT};
 
 /// 记录已在 `OnTestKey*` 阶段决定拦截的按键，避免紧随其后的 `OnKey*` 回调重复送入状态机。
 #[derive(Clone, Copy)]
@@ -144,7 +144,7 @@ impl TextService {
     /// 处理非修饰键按下事件，返回 `true` 表示放行给宿主，返回 `false` 表示由 TIP 拦截。
     fn key_down(&self, visit: &Visit, key: Key, owner: &IUnknown) -> Result<bool> {
         let mut hand = Some(key);
-        let mut has_tried_writing = false;
+        let mut tried = None;
         let mut verdict = loop {
             // 处理已到达的消息和超时时，状态机也可能直接接管该按键
             self.lock(&self.session)?.receive(&mut hand);
@@ -159,14 +159,16 @@ impl TextService {
             }
             {
                 let mut session = self.lock(&self.session)?;
-                if session.tick(&mut hand, has_tried_writing) {
-                    let Some(key) = hand else {
-                        return Ok(false);
-                    };
-                    break session.key_down(key);
+                match session.tick(&mut hand, tried) {
+                    Tick::NeedsWrite(batch) => tried = Some(batch),
+                    Tick::Done => {
+                        let Some(key) = hand else {
+                            return Ok(false);
+                        };
+                        break session.key_down(key);
+                    }
                 }
             }
-            has_tried_writing = true;
             self.edit_now(&visit.state, owner)?;
             if hand.is_some() && self.admit_key(visit, false, owner)?.is_none() {
                 return Ok(true);
