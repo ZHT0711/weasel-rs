@@ -294,10 +294,15 @@ impl TextService {
         }
     }
 
+    /// 服务是否仍处于 `generation` 对应的那次激活。
+    pub(super) fn is_activation(&self, generation: u64) -> bool {
+        self.activated.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation
+    }
+
     /// 操作是否仍属于当前的激活、焦点和输入。只读取本地状态。
     pub(super) fn is_current(&self, visit: &Visit) -> Result<bool> {
-        Ok(self.activated.load(Ordering::Acquire)
-            && self.generation.load(Ordering::Acquire) == visit.generation
+        Ok(self.is_activation(visit.generation)
             && visit.is_same()
             && self.is_focused(&visit.state)?)
     }

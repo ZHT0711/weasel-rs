@@ -66,14 +66,14 @@ pub(super) enum Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Task {
+enum Task {
     /// 跟随宿主模式。
     Follow,
     Publish(Publish),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Publish {
+struct Publish {
     /// 激活时可能尚无已知的模式，此时只打开键盘。
     target: Option<Mode>,
     /// 激活时无论目标模式为何都要打开键盘。
@@ -88,10 +88,33 @@ pub(super) struct Publish {
 enum Step {
     Look,
     Ready(Write),
-    /// 正在写入，期间的 `OnChange` 可能来自 TIP 自己。
-    Writing(Write),
     /// 写入返回失败，但可能已经生效。
     Unsure(Write),
+}
+
+/// 正在对宿主执行的操作。期间宿主重入时不开始新的操作，由最外层在完成后继续。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Running(Action),
+    /// 读取或保存期间宿主又作修改，结果已过期。
+    Outdated,
+}
+
+/// [`ModeSync::finished`] 之后执行方应做的事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    Continue,
+    /// 操作失败，留待下次回调重试。
+    Stop,
+    /// 要求 Server 切换模式，然后继续。
+    Request(Mode),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Failed,
+    Done,
+    Seen(HostMode),
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +124,7 @@ pub(super) struct ModeSync {
     /// 已按宿主修改向 Server 请求、尚未完成同步的模式。
     requested: Option<Mode>,
     task: Option<Task>,
+    operation: Option<Operation>,
 }
 
 impl ModeSync {
@@ -115,11 +139,12 @@ impl ModeSync {
                 expected: None,
                 step: Step::Look,
             })),
+            operation: None,
         }
     }
 
-    pub fn task(&self) -> Option<Task> {
-        self.task
+    pub fn is_pending(&self) -> bool {
+        self.task.is_some()
     }
 
     /// 未设置 conversion 时需补写 `NATIVE`，避免宿主重开键盘后无法恢复 [`Mode::Native`]。
@@ -127,73 +152,106 @@ impl ModeSync {
         self.requested.is_some()
     }
 
-    /// 处理 `OnChange`；返回 `false` 表示当前正由 TIP 自身写入。
+    /// 处理 `OnChange`；返回 `false` 表示当前正在执行的操作会在完成后核对。
     pub fn host_changed(&mut self) -> bool {
-        if let Some(Task::Publish(publish)) = self.task
-            && matches!(publish.step, Step::Writing(_))
-        {
-            return false;
+        match self.operation {
+            // 可能来自 TIP 自己的写入，写入后会重新读取并核对
+            Some(Operation::Running(Action::Write(_))) => false,
+            Some(_) => {
+                self.operation = Some(Operation::Outdated);
+                false
+            }
+            None => {
+                self.start_following();
+                true
+            }
         }
-        self.synced = None;
-        self.task = Some(Task::Follow);
-        true
     }
 
-    /// 返回下一步操作。`settled` 为已落定的 Session 模式；`OnChange` 内传 `may_write = false` 跳过写入。
+    fn start_following(&mut self) {
+        self.synced = None;
+        self.task = Some(Task::Follow);
+    }
+
+    /// 开始下一步操作，完成后须调用 [`Self::finished`]。`settled` 为已落定的 Session 模式；`OnChange` 内传 `may_write = false` 跳过写入。
     pub fn next(&mut self, settled: Option<Mode>, may_write: bool) -> Option<Action> {
-        if self.task.is_none() {
-            let mode = settled?;
-            if self.synced == Some(mode) && self.requested.is_none_or(|wanted| wanted == mode) {
-                self.requested = None;
-                return None;
+        if self.operation.is_some() {
+            return None;
+        }
+        let action = self.plan(settled, may_write)?;
+        self.operation = Some(Operation::Running(action));
+        Some(action)
+    }
+
+    fn plan(&mut self, settled: Option<Mode>, may_write: bool) -> Option<Action> {
+        match &mut self.task {
+            None => {
+                let mode = settled?;
+                if self.synced == Some(mode) && self.requested.is_none_or(|wanted| wanted == mode) {
+                    self.requested = None;
+                    return None;
+                }
+                self.task = Some(Task::Publish(Publish {
+                    target: Some(mode),
+                    opens: false,
+                    is_saved: false,
+                    expected: None,
+                    step: Step::Look,
+                }));
             }
-            self.task = Some(Task::Publish(Publish {
-                target: Some(mode),
-                opens: false,
-                is_saved: false,
-                expected: None,
-                step: Step::Look,
-            }));
+            // 会话在上次尝试之后又切换了模式，只需写入最新的
+            Some(Task::Publish(publish)) if settled != publish.target => {
+                // 正在切换到另一模式，确认后再写入
+                settled?;
+                publish.target = settled;
+                publish.is_saved = false;
+                publish.discard_plan();
+            }
+            Some(_) => {}
         }
         let Some(Task::Publish(publish)) = &mut self.task else {
             return Some(Action::Read);
         };
-        if matches!(publish.step, Step::Writing(_)) {
+        if !may_write {
+            publish.discard_plan();
             return None;
         }
-        match (publish.step, publish.target) {
-            _ if !may_write => {
-                if let Step::Ready(_) = publish.step {
+        Some(match (publish.step, publish.target) {
+            (_, Some(mode)) if !publish.is_saved => Action::Save(mode),
+            (Step::Ready(write), _) => Action::Write(write),
+            _ => Action::Read,
+        })
+    }
+
+    /// 完成 [`Self::next`] 给出的操作。`target` 为 Server 处理完已发出的输入后的模式，无法确定时为 `None`。
+    pub fn finished(&mut self, outcome: Outcome, target: Option<Mode>) -> Next {
+        let action = match self.operation.take() {
+            Some(Operation::Running(action)) => action,
+            // 结果已过期，即使失败也应立即重新读取
+            Some(Operation::Outdated) => {
+                self.start_following();
+                return Next::Continue;
+            }
+            None => return Next::Stop,
+        };
+        if let Outcome::Seen(host) = outcome {
+            return self
+                .observed(host, target)
+                .map_or(Next::Continue, Next::Request);
+        }
+        let is_done = outcome == Outcome::Done;
+        if let Some(Task::Publish(publish)) = &mut self.task {
+            match action {
+                Action::Save(_) if is_done => publish.is_saved = true,
+                Action::Write(write) if is_done => {
+                    publish.expected = publish.expected.map(|host| host.after(write));
                     publish.step = Step::Look;
                 }
-                None
-            }
-            (_, Some(mode)) if !publish.is_saved => Some(Action::Save(mode)),
-            (Step::Ready(write), _) => {
-                publish.step = Step::Writing(write);
-                Some(Action::Write(write))
-            }
-            _ => Some(Action::Read),
-        }
-    }
-
-    pub fn saved(&mut self) {
-        if let Some(Task::Publish(publish)) = &mut self.task {
-            publish.is_saved = true;
-        }
-    }
-
-    pub fn written(&mut self, is_ok: bool) {
-        if let Some(Task::Publish(publish)) = &mut self.task
-            && let Step::Writing(write) = publish.step
-        {
-            if is_ok {
-                publish.expected = publish.expected.map(|host| host.after(write));
-                publish.step = Step::Look;
-            } else {
-                publish.step = Step::Unsure(write);
+                Action::Write(write) => publish.step = Step::Unsure(write),
+                Action::Save(_) | Action::Read => {}
             }
         }
+        if is_done { Next::Continue } else { Next::Stop }
     }
 
     /// 读到 `open` 后判断是否还需读 conversion，避免非必要读取失败。
@@ -211,8 +269,7 @@ impl ModeSync {
         }
     }
 
-    /// 消费读取结果，返回需向 Server 请求的新模式。
-    pub fn observed(&mut self, host: HostMode, session: Option<Mode>) -> Option<Mode> {
+    fn observed(&mut self, host: HostMode, target: Option<Mode>) -> Option<Mode> {
         let seeds_native = self.seeds_native();
         match &mut self.task {
             Some(Task::Publish(publish)) => {
@@ -224,7 +281,7 @@ impl ModeSync {
                     if host.open == Some(true) {
                         publish.opens = false;
                     }
-                    if let Some(write) = publish.plan(host, seeds_native) {
+                    if let Some(write) = publish.next_write(host, seeds_native) {
                         publish.expected = Some(host);
                         publish.step = Step::Ready(write);
                         return None;
@@ -242,17 +299,14 @@ impl ModeSync {
             None => return None,
         }
         self.task = None;
-        self.follow(host, session)
+        self.follow(host, target)
     }
 
-    fn follow(&mut self, host: HostMode, session: Option<Mode>) -> Option<Mode> {
+    fn follow(&mut self, host: HostMode, target: Option<Mode>) -> Option<Mode> {
         // 宿主从未设置转换模式时，关闭后又打开键盘表示恢复 `Native`
         let reopened = self.requested.map(|_| Mode::Native);
         let wanted = host.mode().or(reopened)?;
-        // Server 确认前宿主可能连续修改多次，因此还需与尚未完成的要求比较
-        if session.or(self.requested) == Some(wanted)
-            && self.requested.is_none_or(|requested| requested == wanted)
-        {
+        if target == Some(wanted) {
             return None;
         }
         self.requested = Some(wanted);
@@ -261,8 +315,15 @@ impl ModeSync {
 }
 
 impl Publish {
+    /// 放弃尚未执行的写入，之后重新读取再决定。
+    fn discard_plan(&mut self) {
+        if let Step::Ready(_) = self.step {
+            self.step = Step::Look;
+        }
+    }
+
     /// 计算下一次写入。切到英文时只清除 `NATIVE` 不关闭键盘，以保留宿主开关键盘时的恢复行为。
-    fn plan(&self, host: HostMode, seeds_native: bool) -> Option<Write> {
+    fn next_write(&self, host: HostMode, seeds_native: bool) -> Option<Write> {
         let flags = host.conversion.unwrap_or_default();
         let conversion = match self.target {
             Some(Mode::Native) => Some(flags | NATIVE),
@@ -284,39 +345,77 @@ impl Publish {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::VecDeque;
 
     #[derive(Clone, Copy, Debug)]
     enum Change {
         Open(bool),
         Native(bool),
+        /// 与输入模式无关的全角标志。宿主写入的是整个转换模式，因此同样表明了它当时的模式。
+        FullWidth(bool),
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum Fault {
-        None,
-        Fails,
-        FailsAfterWriting,
-        Interferes(Change),
+    /// 单个操作期间发生的意外，各项可以同时出现。
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Fault {
+        /// 宿主重入并作修改；读取时发生在 `OPENCLOSE` 与转换模式之间。
+        change: Option<Change>,
+        fails: bool,
+        /// 写入返回失败，但已经生效。
+        is_applied: bool,
     }
+
+    /// 与输入模式无关，不应被 TIP 改变。
+    const FULL_WIDTH: i32 = 1 << 3;
+
+    const FAILS: Fault = Fault {
+        change: None,
+        fails: true,
+        is_applied: false,
+    };
 
     #[derive(Clone, Copy, Debug)]
     enum Event {
         HostChanges(Change),
         UserSwitches(Mode),
+        ShiftPressed,
         ServerReplies,
         Callback,
     }
 
+    /// 已发往 Server、尚未处理的切换。
+    #[derive(Clone, Copy, Debug)]
+    enum Switch {
+        To(Mode),
+        Toggle,
+    }
+
+    impl Switch {
+        /// 首次连接时默认为 [`Mode::Native`]。
+        fn apply(self, mode: Option<Mode>) -> Mode {
+            match self {
+                Self::To(mode) => mode,
+                Self::Toggle => Mode::from_ascii(mode != Some(Mode::Ascii)),
+            }
+        }
+    }
+
+    /// 宿主、用户和 Server。预期结果只由它们的行为得出，不读取 [`ModeSync`] 的内部状态。
     struct World {
         sync: ModeSync,
         host: HostMode,
         saved: Option<Mode>,
         session: Option<Mode>,
-        in_flight: Option<Mode>,
+        /// Server 按顺序处理，后面的切换不取消前面的。
+        in_flight: VecDeque<Switch>,
         faults: std::vec::IntoIter<Fault>,
         /// 最后一次修改期望的目标模式。
         intent: Option<Mode>,
         is_unread: bool,
+        /// TIP 向 Server 提出过宿主的要求，且尚未同步完成。
+        has_demanded: bool,
+        /// 激活时打开键盘的要求仍然有效。
+        is_activating: bool,
     }
 
     impl World {
@@ -326,69 +425,164 @@ mod tests {
                 host,
                 saved,
                 session: saved,
-                in_flight: None,
+                in_flight: VecDeque::new(),
                 faults: faults.into_iter(),
                 intent: saved,
                 is_unread: false,
+                has_demanded: false,
+                is_activating: true,
+            }
+        }
+
+        /// 会话与宿主已经同步。
+        fn synced(mode: Mode, host: HostMode) -> Self {
+            let mut world = Self::new(Some(mode), host, Vec::new());
+            world.sync.task = None;
+            world.is_activating = false;
+            world
+        }
+
+        /// 对应 `Session::target_mode`。
+        fn target(&self) -> Option<Mode> {
+            match self.in_flight.back() {
+                Some(Switch::To(mode)) => Some(*mode),
+                Some(Switch::Toggle) => None,
+                None => self.session,
+            }
+        }
+
+        /// 对应 `Session::mode` 和 `Session::is_switching_mode`。
+        fn settled(&self) -> Option<Mode> {
+            let is_switching = self.in_flight.iter().any(|s| matches!(s, Switch::To(_)));
+            self.session.filter(|_| !is_switching)
+        }
+
+        /// Server 处理完所有切换后的模式。
+        fn outcome(&self) -> Option<Mode> {
+            let switches = self.in_flight.iter();
+            switches.fold(self.session, |mode, switch| Some(switch.apply(mode)))
+        }
+
+        /// 宿主的要求尚未读到时，无法与用户的切换比较先后，以宿主为准。
+        fn update_intent(&mut self) {
+            if self.is_unread {
+                let reopened = self.has_demanded.then_some(Mode::Native);
+                // 键盘打开而从未设置转换模式时，宿主没有要求任何模式
+                self.intent = self.host.mode().or(reopened).or(self.outcome());
+            } else {
+                self.intent = self.outcome();
             }
         }
 
         fn change(&mut self, change: Change) -> bool {
             let before = self.host;
             match change {
-                Change::Open(open) => self.host.open = Some(open),
-                Change::Native(is_native) => {
-                    let flags = self.host.conversion.unwrap_or_default() & !NATIVE;
-                    self.host.conversion = Some(flags | if is_native { NATIVE } else { 0 });
+                Change::Open(open) => {
+                    self.is_activating &= self.host.open == Some(open);
+                    self.host.open = Some(open);
+                }
+                Change::Native(is_set) => self.change_flag(NATIVE, is_set),
+                Change::FullWidth(is_set) => self.change_flag(FULL_WIDTH, is_set),
+            }
+            self.host != before
+        }
+
+        fn change_flag(&mut self, flag: i32, is_set: bool) {
+            let flags = self.host.conversion.unwrap_or_default() & !flag;
+            self.host.conversion = Some(flags | if is_set { flag } else { 0 });
+        }
+
+        /// 操作期间宿主重入并作修改；重入的回调不能开始新的操作。
+        fn interfere(&mut self, change: Option<Change>) -> bool {
+            let is_changed = change.is_some_and(|change| self.change(change));
+            if is_changed {
+                assert!(!self.sync.host_changed());
+                assert_eq!(self.sync.next(self.session, true), None);
+            }
+            is_changed
+        }
+
+        fn write(&mut self, write: Write, fault: Fault) {
+            assert!(self.settled().is_some() || self.is_activating);
+            let before = self.host;
+            match write {
+                Write::Open => {
+                    assert!(self.session == Some(Mode::Native) || self.is_activating);
+                }
+                Write::Conversion(flags) => {
+                    let before = before.conversion.unwrap_or_default();
+                    assert_eq!(flags & !NATIVE, before & !NATIVE);
+                    let is_wanted = if flags & NATIVE == 0 {
+                        self.session == Some(Mode::Ascii)
+                            && (!self.host.is_closed() || self.is_activating)
+                    } else {
+                        self.session == Some(Mode::Native)
+                            || self.host.is_closed() && self.host.conversion.is_none()
+                    };
+                    assert!(is_wanted);
                 }
             }
-            if self.host.agrees(before) {
-                return false;
+            let written = self.host.after(write);
+            if !fault.fails || fault.is_applied {
+                self.host = written;
             }
-            let reopened = self.sync.requested.map(|_| Mode::Native);
-            // 键盘打开而从未设置转换模式时，宿主没有要求任何模式
-            self.intent = self.host.mode().or(reopened).or(self.session);
-            self.is_unread = true;
-            true
+            // 模式与写入前或写入后相同时没有分歧；写入失败时无从得知它是否曾经生效，因此也无法察觉宿主改回原值
+            let agrees =
+                |host: HostMode| host.agrees(written) || fault.fails && host.agrees(before);
+            let is_activating = self.is_activating;
+            if self.interfere(fault.change) {
+                if !agrees(self.host) {
+                    self.is_unread = true;
+                    self.update_intent();
+                } else if fault.fails && self.host.open == before.open {
+                    self.is_activating = is_activating;
+                }
+            }
         }
 
         fn run(&mut self, may_write: bool) {
-            for _ in 0..32 {
-                let settled = self.session.filter(|_| self.in_flight.is_none());
+            for _ in 0..64 {
+                let settled = self.settled();
                 let Some(action) = self.sync.next(settled, may_write) else {
+                    if !self.sync.is_pending() && settled.is_some() {
+                        self.has_demanded = false;
+                    }
                     return;
                 };
-                let fault = self.faults.next().unwrap_or(Fault::None);
-                let fails = matches!(fault, Fault::Fails | Fault::FailsAfterWriting);
+                let fault = self.faults.next().unwrap_or_default();
+                let mut outcome = Outcome::Done;
                 match action {
-                    Action::Save(_) | Action::Read if fails => return,
-                    Action::Save(mode) => {
-                        self.saved = Some(mode);
-                        self.sync.saved();
-                    }
-                    Action::Read => {
-                        let mut seen = self.host;
-                        if !self.sync.needs_conversion(seen.open) {
-                            seen.conversion = None;
+                    Action::Write(write) => self.write(write, fault),
+                    Action::Save(_) | Action::Read => {
+                        let open = self.host.open;
+                        let is_changed = self.interfere(fault.change);
+                        if is_changed {
+                            self.is_unread = true;
+                            self.update_intent();
                         }
-                        self.is_unread = false;
-                        if let Some(wanted) = self.sync.observed(seen, self.session) {
-                            self.in_flight = Some(wanted);
-                        }
-                    }
-                    Action::Write(write) => {
-                        if !matches!(fault, Fault::Fails) {
-                            self.host = self.host.after(write);
-                        }
-                        if let Fault::Interferes(change) = fault
-                            && self.change(change)
+                        if let Action::Save(mode) = action
+                            && !fault.fails
                         {
-                            assert!(!self.sync.host_changed());
+                            self.saved = Some(mode);
                         }
-                        self.sync.written(!fails);
-                        if fails {
-                            return;
+                        if action == Action::Read {
+                            let conversion = self.host.conversion;
+                            let conversion =
+                                conversion.filter(|_| self.sync.needs_conversion(open));
+                            outcome = Outcome::Seen(HostMode { open, conversion });
+                            self.is_unread &= is_changed || fault.fails;
                         }
+                    }
+                }
+                if fault.fails {
+                    outcome = Outcome::Failed;
+                }
+                match self.sync.finished(outcome, self.target()) {
+                    Next::Continue => {}
+                    Next::Stop => return,
+                    Next::Request(wanted) => {
+                        self.in_flight.push_back(Switch::To(wanted));
+                        self.has_demanded = true;
                     }
                 }
             }
@@ -399,30 +593,37 @@ mod tests {
             match event {
                 Event::HostChanges(change) => {
                     if self.change(change) {
+                        self.is_unread = true;
+                        self.update_intent();
                         assert!(self.sync.host_changed());
                         self.run(false);
                     }
                 }
-                // 宿主的修改因读取失败而未知时，无法与用户随后的切换比较先后，以宿主为准
-                Event::UserSwitches(mode) if !self.is_unread && self.session.is_some() => {
-                    self.session = Some(mode);
-                    self.in_flight = None;
-                    self.intent = Some(mode);
+                Event::UserSwitches(mode) => {
+                    self.in_flight.push_back(Switch::To(mode));
+                    self.update_intent();
+                    self.run(true);
+                }
+                Event::ShiftPressed => {
+                    self.in_flight.push_back(Switch::Toggle);
+                    self.update_intent();
                     self.run(true);
                 }
                 Event::ServerReplies => {
-                    let replied = self.in_flight.take().or(self.session);
-                    self.session = replied.or(Some(Mode::Native));
+                    let mode = self.session.or(Some(Mode::Native));
+                    let switch = self.in_flight.pop_front();
+                    self.session = switch.map(|switch| switch.apply(mode)).or(mode);
                     self.intent = self.intent.or(self.session);
                     self.run(true);
                 }
-                Event::UserSwitches(_) | Event::Callback => self.run(true),
+                Event::Callback => self.run(true),
             }
         }
 
         fn settle(&mut self) {
             self.faults = Vec::new().into_iter();
-            for _ in 0..4 {
+            // 同步期间最多再发出数次切换
+            for _ in 0..self.in_flight.len() + 4 {
                 self.handle(Event::ServerReplies);
             }
         }
@@ -432,16 +633,19 @@ mod tests {
         prop_oneof![
             any::<bool>().prop_map(Change::Open),
             any::<bool>().prop_map(Change::Native),
+            any::<bool>().prop_map(Change::FullWidth),
         ]
     }
 
     fn fault() -> impl Strategy<Value = Fault> {
-        prop_oneof![
-            3 => Just(Fault::None),
-            2 => Just(Fault::Fails),
-            1 => Just(Fault::FailsAfterWriting),
-            2 => change().prop_map(Fault::Interferes),
-        ]
+        let change = prop::option::weighted(0.3, change());
+        (change, prop::bool::weighted(0.3), any::<bool>()).prop_map(
+            |(change, fails, is_applied)| Fault {
+                change,
+                fails,
+                is_applied,
+            },
+        )
     }
 
     fn event() -> impl Strategy<Value = Event> {
@@ -449,6 +653,7 @@ mod tests {
             change().prop_map(Event::HostChanges),
             mode().prop_map(Event::UserSwitches),
             Just(Event::ServerReplies),
+            Just(Event::ShiftPressed),
             Just(Event::Callback),
         ]
     }
@@ -458,8 +663,7 @@ mod tests {
     }
 
     fn host() -> impl Strategy<Value = HostMode> {
-        // 1 << 3 为全角标志，与输入模式无关，不应改变
-        let flags = prop_oneof![Just(0), Just(NATIVE), Just(NATIVE | 1 << 3)];
+        let flags = prop::sample::select(vec![0, NATIVE, FULL_WIDTH, NATIVE | FULL_WIDTH]);
         (any::<Option<bool>>(), prop::option::of(flags))
             .prop_map(|(open, conversion)| HostMode { open, conversion })
     }
@@ -481,34 +685,80 @@ mod tests {
             prop_assert_eq!(world.session, world.intent);
             prop_assert_eq!(world.host.mode(), world.session);
             prop_assert_eq!(world.saved, world.session);
-            prop_assert_eq!(world.sync.task(), None);
+            prop_assert!(!world.sync.is_pending());
         }
     }
+
+    const CLOSED: HostMode = HostMode {
+        open: Some(false),
+        conversion: Some(NATIVE),
+    };
 
     /// 写入 `NATIVE` 后读回失败，之后两种情形都读到 `OPEN = 0`、`NATIVE = 1`，但只有前者应打开键盘。
     #[test]
     fn a_closed_keyboard_is_opened_only_if_it_was_closed_before_the_write() {
         for (was_open, closes) in [(false, false), (true, true)] {
-            let fault = if closes {
-                Fault::Interferes(Change::Open(false))
-            } else {
-                Fault::None
+            let write = Fault {
+                change: closes.then_some(Change::Open(false)),
+                ..Fault::default()
             };
             let host = HostMode {
                 open: Some(was_open),
                 conversion: Some(0),
             };
-            let mut world = World::new(Some(Mode::Ascii), host, Vec::new());
-            world.sync.task = None;
+            let mut world = World::synced(Mode::Ascii, host);
             // 依次为保存、读取、写入和读回
-            world.faults = vec![Fault::None, Fault::None, fault, Fault::Fails].into_iter();
+            world.faults = vec![Fault::default(), Fault::default(), write, FAILS].into_iter();
             world.handle(Event::UserSwitches(Mode::Native));
-            assert_eq!(world.host.open, Some(false));
-            assert_eq!(world.host.is_native(), Some(true));
+            world.handle(Event::ServerReplies);
+            assert_eq!(world.host, CLOSED);
             world.settle();
             assert_eq!(world.host.open, Some(!closes));
             assert_eq!(world.session, Some(Mode::from_ascii(closes)));
         }
+    }
+
+    #[test]
+    fn a_switch_undone_before_it_is_written_leaves_the_keyboard_closed() {
+        let mut world = World::synced(Mode::Ascii, CLOSED);
+        world.faults = vec![FAILS].into_iter();
+        world.handle(Event::UserSwitches(Mode::Native));
+        world.handle(Event::ServerReplies);
+        world.handle(Event::UserSwitches(Mode::Ascii));
+        world.settle();
+        assert_eq!(world.host, CLOSED);
+        assert_eq!(world.session, Some(Mode::Ascii));
+    }
+
+    #[test]
+    fn a_switch_awaiting_the_server_does_not_reopen_the_keyboard() {
+        let open = HostMode {
+            open: Some(true),
+            ..CLOSED
+        };
+        let mut world = World::synced(Mode::Native, open);
+        world.sync.synced = Some(Mode::Native);
+        world.handle(Event::HostChanges(Change::Open(false)));
+        world.handle(Event::UserSwitches(Mode::Ascii));
+        assert_eq!(world.host, CLOSED);
+        world.settle();
+        assert_eq!(world.host, CLOSED);
+        assert_eq!(world.session, Some(Mode::Ascii));
+    }
+
+    #[test]
+    fn a_keyboard_closed_again_while_it_is_read_stays_closed() {
+        let closes = Fault {
+            change: Some(Change::Open(false)),
+            ..Fault::default()
+        };
+        let mut world = World::synced(Mode::Ascii, CLOSED);
+        world.faults = vec![closes, FAILS].into_iter();
+        world.handle(Event::HostChanges(Change::Open(true)));
+        assert!(world.in_flight.is_empty());
+        world.settle();
+        assert_eq!(world.host, CLOSED);
+        assert_eq!(world.session, Some(Mode::Ascii));
     }
 
     #[test]
@@ -517,7 +767,7 @@ mod tests {
             let mut world = World::new(None, HostMode::default(), Vec::new());
             world.run(true);
             world.handle(Event::HostChanges(Change::Open(false)));
-            world.faults = vec![Fault::Fails; failures].into_iter();
+            world.faults = vec![FAILS; failures].into_iter();
             for _ in 0..8 {
                 world.handle(Event::ServerReplies);
             }

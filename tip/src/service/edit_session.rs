@@ -111,10 +111,18 @@ impl HostEdit {
 
 impl Drop for HostEdit {
     fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+impl HostEdit {
+    /// 放弃尚未执行的工作并清除排队标记。宿主拒绝请求后仍可能持有 edit session，不能只等析构。
+    pub fn withdraw(&self) {
         let work = self
             .work
-            .get_mut()
-            .map_or_else(|p| p.into_inner().take(), Option::take);
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
         let service = unsafe { &*self.service };
         match work {
@@ -153,29 +161,20 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                     None
                 }
             };
-            match &work {
+            match work {
                 Work::Scheduled(visit) => {
-                    visit.state.edit_requested.store(false, Ordering::Release)
+                    visit.state.edit_requested.store(false, Ordering::Release);
+                    service.write(&visit, ec, &self.owner)?;
+                }
+                Work::Immediate(visit) => service.write(&visit, ec, &self.owner)?,
+                // 即使 TIP 已停用或重新激活，仍需完成残留 composition 的收尾，否则它会一直卡在宿主中
+                Work::Finish(composition) => {
+                    if let Some(leftover) = service.take_leftover(&composition)? {
+                        service.finish(leftover, ec, false, None)?;
+                    }
                 }
                 Work::RememberCaret(visit) => {
                     visit.state.caret_requested.store(false, Ordering::Release);
-                }
-                _ => {}
-            }
-            // 即使 TIP 已停用或重新激活，仍需完成残留 composition 的收尾，否则它会一直卡在宿主中
-            if let Work::Finish(composition) = &work {
-                if let Some(leftover) = service.take_leftover(composition)? {
-                    service.finish(leftover, ec, false)?;
-                }
-                service.wake();
-                return Ok(());
-            }
-            match work {
-                Work::Scheduled(visit) | Work::Immediate(visit) => {
-                    service.write(&visit, ec, &self.owner)?;
-                }
-                Work::Finish(_) => {}
-                Work::RememberCaret(visit) => {
                     if service.is_current(&visit)? {
                         // 宿主当前没有有效选区时跳过记录，待后续回调再试
                         let _ = service.remember_caret(&visit.state, ec);

@@ -6,10 +6,15 @@ use weasel_ipc_core::keyboard::Tick;
 impl TextService {
     /// 在按键回调之外收取已到达的 Server 消息并推进超时状态机。
     pub(super) fn receive(&self, owner: &IUnknown) -> Result<()> {
-        self.lock(&self.session)?.receive(&mut None);
+        self.lock(&self.session)?.receive();
         let mut tried = None;
         loop {
-            let tick = self.lock(&self.session)?.tick(&mut None, tried);
+            let tick = {
+                let mut session = self.lock(&self.session)?;
+                let tick = session.tick(false, tried);
+                session.send();
+                tick
+            };
             let Tick::NeedsWrite(batch) = tick else {
                 return Ok(());
             };

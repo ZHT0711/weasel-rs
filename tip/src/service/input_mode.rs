@@ -8,7 +8,7 @@ use crate::bindings::{
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
     GUID_WEASEL_INPUT_MODE, ITfCompartment, ITfCompartmentMgr, VariantClear,
 };
-use mode_sync::{Action, HostMode, ModeSync, Write};
+use mode_sync::{Action, HostMode, ModeSync, Next, Outcome, Write};
 use weasel_common::input::Mode;
 
 const MODE_COMPARTMENTS: [GUID; 2] = [
@@ -73,7 +73,7 @@ impl Compartments<'_> {
         Ok(number)
     }
 
-    fn write(&self, guid: &GUID, number: i32) -> Result<()> {
+    fn write(&self, guid: &GUID, number: i32) -> Result<Outcome> {
         let value = VARIANT {
             Anonymous: VARIANT_0 {
                 Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
@@ -87,10 +87,11 @@ impl Compartments<'_> {
         };
         let (compartment, tid) = self.get(guid)?;
         unsafe { compartment.SetValue(tid, &value).ok()? };
-        self.check()
+        self.check()?;
+        Ok(Outcome::Done)
     }
 
-    fn read_host(&self) -> Result<HostMode> {
+    fn read_host(&self) -> Result<Outcome> {
         let open = self
             .read(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?
             .map(|open| open != 0);
@@ -103,7 +104,7 @@ impl Compartments<'_> {
         } else {
             None
         };
-        Ok(HostMode { open, conversion })
+        Ok(Outcome::Seen(HostMode { open, conversion }))
     }
 }
 
@@ -172,7 +173,7 @@ impl TextService {
             return Ok(());
         }
         self.sync_mode(false)?;
-        if self.lock(&self.mode_sync)?.task().is_some() {
+        if self.lock(&self.mode_sync)?.is_pending() {
             self.wake();
         }
         Ok(())
@@ -186,58 +187,41 @@ impl TextService {
         for _ in 0..MAX_SYNC_STEPS {
             let settled = {
                 let session = self.lock(&self.session)?;
-                // 旧回复也会更新会话模式，宿主的最新请求完成前不能据此写回 compartment
+                // 切换完成前会话仍是旧模式，不能据此写回 compartment
                 session.mode().filter(|_| !session.is_switching_mode())
             };
-            let (action, task) = {
-                let mut sync = self.lock(&self.mode_sync)?;
-                let Some(action) = sync.next(settled, may_write) else {
-                    return Ok(());
-                };
-                (action, sync.task())
+            let Some(action) = self.lock(&self.mode_sync)?.next(settled, may_write) else {
+                return Ok(());
             };
             let result = match action {
-                Action::Save(mode) => compartments
-                    .write(&GUID_WEASEL_INPUT_MODE, mode.is_ascii().into())
-                    .map(|()| None),
-                Action::Read => compartments.read_host().map(Some),
-                Action::Write(Write::Open) => compartments
-                    .write(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1)
-                    .map(|()| None),
-                Action::Write(Write::Conversion(flags)) => compartments
-                    .write(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, flags)
-                    .map(|()| None),
+                Action::Save(mode) => {
+                    compartments.write(&GUID_WEASEL_INPUT_MODE, mode.is_ascii().into())
+                }
+                Action::Write(Write::Open) => {
+                    compartments.write(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1)
+                }
+                Action::Write(Write::Conversion(flags)) => {
+                    compartments.write(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, flags)
+                }
+                Action::Read => compartments.read_host(),
             };
+            // 停用时 `ModeSync` 已重置，不能再把结果交给它
             if compartments.check().is_err() {
                 return Ok(());
             }
-            let session = self.lock(&self.session)?.mode();
-            let wanted = {
-                let mut sync = self.lock(&self.mode_sync)?;
-                // 操作期间宿主重入并开始了新的同步，这次的结果已过期
-                if sync.task() != task {
-                    continue;
-                }
-                match (action, &result) {
-                    (Action::Write(_), _) => {
-                        sync.written(result.is_ok());
-                        None
-                    }
-                    (Action::Save(_), Ok(_)) => {
-                        sync.saved();
-                        None
-                    }
-                    (_, Ok(Some(host))) => sync.observed(*host, session),
-                    _ => None,
-                }
-            };
+            let target = self.lock(&self.session)?.target_mode();
+            let outcome = *result.as_ref().unwrap_or(&Outcome::Failed);
+            let next = self.lock(&self.mode_sync)?.finished(outcome, target);
             if let Err(error) = result {
                 report("input-mode-sync", error);
-                return Ok(());
             }
-            if let Some(wanted) = wanted {
-                self.lock(&self.session)?.request_mode(wanted);
-                self.wake();
+            match next {
+                Next::Continue => {}
+                Next::Stop => return Ok(()),
+                Next::Request(mode) => {
+                    self.lock(&self.session)?.set_mode(mode);
+                    self.wake();
+                }
             }
         }
         Ok(())

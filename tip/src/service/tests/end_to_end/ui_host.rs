@@ -69,7 +69,7 @@ impl UiHost {
         }
     }
 
-    fn list(&self) -> Option<ITfCandidateListUIElement> {
+    pub fn list(&self) -> Option<ITfCandidateListUIElement> {
         let element = unsafe { self.manager.GetUIElement(self.sink.element.get()?) };
         Some(element.unwrap().cast().unwrap())
     }

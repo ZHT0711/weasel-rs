@@ -87,6 +87,7 @@ impl TextService {
         terminated: &ITfComposition,
         ec: TfEditCookie,
     ) -> Result<()> {
+        let mut left = None;
         if let Some(state) = self.focused_state()? {
             let visit = self.visit(&state);
             let current = self.lock(&state.composition)?.clone();
@@ -99,10 +100,12 @@ impl TextService {
                     .is_some_and(|active| active.as_raw() == current.as_raw())
             {
                 self.leave(&visit, Uncommitted::Terminated)?;
+                // 待提交的结果随后才写入，届时须确认输入框仍允许 Rime
+                left = Some(self.visit(&state));
             }
         }
         match self.take_leftover(terminated)? {
-            Some(leftover) => self.finish(leftover, ec, true),
+            Some(leftover) => self.finish(leftover, ec, true, left.as_ref()),
             None => Ok(()),
         }
     }

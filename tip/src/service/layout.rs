@@ -320,7 +320,11 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             // GetScreenExt 的小矩形可能先于文本点移动。
             // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
             // 避免候选框闪烁或者消失。
-            let is_point = !clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom;
+            // 全零矩形表示文本不可见，不是位于原点的文本点（见 `TsfLayout!Bounds`）
+            let is_point = !clipped.as_bool()
+                && rect != RECT::default()
+                && rect.left == rect.right
+                && rect.top == rect.bottom;
             let mut document_valid = false;
             let point_document = if is_point {
                 let document = unsafe { view.GetScreenExt() };

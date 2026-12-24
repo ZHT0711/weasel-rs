@@ -743,7 +743,6 @@ mod tests {
 
 impl TextService {
     /// 同步语言栏展示状态；展示或刷新失败只记日志，不影响宿主文本输入。
-    ///
     pub(super) fn refresh_language_bar(&self) -> Result<()> {
         let bar = self.lock(&self.registration)?.language_bar.clone();
         let Some(bar) = bar else {
@@ -752,14 +751,23 @@ impl TextService {
         if self.faulted.load(Ordering::Acquire) {
             return bar.suspend();
         }
+        let focus = self.focus_serial();
         let state = self.focused_state()?;
-        let (mode, unavailable) = {
-            let session = self.lock(&self.session)?;
-            (session.mode(), session.is_unavailable())
-        };
         let bypass_rime = match &state {
             Some(state) => self.should_bypass_secure_field(state),
             None => Ok(false),
+        };
+        let can_override = state
+            .as_ref()
+            .is_some_and(|state| self.can_override_secure_field(state));
+        // 以上查询期间宿主可能切换焦点，不能再将语言栏指向原来的输入框
+        if self.focus_serial() != focus {
+            self.wake();
+            return Ok(());
+        }
+        let (mode, unavailable) = {
+            let session = self.lock(&self.session)?;
+            (session.mode(), session.is_unavailable())
         };
         // 语言栏刷新失败只记录诊断日志，不应影响正常输入
         if let Err(error) = bypass_rime.and_then(|bypass_rime| {
@@ -769,9 +777,7 @@ impl TextService {
                 unavailable,
                 false,
                 bypass_rime,
-                state
-                    .as_ref()
-                    .is_some_and(|state| self.can_override_secure_field(state)),
+                can_override,
             )
         }) {
             crate::rpc_diagnostics::report("language-bar", None, error);

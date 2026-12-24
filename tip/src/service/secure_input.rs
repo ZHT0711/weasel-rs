@@ -407,9 +407,14 @@ impl TextService {
     }
 
     /// 仅根据当前本地状态判断 `visit` 能否交给 Rime（不可跨宿主调用缓存结果）。
-    pub(super) fn decide(&self, visit: &Visit) -> Result<Decision> {
+    ///
+    /// `is_rejected` 为刚由 [`context_rejects_tip`] 查得的结果。
+    pub(super) fn decide(&self, visit: &Visit, is_rejected: bool) -> Result<Decision> {
         if !self.is_current(visit)? {
             return Ok(Decision::Obsolete);
+        }
+        if is_rejected {
+            return Ok(Decision::Bypass);
         }
         let state = &visit.state;
         if !self.allows_secure_fields()? {
@@ -428,14 +433,16 @@ impl TextService {
         })
     }
 
-    /// 同 [`Self::decide`]，探测结果过期时先用 `ec` 重新读取。
+    /// 同 [`Self::decide`]，探测结果过期时先用 `ec` 重新读取，再检查宿主是否禁用输入法。
     ///
     /// 宿主延后批准 edit session 时，即使 TSF context 和光标未变，输入框也可能已变成密码框。
     pub(super) fn decide_writing(&self, visit: &Visit, ec: TfEditCookie) -> Result<Decision> {
         if visit.state.is_secure_field_stale() && self.is_current(visit)? {
             self.read_secure_field(&visit.state, ec);
         }
-        self.decide(visit)
+        // 探测期间宿主可能禁用输入法，因此最后查询；若此时输入框类型又改变，则按尚未确认处理
+        let is_rejected = context_rejects_tip(&visit.state.context);
+        self.decide(visit, is_rejected)
     }
 
     /// 不把按键交给 Rime 时，放弃当前输入中未完成的内容，否则之后会写进密码框。

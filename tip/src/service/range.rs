@@ -55,18 +55,32 @@ pub(super) fn set_range_text(range: &ITfRange, ec: TfEditCookie, text: &str) -> 
 }
 
 /// 将当前插入点定位到距离 `range` 起点偏移 `cursor` 个 UTF-16 code unit 的位置。
+///
+/// 宿主截短文字或遇到 region 边界导致无法到达 `cursor` 时，将插入点停在 `range` 末尾，避免越过 composition。
 pub(super) fn set_selection(
     context: &ITfContext,
     ec: TfEditCookie,
     range: &ITfRange,
     cursor: usize,
 ) -> Result<()> {
-    let caret = unsafe { range.Clone()? };
+    let mut caret = unsafe { range.Clone()? };
     unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.ok()?;
     let cursor = i32::try_from(cursor).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
     let mut moved = 0;
-    unsafe { caret.ShiftStart(ec, cursor, &mut moved, ptr::null()) }.ok()?;
-    unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.ok()?;
+    let mut halt = bindings::TF_HALTCOND {
+        pHaltRange: std::mem::ManuallyDrop::new(Some(range.clone())),
+        aHaltPos: TF_ANCHOR_END,
+        dwFlags: 0,
+    };
+    let shifted = unsafe { caret.ShiftStart(ec, cursor, &mut moved, &halt) };
+    unsafe { std::mem::ManuallyDrop::drop(&mut halt.pHaltRange) };
+    shifted.ok()?;
+    if moved == cursor {
+        unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.ok()?;
+    } else {
+        caret = unsafe { range.Clone()? };
+        collapse_end(&caret, ec)?;
+    }
     let style = TF_SELECTIONSTYLE {
         ase: TF_AE_NONE,
         fInterimChar: BOOL(0),
