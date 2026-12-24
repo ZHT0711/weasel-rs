@@ -40,17 +40,11 @@ impl UpdateWindow {
     /// 将系统表情面板快捷键排入窗口队列。
     ///
     /// 调用方应在 `EndComposition` 成功后调用，使编辑会话释放写锁后才向 Shell 注入输入。
-    /// 投递失败只写入标准错误，不会跨越窗口过程或 COM 边界传播错误。
+    /// 投递失败只记录诊断，不会跨越窗口过程或 COM 边界传播错误。
     pub fn open_emoji_after_edit(&self) {
         if !unsafe { PostMessageW(Some(self.hwnd), EMOJI_MESSAGE, WPARAM(0), LPARAM(0)) }.as_bool()
         {
-            let _ = std::io::Write::write_fmt(
-                &mut std::io::stderr(),
-                format_args!(
-                    "weasel-tip: could not queue emoji panel: {}",
-                    std::io::Error::last_os_error()
-                ),
-            );
+            crate::rpc_diagnostics::report("emoji-panel", None, std::io::Error::last_os_error());
         }
     }
 
