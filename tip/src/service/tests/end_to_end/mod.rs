@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use weasel_ipc_core::keyboard::{GIVE_UP, INSPECT_INTERVAL, WAIT};
+use weasel_ipc_core::keyboard::{GIVE_UP, INSPECT_INTERVAL, OUTPUT_TIMEOUT, WAIT};
 
 use weasel_common::{comrt::ComApartment, input::Mode};
-use windows_core::{ComObject, GUID, IUnknown, Interface};
+use windows_core::{ComObject, GUID, IUnknown, Interface, implement};
 
 use self::{
     host::{Editing, FailingRead, TextStore},
@@ -27,7 +27,12 @@ use self::{
 use crate::{
     bindings::*,
     keyboard::system::{self, Sent},
-    service::{TextService, context::MAX_CONTEXTS},
+    service::{
+        TextService,
+        context::MAX_CONTEXTS,
+        edit_session::{Permit, Purpose},
+        tests::trace,
+    },
     session::test_pipe,
 };
 
@@ -104,6 +109,7 @@ impl Desk {
     /// 激活 TIP，但不等待其连接到 Server。
     fn activate(server: Server) -> Self {
         super::trace::take_violation();
+        trace::ON_COMPARTMENT_READ.take();
         let apartment = ComApartment::initialize_sta().unwrap();
         test_pipe::set(server.pipe_name.clone());
 
@@ -163,6 +169,11 @@ impl Desk {
 
     fn text(&self, document: usize) -> String {
         self.documents[document].store.text()
+    }
+
+    fn tip(&self) -> TfClientId {
+        let clients: ITfClientId = self.thread_mgr.cast().unwrap();
+        unsafe { clients.GetClientId(&CLSID_TIP) }.unwrap()
     }
 
     fn compartment(&self, guid: &GUID) -> ITfCompartment {
@@ -553,12 +564,42 @@ fn popping_a_focused_context_restores_only_the_remaining_context() {
 }
 
 #[test]
+fn losing_the_thread_focus_while_a_context_is_popped_wins() {
+    let desk = Desk::new();
+    let manager = desk.documents[0].manager.clone();
+    let top = push_context(manager.clone(), desk.client);
+    let host = UiHost::attach(&desk.thread_mgr);
+    let state = desk.service.focused_state().unwrap().unwrap();
+    assert_eq!(state.context, top.context);
+    let key = WPARAM(b'N'.into());
+    assert!(
+        unsafe { desk.keys.OnTestKeyDown(&top.context, key, LPARAM(0)) }
+            .unwrap()
+            .as_bool()
+    );
+    desk.wait_for("候选", || host.candidates() == ["N"]);
+    let is_lost = Rc::new(Cell::new(false));
+    host.on_next_end({
+        let events: ITfThreadFocusSink = desk.service.to_interface();
+        let is_lost = is_lost.clone();
+        move || {
+            unsafe { events.OnKillThreadFocus() }.unwrap();
+            is_lost.set(true);
+        }
+    });
+    unsafe { manager.Pop(0) }.unwrap();
+    assert!(is_lost.get());
+    assert!(desk.service.focused_state().unwrap().is_none());
+    assert!(!desk.service.session.try_lock().unwrap().is_focused());
+}
+
+#[test]
 fn switching_across_many_documents_keeps_accepting_keys() {
     let mut desk = Desk::new();
     for _ in 0..MAX_CONTEXTS {
         desk.documents.push(document(&desk.thread_mgr, desk.client));
         desk.focus(desk.documents.len() - 1);
-        for mode in [Mode::Ascii, Mode::Chinese] {
+        for mode in [Mode::Ascii, Mode::Native] {
             desk.press(VK_SHIFT as u16);
             desk.wait_for("Shift 切换模式", || {
                 desk.service.session.try_lock().unwrap().mode() == Some(mode)
@@ -840,6 +881,76 @@ fn a_password_scope_set_without_moving_the_caret_is_noticed_by_the_next_key() {
     desk.wait_for("结束组字", || !desk.is_composing());
     assert_eq!(desk.text(0), "ni");
     assert_eq!(desk.server.keys(), 4);
+}
+
+#[test]
+fn a_changed_scope_that_cannot_be_read_keeps_keys_with_the_host() {
+    let desk = Desk::new();
+    desk.store().set_private(true);
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    desk.wait_for("处理完按键", || {
+        desk.server.keys() == 2 && desk.service.session.try_lock().unwrap().is_settled()
+    });
+    let state = desk.service.focused_state().unwrap().unwrap();
+    assert!(state.secure_field_known.load(Ordering::Acquire));
+    desk.store().turn_into_password();
+    desk.store().set_failing_read(Some(FailingRead::Attributes));
+    for _ in 0..2 {
+        assert!(!desk.key_down_callback(b'X'.into(), true));
+        desk.pump();
+    }
+    assert_eq!(desk.server.keys(), 2);
+}
+
+#[test]
+fn a_field_turning_into_a_password_field_while_a_key_is_checked_keeps_the_key() {
+    let desk = Desk::new();
+    desk.store().set_private(true);
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    desk.wait_for("处理完按键", || {
+        desk.server.keys() == 2 && desk.service.session.try_lock().unwrap().is_settled()
+    });
+    let state = desk.service.focused_state().unwrap().unwrap();
+    assert!(!state.is_secure_field_stale());
+    let is_changed = Rc::new(Cell::new(false));
+    on_compartment_read({
+        let store = desk.documents[0].store.clone();
+        let is_changed = is_changed.clone();
+        move |guid| {
+            if *guid == GUID_COMPARTMENT_KEYBOARD_DISABLED && !is_changed.replace(true) {
+                store.turn_into_password();
+            }
+            Ok(())
+        }
+    });
+    assert!(!desk.key_down_callback(b'I'.into(), true));
+    assert!(is_changed.get());
+    desk.pump();
+    assert_eq!(desk.server.keys(), 2);
+}
+
+#[test]
+fn allowing_rime_in_a_password_field_does_not_extend_to_the_next_one() {
+    let desk = Desk::new();
+    desk.store().turn_into_password();
+    let state = desk.service.focused_state().unwrap().unwrap();
+    desk.wait_for("识别密码框", || {
+        desk.service.should_bypass_secure_field(&state).unwrap()
+    });
+    desk.pump();
+    state.secure_user_override.store(true, Ordering::Release);
+    desk.type_keys("ni ");
+    desk.wait_for_text(0, "NI");
+    desk.type_keys("n");
+    desk.wait_for_text(0, "NIn");
+    assert!(state.secure_user_override.load(Ordering::Acquire));
+    let keys = desk.server.keys();
+    desk.store().turn_into_password();
+    assert!(!desk.key_down_callback(b'I'.into(), true));
+    desk.pump();
+    assert_eq!(desk.server.keys(), keys);
 }
 
 /// 对应尚未建立 composition、preedit 仍在等待写入的时刻：已有结果也不能再写进密码框。
@@ -1160,11 +1271,17 @@ fn missing_client_id_releases_the_pending_request() {
     let desk = Desk::new();
     let state = desk.service.focused_state().unwrap().unwrap();
     state.caret.try_lock().unwrap().take();
-    let id = desk.service.keystroke_client_id.try_lock().unwrap().take();
+    let id = desk
+        .service
+        .registration
+        .try_lock()
+        .unwrap()
+        .client_id
+        .take();
     desk.service
         .request_caret(&state, &desk.service.to_interface())
         .unwrap();
-    *desk.service.keystroke_client_id.try_lock().unwrap() = id;
+    desk.service.registration.try_lock().unwrap().client_id = id;
     assert!(!state.caret_requested.load(Ordering::Acquire));
 }
 
@@ -1254,6 +1371,143 @@ fn switching_focus_during_commit_cancels_the_following_preedit() {
 }
 
 #[test]
+fn a_field_turning_into_a_password_field_after_a_commit_cancels_the_following_preedit() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("a b");
+    desk.wait_for("提交和下一段组字同时就绪", || {
+        desk.store().write_pending()
+            && desk
+                .service
+                .session
+                .try_lock()
+                .is_ok_and(|s| s.candidates().is_some_and(|page| page.candidates == ["B"]))
+    });
+    let state = desk.service.focused_state().unwrap().unwrap();
+    let starts = Rc::new(Cell::new(0));
+    *desk.store().on_start.borrow_mut() = Some(Box::new({
+        let store = desk.documents[0].store.clone();
+        let starts = starts.clone();
+        move || {
+            starts.set(starts.get() + 1);
+            if starts.get() == 2 {
+                store.set_password(true);
+                state.secure_field_changed();
+            }
+        }
+    }));
+    desk.store().allow_editing_later();
+    desk.store().grant();
+    assert_eq!(starts.get(), 2);
+    desk.wait_for("结束组字", || !desk.is_composing());
+    assert_eq!(desk.text(0), "A");
+    assert!(!desk.has_text_to_write());
+    desk.store().on_start.take();
+}
+
+#[test]
+fn text_expiring_while_a_key_is_checked_is_still_written() {
+    let desk = Desk::new();
+    desk.store().set_editing(Editing::Postponed);
+    desk.type_keys("ni ");
+    desk.wait_for("得到结果", || desk.queued() && desk.server.keys() == 6);
+    std::thread::sleep(OUTPUT_TIMEOUT.saturating_sub(Duration::from_millis(200)));
+    on_compartment_read(|guid| {
+        if *guid == GUID_COMPARTMENT_KEYBOARD_DISABLED {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(())
+    });
+    desk.store().allow_editing_later();
+    assert!(desk.key_down_callback(b'H'.into(), true));
+    trace::ON_COMPARTMENT_READ.take();
+    desk.wait_for_text(0, "NIh");
+    assert_eq!(desk.server.keys(), 7);
+}
+
+#[test]
+fn a_focus_change_during_another_one_wins() {
+    for (reentered, returns) in [(0, false), (0, true), (1, false), (1, true)] {
+        let mut desk = Desk::new();
+        desk.store().set_editing(Editing::Postponed);
+        desk.type_keys("n");
+        desk.wait_for("得到结果", || desk.has_text_to_write());
+        desk.store().allow_editing_later();
+        let is_reentered = Rc::new(Cell::new(false));
+        desk.documents[reentered].store.on_next_read({
+            let events: ITfThreadMgrEventSink = desk.service.to_interface();
+            let is_reentered = is_reentered.clone();
+            let first = returns.then(|| desk.documents[0].manager.clone());
+            move || {
+                unsafe { events.OnSetFocus(first.as_ref(), None) }.unwrap();
+                is_reentered.set(true);
+            }
+        });
+        desk.focus_at_once(1);
+        assert!(is_reentered.get());
+        let expected = returns.then(|| desk.documents[0].context.clone());
+        desk.wait_for("最后通知的焦点", || {
+            let focused = desk.service.focused_state().unwrap();
+            focused.map(|state| state.context.clone()) == expected
+        });
+        assert_eq!(
+            desk.service.session.try_lock().unwrap().is_focused(),
+            returns
+        );
+    }
+}
+
+#[test]
+fn a_key_from_before_the_focus_returned_stays_with_the_host() {
+    let desk = Desk::new();
+    let state = desk.service.focused_state().unwrap().unwrap();
+    let is_reentered = Rc::new(Cell::new(false));
+    *desk.store().on_status.borrow_mut() = Some(Box::new({
+        let events: ITfThreadMgrEventSink = desk.service.to_interface();
+        let is_reentered = is_reentered.clone();
+        let [first, second] = [0, 1].map(|index| desk.documents[index].manager.clone());
+        move || {
+            unsafe { events.OnSetFocus(&second, &first) }.unwrap();
+            unsafe { events.OnSetFocus(&first, &second) }.unwrap();
+            is_reentered.set(true);
+        }
+    }));
+    assert!(!desk.key_down_callback(b'N'.into(), true));
+    assert!(is_reentered.get());
+    assert!(desk.service.is_focused(&state).unwrap());
+    desk.pump();
+    assert_eq!(desk.server.keys(), 0);
+}
+
+/// 对应 `TsfKeys.tla` 的 `OneDispatch`：预检时的写入使焦点改变后，正式回调不能再处理一次。
+#[test]
+fn a_key_moving_the_focus_in_the_test_is_processed_once() {
+    for confirmed in 0..2 {
+        let mut desk = Desk::new();
+        desk.type_keys("ni");
+        desk.wait_for_text(0, "ni");
+        desk.wait_for("处理完按键", || {
+            desk.service.session.try_lock().unwrap().is_settled()
+        });
+        let keys = desk.server.keys();
+        desk.store().on_next_selection({
+            let events: ITfThreadMgrEventSink = desk.service.to_interface();
+            let to = desk.documents[1].manager.clone();
+            move || unsafe { events.OnSetFocus(&to, None) }.unwrap()
+        });
+        assert!(desk.key_down_callback(SPACE, true));
+        desk.focused = confirmed;
+        assert!(desk.key_down_callback(SPACE, false));
+        let focused = desk.service.focused_state().unwrap().unwrap();
+        assert_eq!(focused.context, desk.documents[1].context);
+        desk.pump();
+        assert_eq!(desk.server.keys(), keys + 1);
+        assert_eq!(desk.text(0), "NI");
+        assert_eq!(desk.text(1), "");
+    }
+}
+
+#[test]
 fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
     let desk = Desk::new();
     let released = Rc::new(Cell::new(None));
@@ -1263,10 +1517,9 @@ fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
         let released = released.clone();
         move || {
             unsafe { processor.Deactivate() }.unwrap();
+            let registration = service.registration.try_lock().unwrap();
             released.set(Some(
-                service.thread_mgr.try_lock().unwrap().is_none()
-                    && service.keystroke_mgr.try_lock().unwrap().is_none()
-                    && service.language_bar.try_lock().unwrap().is_none(),
+                registration.thread_mgr.is_none() && registration.language_bar.is_none(),
             ));
         }
     });
@@ -1280,6 +1533,169 @@ fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
         !desk.service.teardown_pending.load(Ordering::Acquire)
     });
     desk.wait_for("结束组字", || !desk.is_composing());
+}
+
+#[implement(ITfCompartmentEventSink)]
+struct ReenterOnChange(Cell<Option<Box<dyn FnOnce()>>>);
+
+impl ITfCompartmentEventSink_Impl for ReenterOnChange_Impl {
+    fn OnChange(&self, _: *const GUID) -> windows_core::Result<()> {
+        if let Some(reenter) = self.0.take() {
+            reenter();
+        }
+        Ok(())
+    }
+}
+
+fn on_compartment_read(action: impl Fn(&GUID) -> windows_core::Result<()> + 'static) {
+    trace::ON_COMPARTMENT_READ.set(Some(Rc::new(action)));
+}
+
+#[test]
+fn deactivating_while_writing_the_mode_drops_the_last_manager_reference() {
+    let desk = Desk::new();
+    let released = Rc::new(Cell::new(None));
+    let sink: ITfCompartmentEventSink = ReenterOnChange(Cell::new(Some(Box::new({
+        let service = desk.service.clone();
+        let processor = desk.processor.clone();
+        let released = released.clone();
+        move || {
+            let manager = {
+                let registration = service.registration.try_lock().unwrap();
+                Rc::downgrade(registration.thread_mgr.as_ref().unwrap())
+            };
+            unsafe { processor.Deactivate() }.unwrap();
+            released.set(Some(manager.strong_count() == 0));
+        }
+    }))))
+    .into();
+    let source: ITfSource = desk.compartment(&GUID_WEASEL_INPUT_MODE).cast().unwrap();
+    let cookie = unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }.unwrap();
+    desk.service
+        .session
+        .try_lock()
+        .unwrap()
+        .set_mode(Mode::Ascii);
+    desk.wait_for("写入时停用", || released.get().is_some());
+    assert_eq!(released.get(), Some(true));
+    unsafe { source.UnadviseSink(cookie) }.unwrap();
+}
+
+#[test]
+fn deactivating_during_activation_fails_the_activation() {
+    let desk = Desk::new();
+    unsafe { desk.processor.Deactivate() }.unwrap();
+    desk.set_compartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0);
+    let processor = desk.processor.clone();
+    let sink: ITfCompartmentEventSink = ReenterOnChange(Cell::new(Some(Box::new(move || {
+        unsafe { processor.Deactivate() }.unwrap();
+    }))))
+    .into();
+    let source: ITfSource = desk
+        .compartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
+        .cast()
+        .unwrap();
+    let cookie = unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }.unwrap();
+    let activate = || unsafe { desk.processor.Activate(&desk.thread_mgr, desk.tip()) }.ok();
+    assert!(activate().is_err());
+    assert!(!desk.service.activated.load(Ordering::Acquire));
+    let is_released = || {
+        let registration = desk.service.registration.try_lock().unwrap();
+        registration.thread_mgr.is_none() && registration.mode_cookies.is_empty()
+    };
+    assert!(is_released());
+    unsafe { source.UnadviseSink(cookie) }.unwrap();
+    activate().unwrap();
+    assert!(!is_released());
+}
+
+#[test]
+fn activating_during_deactivation_is_rejected() {
+    let desk = Desk::new();
+    let host = UiHost::attach(&desk.thread_mgr);
+    desk.type_keys("n");
+    desk.wait_for("候选", || host.candidates() == ["N"]);
+    let activated = Rc::new(Cell::new(None));
+    host.on_next_end({
+        let processor = desk.processor.clone();
+        let thread_mgr = desk.thread_mgr.clone();
+        let tip = desk.tip();
+        let activated = activated.clone();
+        move || {
+            activated.set(Some(
+                unsafe { processor.Activate(&thread_mgr, tip) }.is_ok(),
+            ))
+        }
+    });
+    unsafe { desk.processor.Deactivate() }.unwrap();
+    assert_eq!(activated.get(), Some(false));
+    assert!(!desk.service.activated.load(Ordering::Acquire));
+    let registration = desk.service.registration.try_lock().unwrap();
+    assert!(registration.thread_mgr.is_none());
+}
+
+#[test]
+fn a_busy_service_still_releases_the_thread_manager_at_once() {
+    let desk = Desk::new();
+    let service = &desk.service;
+    let busy = service.tested_key.try_lock().unwrap();
+    unsafe { desk.processor.Deactivate() }.unwrap();
+    {
+        let registration = service.registration.try_lock().unwrap();
+        assert!(registration.thread_mgr.is_none());
+        assert!(registration.language_bar.is_none());
+        assert!(registration.sink_cookies.is_empty());
+        assert!(registration.mode_cookies.is_empty());
+    }
+    assert!(service.teardown_pending.load(Ordering::Acquire));
+    drop(busy);
+    desk.wait_for("完成清理", || {
+        !service.teardown_pending.load(Ordering::Acquire)
+    });
+}
+
+#[test]
+fn sessions_kept_by_the_host_are_bounded() {
+    let desk = Desk::new();
+    let live = &desk.service.live_sessions;
+    desk.wait_for("释放会话", || live.load(Ordering::Acquire) == 0);
+    for purpose in [
+        Purpose::Auxiliary,
+        Purpose::Layout,
+        Purpose::Write,
+        Purpose::Urgent,
+    ] {
+        let kept: Vec<_> = std::iter::from_fn(|| Permit::acquire(live, purpose)).collect();
+        desk.store().set_editing(Editing::Postponed);
+        desk.type_keys("n");
+        desk.wait_for("得到结果", || desk.has_text_to_write());
+        assert!(live.load(Ordering::Acquire) <= Purpose::Urgent.limit());
+        desk.store().set_editing(Editing::Allowed);
+        drop(kept);
+        desk.wait_for("写入", || desk.is_composing());
+        desk.type_keys(" ");
+        desk.wait_for("上屏", || !desk.is_composing());
+    }
+    desk.wait_for_text(0, "NNNN");
+    desk.wait_for("释放会话", || live.load(Ordering::Acquire) == 0);
+}
+
+#[test]
+fn a_list_that_cannot_be_registered_stays_hidden() {
+    let desk = Desk::new();
+    desk.server.set_draws_preedit(true);
+    let host = UiHost::attach(&desk.thread_mgr);
+    let live = &desk.service.live_sessions;
+    let kept: Vec<_> = std::iter::from_fn(|| Permit::acquire(live, Purpose::Auxiliary)).collect();
+    desk.type_keys("n");
+    desk.wait_for_text(0, "n");
+    assert_eq!(host.lifecycle().active.get(), None);
+    std::thread::sleep(Duration::from_millis(50));
+    desk.pump();
+    assert_eq!(desk.server.located(), 0);
+    drop(kept);
+    desk.type_keys("i");
+    desk.wait_for("候选", || host.candidates() == ["NI"]);
 }
 
 #[test]
@@ -1334,7 +1750,9 @@ fn the_code_moves_when_the_host_shows_or_hides_the_list() {
     desk.wait_for("报告位置", || desk.server.has_anchor());
     desk.wait_for_text(0, "");
     assert!(desk.is_composing());
+    let updates = host.updates();
     host.show(false);
+    desk.wait_for("通知宿主", || host.updates() > updates);
     desk.wait_for_text(0, "n");
     desk.wait_for("清空位置", || !desk.server.has_anchor());
     desk.type_keys(" ");
@@ -1358,12 +1776,42 @@ fn hiding_the_list_needs_no_access_to_the_document() {
 fn deactivating_while_the_list_begins_leaves_no_list() {
     let desk = Desk::new();
     let host = UiHost::attach(&desk.thread_mgr);
-    host.deactivate_on_begin(desk.processor.clone());
+    let processor = desk.processor.clone();
+    host.on_next_begin(move || unsafe { processor.Deactivate() }.unwrap());
     desk.key_down_callback(b'N'.into(), true);
     desk.wait_for("停用", || !desk.service.activated.load(Ordering::Acquire));
     desk.pump();
-    assert!(desk.service.candidate_list.try_lock().unwrap().is_none());
+    assert!(
+        desk.service
+            .registration
+            .try_lock()
+            .unwrap()
+            .candidate_list
+            .is_none()
+    );
     assert!(host.candidates().is_empty());
+}
+
+#[test]
+fn switching_focus_while_the_list_begins_leaves_no_list() {
+    let desk = Desk::new();
+    let host = UiHost::attach(&desk.thread_mgr);
+    let events: ITfThreadMgrEventSink = desk.service.to_interface();
+    let from = desk.documents[0].manager.clone();
+    let to = desk.documents[1].manager.clone();
+    let is_switched = Rc::new(Cell::new(false));
+    host.on_next_begin({
+        let is_switched = is_switched.clone();
+        move || {
+            let _ = unsafe { events.OnSetFocus(&to, &from) };
+            is_switched.set(true);
+        }
+    });
+    desk.key_down_callback(b'N'.into(), true);
+    desk.wait_for("切换焦点", || is_switched.get());
+    desk.pump();
+    assert_eq!(host.updates(), 0);
+    assert_eq!(host.lifecycle().active.get(), None);
 }
 
 #[test]
@@ -1387,26 +1835,177 @@ fn the_host_and_rime_share_the_input_mode() {
         let is_native = desk.compartment_value(&CONVERSION) & NATIVE != 0;
         Mode::from_ascii(!is_native || desk.compartment_value(&OPEN) == 0)
     };
-    desk.wait_for("公布中文", || host_mode() == Mode::Chinese);
+    desk.wait_for("公布 Native 模式", || host_mode() == Mode::Native);
     desk.press(VK_SHIFT as u16);
     desk.wait_for("公布英文", || host_mode() == Mode::Ascii);
 
     desk.set_compartment(&CONVERSION, NATIVE);
-    desk.wait_for("宿主切换到中文", || {
-        desk.mode() == Some(Mode::Chinese)
+    desk.wait_for("宿主切换到 Native 模式", || {
+        desk.mode() == Some(Mode::Native)
     });
     desk.set_compartment(&OPEN, 0);
     desk.wait_for("宿主关闭键盘", || desk.mode() == Some(Mode::Ascii));
     desk.set_compartment(&OPEN, 1);
-    desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Chinese));
+    desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Native));
 
     // 首次修改尚未被 Server 确认时立刻改回，最终应以最后一次为准
     desk.set_compartment(&OPEN, 0);
     desk.set_compartment(&OPEN, 1);
     std::thread::sleep(Duration::from_millis(50));
     desk.pump();
-    assert_eq!(desk.mode(), Some(Mode::Chinese));
-    assert_eq!(host_mode(), Mode::Chinese);
+    assert_eq!(desk.mode(), Some(Mode::Native));
+    assert_eq!(host_mode(), Mode::Native);
+}
+
+#[test]
+fn a_mode_changed_by_the_host_while_it_is_written_wins() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    const CONVERSION: GUID = GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION;
+    // 分别从关闭键盘和清除转换标志的英文状态开始，宿主在写入其中一个时修改另一个
+    for (written, changed) in [(OPEN, CONVERSION), (CONVERSION, OPEN)] {
+        let desk = Rc::new(Desk::new());
+        desk.set_compartment(&CONVERSION, TF_CONVERSIONMODE_NATIVE);
+        desk.wait_for("Native 模式", || desk.mode() == Some(Mode::Native));
+        desk.set_compartment(&written, 0);
+        desk.wait_for("宿主切换到英文", || {
+            let session = desk.service.session.try_lock().unwrap();
+            session.mode() == Some(Mode::Ascii) && !session.is_switching_mode()
+        });
+        desk.pump();
+        let is_changed = Rc::new(Cell::new(false));
+        let sink: ITfCompartmentEventSink = ReenterOnChange(Cell::new(Some(Box::new({
+            let desk = Rc::downgrade(&desk);
+            let is_changed = is_changed.clone();
+            move || {
+                desk.upgrade().unwrap().set_compartment(&changed, 0);
+                is_changed.set(true);
+            }
+        }))))
+        .into();
+        let source: ITfSource = desk.compartment(&written).cast().unwrap();
+        let cookie = unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }.unwrap();
+        desk.service
+            .session
+            .try_lock()
+            .unwrap()
+            .set_mode(Mode::Native);
+        desk.wait_for("写入时宿主切换到英文", || is_changed.get());
+        desk.wait_for("跟随宿主", || desk.mode() == Some(Mode::Ascii));
+        assert_eq!(desk.compartment_value(&changed), 0);
+        unsafe { source.UnadviseSink(cookie) }.unwrap();
+    }
+}
+
+#[test]
+fn a_mode_that_could_not_be_written_is_written_later() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    const CONVERSION: GUID = GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION;
+    let desk = Desk::new();
+    desk.set_compartment(&CONVERSION, 0);
+    desk.set_compartment(&OPEN, 0);
+    desk.wait_for("宿主关闭键盘", || {
+        let session = desk.service.session.try_lock().unwrap();
+        session.mode() == Some(Mode::Ascii) && !session.is_switching_mode()
+    });
+    desk.pump();
+    // 第一次读取用于得知宿主当前的模式，第二次是写入后的核对
+    let reads = Rc::new(Cell::new(0));
+    on_compartment_read({
+        let reads = reads.clone();
+        move |guid| {
+            if *guid == CONVERSION {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    return Err(windows_core::Error::from_hresult(E_FAIL));
+                }
+            }
+            Ok(())
+        }
+    });
+    desk.service
+        .session
+        .try_lock()
+        .unwrap()
+        .set_mode(Mode::Native);
+    desk.wait_for("写入失败", || reads.get() >= 2);
+    desk.key_down_callback(VK_CONTROL as u16, true);
+    desk.wait_for("重新写入", || desk.compartment_value(&OPEN) == 1);
+    assert_eq!(desk.mode(), Some(Mode::Native));
+}
+
+#[test]
+fn closing_the_keyboard_is_noticed_even_if_the_conversion_cannot_be_read() {
+    let desk = Desk::new();
+    desk.wait_for("Native 模式", || desk.mode() == Some(Mode::Native));
+    desk.pump();
+    on_compartment_read(|guid| {
+        if *guid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
+            return Err(windows_core::Error::from_hresult(E_FAIL));
+        }
+        Ok(())
+    });
+    desk.set_compartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0);
+    desk.wait_for("跟随宿主", || desk.mode() == Some(Mode::Ascii));
+}
+
+#[test]
+fn a_keyboard_closed_while_the_mode_is_written_stays_closed_after_a_failed_read() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    const CONVERSION: GUID = GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION;
+    let desk = Rc::new(Desk::new());
+    desk.wait_for("Native 模式", || desk.mode() == Some(Mode::Native));
+    desk.set_compartment(&CONVERSION, 0);
+    desk.wait_for("宿主切换到英文", || {
+        let session = desk.service.session.try_lock().unwrap();
+        session.mode() == Some(Mode::Ascii) && !session.is_switching_mode()
+    });
+    desk.pump();
+    let failures = Rc::new(Cell::new(0));
+    let sink: ITfCompartmentEventSink = ReenterOnChange(Cell::new(Some(Box::new({
+        let desk = Rc::downgrade(&desk);
+        let failures = failures.clone();
+        move || {
+            desk.upgrade().unwrap().set_compartment(&OPEN, 0);
+            on_compartment_read(move |_| {
+                if failures.replace(failures.get() + 1) == 0 {
+                    return Err(windows_core::Error::from_hresult(E_FAIL));
+                }
+                Ok(())
+            });
+        }
+    }))))
+    .into();
+    let source: ITfSource = desk.compartment(&CONVERSION).cast().unwrap();
+    let cookie = unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }.unwrap();
+    desk.service
+        .session
+        .try_lock()
+        .unwrap()
+        .set_mode(Mode::Native);
+    desk.wait_for("读回失败", || failures.get() >= 1);
+    desk.key_down_callback(VK_CONTROL as u16, true);
+    desk.wait_for("跟随宿主", || desk.mode() == Some(Mode::Ascii));
+    assert_eq!(desk.compartment_value(&OPEN), 0);
+    unsafe { source.UnadviseSink(cookie) }.unwrap();
+}
+
+#[test]
+fn the_host_mode_is_followed_even_if_it_could_not_be_read_on_activation() {
+    const OPEN: GUID = GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+    let desk = Desk::new();
+    unsafe { desk.processor.Deactivate() }.unwrap();
+    on_compartment_read(|guid| {
+        if *guid == OPEN {
+            return Err(windows_core::Error::from_hresult(E_FAIL));
+        }
+        Ok(())
+    });
+    unsafe { desk.processor.Activate(&desk.thread_mgr, desk.tip()) }.unwrap();
+    trace::ON_COMPARTMENT_READ.take();
+    desk.wait_for("会话", || desk.mode() == Some(Mode::Native));
+    desk.pump();
+    desk.set_compartment(&OPEN, 0);
+    desk.wait_for("跟随宿主", || desk.mode() == Some(Mode::Ascii));
 }
 
 #[test]
@@ -1429,7 +2028,7 @@ fn the_host_changes_the_input_mode_before_the_server_connects() {
         assert_eq!(desk.compartment_value(&OPEN), i32::from(is_reopened));
 
         desk.set_compartment(&OPEN, 1);
-        desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Chinese));
+        desk.wait_for("宿主打开键盘", || desk.mode() == Some(Mode::Native));
     }
 }
 

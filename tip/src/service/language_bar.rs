@@ -5,7 +5,6 @@
 use super::*;
 use crate::bindings::*;
 use crate::icons::taskbar_is_light;
-use std::sync::Weak;
 use weasel_common::input::Mode;
 use windows_core::{ComObject, HRESULT};
 use windows_strings::{BSTR, HSTRING, PCWSTR, w};
@@ -228,10 +227,10 @@ impl LanguageBar {
         }
         let item: ITfLangBarItemButton = self.button.to_interface();
         let manager = boundary::try_teardown(&self.manager).and_then(|mut manager| manager.take());
-        if let Some(manager) = manager {
-            unsafe {
-                let _ = manager.RemoveItem(&item);
-            }
+        if let Some(manager) = manager
+            && let Err(error) = unsafe { manager.RemoveItem(&item) }.ok()
+        {
+            crate::rpc_diagnostics::report("language-bar-remove", None, error);
         }
         let sink = boundary::try_teardown(&self.button.sink).and_then(|mut sink| sink.take());
         drop(sink);
@@ -746,7 +745,7 @@ impl TextService {
     /// 同步语言栏展示状态；展示或刷新失败只记日志，不影响宿主文本输入。
     ///
     pub(super) fn refresh_language_bar(&self) -> Result<()> {
-        let bar = self.lock(&self.language_bar)?.clone();
+        let bar = self.lock(&self.registration)?.language_bar.clone();
         let Some(bar) = bar else {
             return Ok(());
         };

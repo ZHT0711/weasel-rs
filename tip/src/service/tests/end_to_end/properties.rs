@@ -198,7 +198,7 @@ proptest! {
         prop_assert_eq!(desk.compartment_value(&CONVERSION), flags);
         desk.server.set_hangs(false);
         desk.wait_for("模式确认", || desk.service.session.try_lock().is_ok_and(|s| !s.is_switching_mode()));
-        prop_assert_eq!(desk.mode(), Some(Mode::Chinese));
+        prop_assert_eq!(desk.mode(), Some(Mode::Native));
         prop_assert_eq!(desk.compartment_value(&OPEN), 1);
         prop_assert_eq!(desk.compartment_value(&CONVERSION), flags);
 
@@ -394,7 +394,7 @@ proptest! {
         let focused = || desk.service.focused_state().ok().flatten().map(|state| state.context.clone());
         if reactivate {
             unsafe { desk.processor.Deactivate() }.ok()?;
-            prop_assert!(desk.service.thread_mgr.try_lock().is_ok_and(|m| m.is_none()), "Released");
+            prop_assert!(desk.service.registration.try_lock().is_ok_and(|r| r.thread_mgr.is_none()), "Released");
             let clients: ITfClientId = desk.thread_mgr.cast()?;
             let tip = unsafe { clients.GetClientId(&CLSID_TIP) }?;
             unsafe { desk.processor.Activate(&desk.thread_mgr, tip) }.ok()?;
@@ -461,7 +461,7 @@ proptest! {
             }
             Finish::Deactivate => {
                 unsafe { desk.processor.Deactivate() }.ok()?;
-                prop_assert!(desk.service.thread_mgr.try_lock().is_ok_and(|m| m.is_none()), "Released");
+                prop_assert!(desk.service.registration.try_lock().is_ok_and(|r| r.thread_mgr.is_none()), "Released");
             }
         }
         desk.wait_for("结束组字", || !desk.is_composing_in(0));

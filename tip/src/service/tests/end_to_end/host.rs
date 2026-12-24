@@ -46,6 +46,10 @@ pub struct TextStore {
     selection_refusals: Cell<u32>,
     /// 下次 `SetSelection` 时触发的一次性回调，用于模拟宿主重入。
     on_selection: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 下次 `GetSelection` 时执行。
+    on_read: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// 下次 `GetStatus` 时执行。
+    pub(super) on_status: RefCell<Option<Box<dyn FnOnce()>>>,
     lock: Cell<u32>,
     /// 记录缺少所需锁权限的访问（实际锁标志, 需要锁标志）。
     pub(super) invalid_access: Cell<Option<(u32, u32)>>,
@@ -53,6 +57,8 @@ pub struct TextStore {
     pub(super) composition: super::Lifecycle<()>,
     /// 剩余需要拒绝 `OnStartComposition` 的次数。
     pub(super) start_refusals: Cell<u32>,
+    /// 每次 `OnStartComposition` 时执行。
+    pub(super) on_start: RefCell<Option<Box<dyn Fn()>>>,
     /// `GetTextExt` 返回矩形的顶部纵坐标，用于模拟视图滚动。
     pub(super) top: Cell<i32>,
     /// 下次 `GetTextExt` 时触发的一次性回调，用于模拟取样期间重入布局变化。
@@ -76,10 +82,13 @@ impl TextStore {
             text_refusals: Cell::new(0),
             selection_refusals: Cell::new(0),
             on_selection: RefCell::default(),
+            on_read: RefCell::default(),
+            on_status: RefCell::default(),
             lock: Cell::new(0),
             invalid_access: Cell::default(),
             composition: super::Lifecycle::default(),
             start_refusals: Cell::default(),
+            on_start: RefCell::default(),
             top: Cell::default(),
             on_rect: RefCell::default(),
             postponed: Cell::new(0),
@@ -152,6 +161,15 @@ impl TextStore {
 
     pub fn on_next_selection(&self, action: impl FnOnce() + 'static) {
         *self.on_selection.borrow_mut() = Some(Box::new(action));
+    }
+
+    pub fn on_next_read(&self, action: impl FnOnce() + 'static) {
+        *self.on_read.borrow_mut() = Some(Box::new(action));
+    }
+
+    /// 允许写入，但先不执行此前挂起的请求。
+    pub fn allow_editing_later(&self) {
+        self.editing.set(Editing::Allowed);
     }
 
     pub fn set_password(&self, is_password: bool) {
@@ -262,6 +280,9 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
         }
         self.composition.begin(());
         *self.text_before_composition.borrow_mut() = Some(self.text());
+        if let Some(action) = &*self.on_start.borrow() {
+            action();
+        }
         Ok(true.into())
     }
 
@@ -315,6 +336,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn GetStatus(&self) -> Result<TS_STATUS> {
+        let action = self.on_status.take();
+        if let Some(action) = action {
+            action();
+        }
         Ok(TS_STATUS::default())
     }
 
@@ -342,6 +367,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     ) -> Result<()> {
         self.check_read(FailingRead::Selection)?;
         self.check_lock(TS_LF_READ)?;
+        let action = self.on_read.take();
+        if let Some(action) = action {
+            action();
+        }
         let (start, end) = self.selection.get();
         unsafe {
             *selection = TS_SELECTION_ACP {

@@ -13,7 +13,7 @@ fn seq() -> impl Strategy<Value = Seq> {
 }
 
 fn mode() -> impl Strategy<Value = Mode> {
-    prop_oneof![Just(Mode::Chinese), Just(Mode::Ascii)]
+    prop_oneof![Just(Mode::Native), Just(Mode::Ascii)]
 }
 
 fn session() -> impl Strategy<Value = SessionId> {
@@ -251,7 +251,7 @@ proptest! {
             seq: Seq(1),
             cancel: Seq(0),
             result: Some(Outcome { output, candidates: outcome.candidates }),
-            mode: Mode::Chinese,
+            mode: Mode::Native,
         };
         let frame = ServerFrame::new(ToTip::Update(update.clone()), Policy::default());
         let logged = format!("{update:?} {frame:?}");

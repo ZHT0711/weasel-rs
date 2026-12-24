@@ -17,25 +17,58 @@ impl Drop for WriteScope<'_> {
     }
 }
 
+/// edit session 的优先级用途；名额紧张时优先保留高优先级用途。
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    Auxiliary,
+    Layout,
+    Write,
+    Urgent,
+}
+
+impl Purpose {
+    /// 允许申请该用途时的存活对象上限。
+    pub(super) const fn limit(self) -> usize {
+        context::MAX_CONTEXTS
+            * match self {
+                Self::Auxiliary => 4,
+                Self::Layout => 5,
+                Self::Write => 6,
+                Self::Urgent => 8,
+            }
+    }
+}
+
+/// 单个 COM 对象的名额，析构时归还（按存活数而非请求数限制，防止宿主取消后长期持有）。
+pub(super) struct Permit(Arc<AtomicUsize>);
+
+impl Permit {
+    /// 名额用完时返回 `None`，调用方按宿主拒绝请求处理。
+    pub(super) fn acquire(live: &Arc<AtomicUsize>, purpose: Purpose) -> Option<Self> {
+        let limit = purpose.limit();
+        live.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < limit).then_some(count + 1)
+        })
+        .is_ok()
+        .then(|| Self(live.clone()))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) enum Work {
-    /// 异步写入队列中的编辑内容；记录提交时的 `visit` 以忽略过期回调，且在执行或销毁前不会为同一 context 重复提交请求。
-    Scheduled {
-        state: Arc<ContextState>,
-        visit: u64,
-    },
+    /// 异步写入队列中的编辑内容；记录提交时的 [`Visit`] 以忽略过期回调，且在执行或销毁前不会为同一 context 重复提交请求。
+    Scheduled(Visit),
     /// 同步写入队列中的编辑内容（配合 `TF_ES_SYNC` 使用）。
-    Immediate {
-        state: Arc<ContextState>,
-        visit: u64,
-    },
+    Immediate(Visit),
     /// 结束并清理队列中指定的残留 composition。
     Finish(ITfComposition),
     /// 读取并记录上下文获得焦点时的初始插入点位置，供后续检测用户是否主动移动了光标。
-    RememberCaret {
-        state: Arc<ContextState>,
-        /// 发起请求时的 [`ContextState::visit`] 计数，用于丢弃过期的读取结果。
-        visit: u64,
-    },
+    RememberCaret(Visit),
 }
 
 #[implement(ITfEditSession)]
@@ -43,21 +76,36 @@ pub(super) struct HostEdit {
     /// 指向所属 [`TextService`] 的原始指针，生命周期由 `owner` 持有的 COM 引用保证。
     service: *const TextService,
     work: Mutex<Option<Work>>,
-    /// 请求时的激活代次；服务重新激活后不再执行旧会话。
-    generation: u64,
     owner: IUnknown,
+    /// `None` 表示名额已用完，此时只用于撤销请求标记，不能提交给宿主。
+    permit: Option<Permit>,
     _module: ModuleLease,
+}
+
+impl Work {
+    fn purpose(&self) -> Purpose {
+        match self {
+            Self::Scheduled(_) => Purpose::Write,
+            Self::Immediate(_) | Self::Finish(_) => Purpose::Urgent,
+            Self::RememberCaret(_) => Purpose::Auxiliary,
+        }
+    }
 }
 
 impl HostEdit {
     pub fn new(service: &TextService, work: Work, owner: &IUnknown) -> Self {
+        let permit = Permit::acquire(&service.live_sessions, work.purpose());
         Self {
             service,
             work: Mutex::new(Some(work)),
-            generation: service.generation.load(Ordering::Acquire),
             owner: owner.clone(),
+            permit,
             _module: ModuleLease::new(),
         }
+    }
+
+    pub fn is_permitted(&self) -> bool {
+        self.permit.is_some()
     }
 }
 
@@ -70,13 +118,13 @@ impl Drop for HostEdit {
         // SAFETY: `owner` 仍持有该 COM 服务对象的有效引用。
         let service = unsafe { &*self.service };
         match work {
-            Some(Work::Scheduled { state, .. }) => {
-                state.edit_requested.store(false, Ordering::Release);
+            Some(Work::Scheduled(visit)) => {
+                visit.state.edit_requested.store(false, Ordering::Release);
                 service.faulted.request_maintenance();
             }
             Some(Work::Finish(composition)) => service.finish_refused(&composition),
-            Some(Work::RememberCaret { state, .. }) => {
-                state.caret_requested.store(false, Ordering::Release);
+            Some(Work::RememberCaret(visit)) => {
+                visit.state.caret_requested.store(false, Ordering::Release);
             }
             _ => {}
         }
@@ -93,25 +141,24 @@ impl ITfEditSession_Impl for HostEdit_Impl {
             let Some(work) = service.lock(&self.work)?.take() else {
                 return Ok(());
             };
-            _write =
-                (!matches!(work, Work::RememberCaret { .. })).then(|| WriteScope::enter(service));
+            _write = (!matches!(work, Work::RememberCaret(_))).then(|| WriteScope::enter(service));
             #[cfg(test)]
             let _scope = match &work {
-                Work::RememberCaret { .. } => Some(tests::trace::ReadScope::enter(false)),
+                Work::RememberCaret(_) => Some(tests::trace::ReadScope::enter(false)),
                 _ => {
-                    if let Work::Scheduled { visit, .. } | Work::Immediate { visit, .. } = &work {
-                        tests::trace::WRITE_VISIT.set(Some(*visit));
+                    if let Work::Scheduled(visit) | Work::Immediate(visit) = &work {
+                        tests::trace::WRITE_VISIT.set(Some(visit.number));
                     }
                     tests::trace::write_granted();
                     None
                 }
             };
             match &work {
-                Work::Scheduled { state, .. } => {
-                    state.edit_requested.store(false, Ordering::Release)
+                Work::Scheduled(visit) => {
+                    visit.state.edit_requested.store(false, Ordering::Release)
                 }
-                Work::RememberCaret { state, .. } => {
-                    state.caret_requested.store(false, Ordering::Release);
+                Work::RememberCaret(visit) => {
+                    visit.state.caret_requested.store(false, Ordering::Release);
                 }
                 _ => {}
             }
@@ -123,20 +170,15 @@ impl ITfEditSession_Impl for HostEdit_Impl {
                 service.wake();
                 return Ok(());
             }
-            if !service.activated.load(Ordering::Acquire)
-                || service.generation.load(Ordering::Acquire) != self.generation
-            {
-                return Ok(());
-            }
             match work {
-                Work::Scheduled { state, visit } | Work::Immediate { state, visit } => {
-                    service.write(&state, ec, &self.owner, visit, self.generation)?;
+                Work::Scheduled(visit) | Work::Immediate(visit) => {
+                    service.write(&visit, ec, &self.owner)?;
                 }
                 Work::Finish(_) => {}
-                Work::RememberCaret { state, visit } => {
-                    if state.is_same_visit(visit) && service.is_focused(&state)? {
+                Work::RememberCaret(visit) => {
+                    if service.is_current(&visit)? {
                         // 宿主当前没有有效选区时跳过记录，待后续回调再试
-                        let _ = service.remember_caret(&state, ec);
+                        let _ = service.remember_caret(&visit.state, ec);
                         return Ok(());
                     }
                     // 该读取请求属于之前的聚焦周期，当前焦点可能仍需重新发起请求，因此唤醒更新窗口补发

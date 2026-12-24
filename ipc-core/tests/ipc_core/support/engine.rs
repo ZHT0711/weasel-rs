@@ -21,7 +21,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    Chinese,
+    Native,
     Ascii,
 }
 
@@ -53,7 +53,7 @@ pub struct Probe {
 impl Default for Probe {
     fn default() -> Self {
         Self {
-            mode: Cell::new(Mode::Chinese),
+            mode: Cell::new(Mode::Native),
             processed: Cell::default(),
         }
     }
@@ -62,7 +62,7 @@ impl Default for Probe {
 impl FakeEngine {
     fn end_temporary_mode(&mut self) {
         if self.composition.is_empty() && mem::take(&mut self.temporary_mode) {
-            self.probe.mode.set(Mode::Chinese);
+            self.probe.mode.set(Mode::Native);
         }
     }
 }
@@ -104,8 +104,8 @@ impl Engine for FakeEngine {
             Action::Key(Key::ShiftUp) => {
                 if mem::take(&mut self.shift_held) {
                     self.set_mode(match self.mode() {
-                        Mode::Chinese => Mode::Ascii,
-                        Mode::Ascii => Mode::Chinese,
+                        Mode::Native => Mode::Ascii,
+                        Mode::Ascii => Mode::Native,
                     });
                     self.temporary_mode = !self.composition.is_empty();
                 }

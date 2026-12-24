@@ -247,14 +247,15 @@ impl Session {
         &self.keyboard
     }
 
+    #[cfg(test)]
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// 仅用于测试：模拟状态机误判连接已断开，但底层命名管道仍保持打开的场景。
     #[cfg(test)]
     pub fn forget_connection(&mut self) {
         self.keyboard.disconnected();
-    }
-
-    pub fn is_output_overdue(&self) -> bool {
-        self.keyboard.is_output_overdue(self.now())
     }
 
     // ------------------------------------------------------------ 收发
@@ -439,15 +440,22 @@ impl Session {
     // ------------------------------------------------------------ 输入
 
     /// 推进状态机时间逻辑（详见 [`Keyboard::tick`]），并在检测到孤立或停滞连接时主动触发重连。
-    pub fn tick(&mut self, hand: &mut Option<Key>) {
+    ///
+    /// 待写内容到期且 `has_tried_writing` 为 `false` 时返回 `false`，提示调用方先尝试同步写入。
+    #[must_use = "返回 `false` 时须先尝试写入"]
+    pub fn tick(&mut self, hand: &mut Option<Key>, has_tried_writing: bool) -> bool {
         let now = self.now();
+        if !has_tried_writing && self.keyboard.is_output_overdue(now) {
+            return false;
+        }
         let is_orphaned = self.link.is_open() && self.keyboard.is_orphaned(now);
         if is_orphaned || self.keyboard.is_stalled(now) {
             self.replace_link();
         }
-        self.keyboard.tick(self.now(), hand);
+        self.keyboard.tick(now, hand);
         self.renew_mode_request();
         self.send();
+        true
     }
 
     pub fn key_down(&mut self, key: Key) -> Verdict {
