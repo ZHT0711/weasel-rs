@@ -5,7 +5,9 @@
     "font": {
       "type": "string",
       "minLength": 1,
+      "maxLength": 256,
       "title": "字体",
+      "description": "字体族名称；可用逗号分隔多个字体作为回退列表，例如中文主字体在前、图标字体在后。列表中的每个字体都必须已安装。",
       "default": "Microsoft YaHei UI"
     },
     "fontSize": {

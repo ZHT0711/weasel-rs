@@ -22,7 +22,7 @@ enum Source {
 /// 与克隆共享，适用于同一 UI 线程上的创建与主题初始化流程，不支持跨线程访问。
 #[derive(Clone)]
 pub struct ThemeConfig {
-    /// 已验证存在的字体族名称，必要时回退到 Microsoft YaHei UI。
+    /// 已验证存在的字体族回退列表，必要时回退到 Microsoft YaHei UI。
     pub font: String,
     /// 候选文字字号，单位为 DIP。
     pub font_size: f64,
@@ -59,9 +59,9 @@ impl ThemeConfig {
 
     /// 从设置快照读取并校验 eleven 配置；每个无效字段单独回退并产生告警。
     ///
-    /// 字体需在系统字体集合中存在；字号限于 1 至 256 DIP；颜色可按单值或
-    /// `light`/`dark` 分别指定。缺失、格式错误或字体不可用时使用相应默认值，
-    /// 其余字段仍继续解析。
+    /// 字体可为单个字体族名称，或以逗号分隔的回退列表，列表中的每个字体族都需在
+    /// 系统字体集合中存在；字号限于 1 至 256 DIP；颜色可按单值或 `light`/`dark`
+    /// 分别指定。缺失、格式错误或字体不可用时使用相应默认值，其余字段仍继续解析。
     pub fn load(settings: &ConfigSnapshot) -> Self {
         let mut notices = Vec::new();
         let object = settings.query(".themeSettings.eleven").ok().flatten();
@@ -70,8 +70,8 @@ impl ThemeConfig {
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.contains('\0'))
         {
-            Some(font) => match font_exists(font) {
-                Ok(true) => font.to_owned(),
+            Some(font) => match resolve_font_list(font) {
+                Ok(Some(font)) => font,
                 result => {
                     fallback(
                         &mut notices,
@@ -268,9 +268,66 @@ fn font_exists(name: &str) -> windows_core::Result<bool> {
     }
 }
 
+/// 解析逗号分隔的字体回退列表；包含空项或为空时视为无效配置。
+///
+/// XAML `FontFamily` 按列表顺序回退，因此可以把中文主字体与图标字体组合使用。
+fn parse_font_list(value: &str) -> Option<Vec<&str>> {
+    let families: Vec<&str> = value.split(',').map(str::trim).collect();
+    families
+        .iter()
+        .all(|family| !family.is_empty())
+        .then_some(families)
+}
+
+/// 校验字体回退列表中的每个字体族是否存在，并返回规范化后的列表。
+///
+/// 任一字体族缺失时返回 `Ok(None)`，由调用方回退到默认字体并记录告警；这样不会
+/// 在部分可用时静默改变用户预期的回退顺序。
+fn resolve_font_list(value: &str) -> windows_core::Result<Option<String>> {
+    let Some(families) = parse_font_list(value) else {
+        return Ok(None);
+    };
+    for family in &families {
+        if !font_exists(family)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(families.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_comma_separated_font_fallback_lists() {
+        assert_eq!(
+            parse_font_list("Microsoft YaHei UI"),
+            Some(vec!["Microsoft YaHei UI"])
+        );
+        assert_eq!(
+            parse_font_list("Microsoft YaHei UI, Symbols Nerd Font Mono ,Segoe UI Emoji"),
+            Some(vec![
+                "Microsoft YaHei UI",
+                "Symbols Nerd Font Mono",
+                "Segoe UI Emoji"
+            ])
+        );
+        assert_eq!(parse_font_list("Segoe UI, , Microsoft YaHei UI"), None);
+        assert_eq!(parse_font_list(""), None);
+    }
+
+    #[test]
+    fn font_fallback_list_requires_every_family_to_exist() {
+        assert_eq!(
+            resolve_font_list("Microsoft YaHei UI, Segoe UI").unwrap(),
+            Some("Microsoft YaHei UI, Segoe UI".to_owned())
+        );
+        assert_eq!(
+            resolve_font_list("Microsoft YaHei UI, NoSuchFontFamily_9f3a").unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn parses_sizes_colors_and_independent_theme_fallbacks() {
         for (name, expected) in [
