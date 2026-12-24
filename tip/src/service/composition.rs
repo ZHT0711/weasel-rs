@@ -5,6 +5,7 @@
 use super::*;
 use crate::rpc_diagnostics::report;
 use crate::session::Preedit;
+use lifecycle::Raised;
 use secure_input::Decision;
 use weasel_ipc_core::keyboard::Edit;
 
@@ -117,9 +118,9 @@ impl TextService {
         let shows_preedit = self.lock(&state.composition)?.is_some();
         if !shows_preedit {
             // StartComposition 可被宿主拒绝，成功前不能从输出队列取走文本。
-            state.editing.store(true, Ordering::Release);
+            let editing = Raised::new(&state.editing);
             let started = self.composition(visit, None, ec, owner);
-            state.editing.store(false, Ordering::Release);
+            drop(editing);
             if let Err(error) = started {
                 // 连续拒绝时只主动重试一次，后续由新输入或协议超时驱动。
                 if !state.start_refused.swap(true, Ordering::AcqRel) {
@@ -136,12 +137,12 @@ impl TextService {
         let Some(edit) = self.lock(&self.session)?.edit() else {
             return Ok(());
         };
-        state.editing.store(true, Ordering::Release);
+        let editing = Raised::new(&state.editing);
         let written = self.apply(visit, edit, ec, owner, shows_preedit);
         if visit.is_same() {
             let _ = self.remember_caret(state, ec);
         }
-        state.editing.store(false, Ordering::Release);
+        drop(editing);
         if let Err(error) = written {
             // 写入中途失败时无法确定宿主实际接收了多少字符，放弃重试以免造成文本重复
             report("edit-write", None, error);

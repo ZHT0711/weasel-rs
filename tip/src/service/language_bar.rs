@@ -239,11 +239,16 @@ impl LanguageBar {
 
 impl Drop for LanguageBar {
     fn drop(&mut self) {
-        self.detach();
+        boundary::cleanup(|| self.detach());
     }
 }
 
-#[implement(ITfLangBarItemButton, ITfSource)]
+#[implement(
+    ITfLangBarItemButton,
+    ITfSource,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
+)]
 struct ModeButton {
     /// 当前焦点上下文的非拥有引用；过期或正在销毁时点击不执行操作。
     target: Mutex<Option<Weak<ContextState>>>,
@@ -268,6 +273,8 @@ struct ModeButton {
     /// 保证 COM 对象存活期间 TIP DLL 不会被卸载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(ModeButton_Impl);
 
 impl ModeButton {
     /// 按暂停、直通输入、未知模式和已知模式的优先级生成紧凑按钮文字。

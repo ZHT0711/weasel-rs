@@ -1,6 +1,9 @@
 //! 封装在 TSF edit session 中读写文本范围（`ITfRange`）与选区的辅助函数。
 use super::*;
 
+const TF_CHAR_EMBEDDED: u16 = 0xFFFC;
+const REPLACEMENT: u16 = char::REPLACEMENT_CHARACTER as u16;
+
 /// 读取上下文当前的默认选区范围及其样式；若宿主不存在有效选区则返回 `None`。
 pub(super) fn selection(
     context: &ITfContext,
@@ -42,8 +45,17 @@ pub(super) fn restore_selection(
     result.ok()
 }
 
+/// 用 `text` 替换范围内容。
+///
+/// `ITfRange::SetText` 禁止传入 `TF_CHAR_EMBEDDED`，因此等长替换为 U+FFFD，不影响光标偏移。
 pub(super) fn set_range_text(range: &ITfRange, ec: TfEditCookie, text: &str) -> Result<()> {
-    let text: Vec<u16> = text.encode_utf16().collect();
+    let text: Vec<u16> = text
+        .encode_utf16()
+        .map(|unit| match unit {
+            TF_CHAR_EMBEDDED => REPLACEMENT,
+            unit => unit,
+        })
+        .collect();
     let length = i32::try_from(text.len()).map_err(|_| Error::from_hresult(boundary::E_FAIL))?;
     // 按 TSF API 约定，写入空字符串时传入空指针
     let start = if text.is_empty() {

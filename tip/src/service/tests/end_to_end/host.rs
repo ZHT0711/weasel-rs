@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use windows_core::{ComObject, IUnknown, Interface, Ref, Result, implement};
+use windows_core::{BSTR, ComObject, IUnknown, Interface, Ref, Result, implement};
 
 use crate::bindings::*;
 
@@ -29,7 +29,7 @@ pub enum FailingRead {
 }
 
 /// 模拟单个输入框的文本存储与选区状态。
-#[implement(ITextStoreACP, ITfContextOwnerCompositionSink)]
+#[implement(ITextStoreACP, ITfContextOwnerCompositionSink, Agile = false)]
 pub struct TextStore {
     text: RefCell<Vec<u16>>,
     selection: Cell<(i32, i32)>,
@@ -432,12 +432,16 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     fn GetSelection(
         &self,
         _: u32,
-        _: u32,
+        count: u32,
         selection: *mut TS_SELECTION_ACP,
         fetched: *mut u32,
     ) -> Result<()> {
         self.check_read(FailingRead::Selection)?;
         self.check_lock(TS_LF_READ)?;
+        if count == 0 {
+            unsafe { *fetched = 0 };
+            return Ok(());
+        }
         let action = self.on_read.take();
         if let Some(action) = action {
             action();
@@ -461,8 +465,11 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         Ok(())
     }
 
-    fn SetSelection(&self, _: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
+    fn SetSelection(&self, count: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
         self.check_lock(TS_LF_READWRITE)?;
+        if count != 1 {
+            return fail(E_INVALIDARG.0);
+        }
         refuse(&self.selection_refusals)?;
         let action = self.on_selection.take();
         if let Some(action) = action {
@@ -736,7 +743,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 }
 
-#[implement(ITfInputScope)]
+#[implement(ITfInputScope, Agile = false)]
 struct Scope {
     scope: InputScopeManual,
     fails: Rc<Cell<bool>>,
@@ -756,5 +763,21 @@ impl ITfInputScope_Impl for Scope_Impl {
             *count = 1;
         }
         Ok(())
+    }
+
+    fn GetPhrase(&self, _: *mut *mut BSTR, _: *mut u32) -> Result<()> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetRegularExpression(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetSRGS(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
+    }
+
+    fn GetXML(&self) -> Result<BSTR> {
+        fail(E_NOTIMPL.0)
     }
 }

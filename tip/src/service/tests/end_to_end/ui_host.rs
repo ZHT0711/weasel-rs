@@ -6,7 +6,7 @@ use windows_core::{BOOL, ComObject, Interface, Result, implement};
 
 use crate::bindings::*;
 
-#[implement(ITfUIElementSink)]
+#[implement(ITfUIElementSink, Agile = false)]
 struct Sink {
     lifecycle: super::Lifecycle<u32>,
     updates: Cell<usize>,

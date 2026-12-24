@@ -242,7 +242,7 @@ pub(super) fn context_rejects_tip(context: &ITfContext) -> bool {
         || context_compartment_flag(context, &GUID_COMPARTMENT_EMPTYCONTEXT)
 }
 
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, windows_core::imp::IWeakReferenceSource, Agile = false)]
 /// 在 TSF 读会话中探测密码字段；回调只对创建时的 ticket 和上下文代次生效。
 struct SecureFieldProbe {
     /// 由 `_owner` 保活的文本服务对象地址。
@@ -256,6 +256,8 @@ struct SecureFieldProbe {
     _permit: edit_session::Permit,
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(SecureFieldProbe_Impl);
 
 impl ITfEditSession_Impl for SecureFieldProbe_Impl {
     /// 消费有效探测请求，在 TSF 提供的读 cookie 下查询输入范围并更新状态。

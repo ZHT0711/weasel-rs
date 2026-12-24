@@ -120,9 +120,11 @@ fn snapshot() -> impl Strategy<Value = Snapshot> {
 
 fn candidate_page() -> impl Strategy<Value = CandidatePage> {
     let candidates = prop::collection::vec(text(), 1..4);
-    let page = (candidates, any::<u32>()).prop_map(|(candidates, selected)| CandidatePage {
-        candidates,
-        selected,
+    let page = (candidates, any::<prop::sample::Index>()).prop_map(|(candidates, selected)| {
+        CandidatePage {
+            selected: selected.index(candidates.len()) as u32,
+            candidates,
+        }
     });
     prop::option::of(page).prop_map(Option::unwrap_or_default)
 }
@@ -303,4 +305,29 @@ fn unusable_messages_are_reported() {
         })),
     };
     assert_eq!(FromTip::from(attach), FromTip::UnsupportedVersion);
+}
+
+#[test]
+fn an_invalid_candidate_page_is_limited() {
+    use crate::rpc::limits::protocol::MAX_CANDIDATES_PER_PAGE;
+
+    let page = CandidatePage {
+        candidates: vec![String::new(); MAX_CANDIDATES_PER_PAGE + 1],
+        selected: u32::MAX,
+    };
+    let update = proto::Update {
+        seq: 1,
+        candidate_page: Some(page),
+        ..Default::default()
+    };
+    let frame = ServerFrame {
+        body: Some(proto::server_frame::Body::Update(update)),
+    };
+    let FromServer::Update { update, .. } = frame.into() else {
+        panic!("无法解码 Update");
+    };
+    let page = update.result.map(|outcome| outcome.output.candidates);
+    let page = page.unwrap_or_default();
+    assert_eq!(page.candidates.len(), MAX_CANDIDATES_PER_PAGE);
+    assert_eq!(page.selected as usize, MAX_CANDIDATES_PER_PAGE - 1);
 }

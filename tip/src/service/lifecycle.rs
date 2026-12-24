@@ -60,16 +60,15 @@ pub(super) struct Registration {
     pub ending_lists: std::collections::VecDeque<candidate_list::Published>,
 }
 
-impl TextService {
+impl TextService_Impl {
     /// 完成 TSF 激活：建立基础订阅、启动 compartment 更新窗口、尽力注册语言栏并订阅焦点上下文。
     ///
     /// 语言栏注册失败只记录警告，不阻止 TIP 输入；其他必要步骤失败则调用统一停用逻辑
-    /// 回滚已建立的状态。`owner` 的 COM 引用用于保活服务对象及更新窗口回调目标。
+    /// 回滚已建立的状态。
     pub(super) fn activate_tsf(
         &self,
         thread_mgr: Ref<'_, ITfThreadMgr>,
         tid: TfClientId,
-        owner: IUnknown,
         secure_mode: bool,
     ) -> Result<()> {
         if self.deactivating.load(Ordering::Acquire) {
@@ -84,6 +83,7 @@ impl TextService {
         }
         // 激活过程中多次调用宿主，期间可能重入 `Deactivate`；代次改变后不能再登记资源或报告成功
         let generation = self.generation.load(Ordering::Acquire);
+        let owner: IUnknown = self.to_interface();
         let result = (|| {
             self.activate_with_thread_manager(
                 thread_mgr,
@@ -93,7 +93,10 @@ impl TextService {
                 secure_mode,
                 generation,
             )?;
-            self.start_update_window(owner.clone())?;
+            let window = update_window::UpdateWindow::new(self.to_object())?;
+            self.faulted.set_window(window.hwnd.0 as usize);
+            self.lock(&self.session)?.notify(window.hwnd);
+            *self.lock(&self.update_window)? = Some(window);
             let manager = self.thread_manager()?;
             if let Some(manager) = manager {
                 match language_bar::LanguageBar::attach(&manager) {
@@ -119,7 +122,9 @@ impl TextService {
         }
         result
     }
+}
 
+impl TextService {
     /// 注册线程管理器、键盘和线程焦点 sink，并初始化本次激活的连接状态。
     ///
     /// 方法依次订阅；任一后续注册失败都会撤销此前成功的订阅。只有资源
@@ -442,50 +447,34 @@ impl TextService {
         cleanup(|| drop(window));
     }
 
-    /// 在 TSF compartment 创建维护窗口，并将其句柄发布给服务及连接。
-    ///
-    /// 窗口回调与创建、销毁均在同一 compartment 执行。闭包通过服务对象的原始地址访问状态，
-    /// 其有效期由捕获的 COM `session` 引用保证；停用必须先完成清理并销毁窗口，才能释放
-    /// 其引用的服务状态。定时回调负责重试停用、清理失效上下文、同步安全字段及语言栏，
-    /// 并安排 TSF 编辑事务；每轮错误由边界守卫隔离。
-    pub(super) fn start_update_window(&self, session: IUnknown) -> Result<()> {
-        let service = self as *const TextService;
-        // 捕获的 COM 引用保活服务分配；窗口在 TSF  compartment 创建、派发和销毁，停用会在释放
-        // 服务状态前显式销毁窗口。
-        let window = update_window::UpdateWindow::new(move || unsafe {
-            let service = &*service;
-            if service.teardown_pending.load(Ordering::Acquire) {
-                service.deactivate_internal();
-                return;
-            }
-            service.faulted.retry_report();
-            if let Ok(states) = service.lock(&service.contexts).map(|states| states.clone()) {
-                for state in states {
-                    if !state.alive.load(Ordering::Acquire) {
-                        let _ = service.remove_context(&state, &session);
-                    }
+    /// 在 TSF 线程处理维护窗口通知，停用未完成时只重试拆除。
+    pub(crate) fn on_update(&self, owner: &IUnknown) {
+        if self.teardown_pending.load(Ordering::Acquire) {
+            self.deactivate_internal();
+            return;
+        }
+        self.faulted.retry_report();
+        if let Ok(states) = self.lock(&self.contexts).map(|states| states.clone()) {
+            for state in states {
+                if !state.alive.load(Ordering::Acquire) {
+                    let _ = self.remove_context(&state, owner);
                 }
             }
-            if service.faulted.load(Ordering::Acquire) {
-                if boundary::guard(None, || service.refresh_language_bar()).is_err() {
-                    service.faulted.request_maintenance();
-                }
-                return;
+        }
+        if self.faulted.load(Ordering::Acquire) {
+            if boundary::guard(None, || self.refresh_language_bar()).is_err() {
+                self.faulted.request_maintenance();
             }
-            let _ = boundary::guard(Some(&service.faulted), || {
-                if !service.activated.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                service.receive(&session)?;
-                service.dispatch_secure_field_probes(&session)?;
-                service.reconcile_secure_field(&session)?;
-                service.after_callback(&session)?;
-                Ok(())
-            });
-        })?;
-        self.faulted.set_window(window.hwnd.0 as usize);
-        self.lock(&self.session)?.notify(window.hwnd);
-        *self.lock(&self.update_window)? = Some(window);
-        Ok(())
+            return;
+        }
+        let _ = boundary::guard(Some(&self.faulted), || {
+            if !self.activated.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.receive(owner)?;
+            self.dispatch_secure_field_probes(owner)?;
+            self.reconcile_secure_field(owner)?;
+            self.after_callback(owner)
+        });
     }
 }

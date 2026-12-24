@@ -35,7 +35,11 @@ const MAX_FAILED_ENDS: u32 = 8;
 /// `UpdateUIElement` 最大重试次数（不含递归调用导致的失败）。
 const MAX_UPDATES: u32 = 8;
 
-#[implement(ITfCandidateListUIElement)]
+#[implement(
+    ITfCandidateListUIElement,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
+)]
 struct CandidateList {
     state: Arc<ContextState>,
     page: Mutex<CandidatePage>,
@@ -47,6 +51,8 @@ struct CandidateList {
     _permit: edit_session::Permit,
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(CandidateList_Impl);
 
 impl CandidateList {
     fn page(&self) -> Result<std::sync::MutexGuard<'_, CandidatePage>> {

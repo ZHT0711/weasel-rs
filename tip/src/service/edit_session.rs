@@ -71,7 +71,7 @@ pub(super) enum Work {
     RememberCaret(Visit),
 }
 
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, windows_core::imp::IWeakReferenceSource, Agile = false)]
 pub(super) struct HostEdit {
     /// 指向所属 [`TextService`] 的原始指针，生命周期由 `owner` 持有的 COM 引用保证。
     service: *const TextService,
@@ -81,6 +81,8 @@ pub(super) struct HostEdit {
     permit: Option<Permit>,
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(HostEdit_Impl);
 
 impl Work {
     fn purpose(&self) -> Purpose {
@@ -111,7 +113,7 @@ impl HostEdit {
 
 impl Drop for HostEdit {
     fn drop(&mut self) {
-        self.withdraw();
+        boundary::cleanup(|| self.withdraw());
     }
 }
 

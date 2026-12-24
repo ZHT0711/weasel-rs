@@ -1959,7 +1959,7 @@ fn deactivating_during_an_edit_releases_the_thread_manager_at_once() {
     desk.wait_for("结束组字", || !desk.is_composing());
 }
 
-#[implement(ITfCompartmentEventSink)]
+#[implement(ITfCompartmentEventSink, Agile = false)]
 struct ReenterOnChange(Cell<Option<Box<dyn FnOnce()>>>);
 
 impl ITfCompartmentEventSink_Impl for ReenterOnChange_Impl {

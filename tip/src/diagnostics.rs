@@ -97,13 +97,22 @@ impl FaultState {
     /// 此路径不等待锁；锁竞争时仍保留故障门闩，但首因可能无法落入记录器。
     #[track_caller]
     pub(crate) fn mark(&self, reason: &'static str, code: u64) {
+        self.mark_at(Location::caller(), reason, code);
+    }
+
+    pub(crate) fn mark_at(
+        &self,
+        site: &'static Location<'static>,
+        reason: &'static str,
+        code: u64,
+    ) {
         if self.flag.swap(true, Ordering::AcqRel) {
             return;
         }
         let fault = Event {
             time: SystemTime::now(),
             thread: std::thread::current().id(),
-            site: Location::caller(),
+            site,
             kind: reason,
             value: code,
         };

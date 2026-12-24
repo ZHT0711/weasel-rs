@@ -66,6 +66,7 @@ fn not_implemented<T>() -> Result<T> {
     Err(Error::from_hresult(E_NOTIMPL))
 }
 
+// 服务及其回调持有当前 apartment 的 TSF 接口，不能启用默认的自由线程封送。
 #[implement(
     ITfTextInputProcessor,
     ITfTextInputProcessorEx,
@@ -77,7 +78,9 @@ fn not_implemented<T>() -> Result<T> {
     ITfCompositionSink,
     ITfActiveLanguageProfileNotifySink,
     ITfDisplayAttributeProvider,
-    ITfCompartmentEventSink
+    ITfCompartmentEventSink,
+    windows_core::imp::IWeakReferenceSource,
+    Agile = false
 )]
 /// 暴露 TSF 文本服务接口并持有线程单元内的上下文、调度器和连接状态。
 pub(crate) struct TextService {
@@ -126,6 +129,8 @@ pub(crate) struct TextService {
     /// 保证此 COM 服务实例存活期间实现模块不会卸载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(TextService_Impl);
 
 impl TextService {
     #[track_caller]
@@ -180,7 +185,7 @@ impl TextService {
 impl Drop for TextService {
     /// 最后一个 COM 持有者释放服务时执行可重入安全的内部拆卸。
     fn drop(&mut self) {
-        self.deactivate_internal();
+        boundary::cleanup(|| self.deactivate_internal());
     }
 }
 

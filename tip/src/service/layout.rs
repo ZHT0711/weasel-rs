@@ -254,7 +254,7 @@ impl TextService {
         result
     }
 }
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, windows_core::imp::IWeakReferenceSource, Agile = false)]
 /// 持有布局 ticket 的 TSF 只读会话；回调只发送仍与当前编辑状态相符的结果。
 pub(super) struct LayoutProbe {
     /// 持有目标文档上下文，使异步会话可安全读取状态。
@@ -269,6 +269,9 @@ pub(super) struct LayoutProbe {
     /// 保持实现 ITfEditSession 的 COM 模块在回调期间加载。
     _module: ModuleLease,
 }
+
+boundary::no_weak_reference!(LayoutProbe_Impl);
+
 impl ITfEditSession_Impl for LayoutProbe_Impl {
     /// 使用 TSF 读 cookie 查询当前组合几何，并在发送前复核其有效性。
     /// 暂时无法取得文本几何时静默放弃本次更新，不影响键入。
