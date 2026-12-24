@@ -1,22 +1,29 @@
 //! 在部署子进程初始化 Rust 与原生 DLL CRT 之前重定向标准流。
 //!
 //! 仅修改 tracing 配置或在 CRT 初始化后调用 `SetStdHandle`，都不能可靠屏蔽 librime
-//! 的输出。此包装进程以空标准流启动普通部署子进程；文件日志和数据目录锁仍由子进程
-//! 按常规部署流程管理。
+//! 的输出。此包装进程以空标准流启动普通部署或同步子进程；文件日志和数据目录锁仍由
+//! 子进程按常规流程管理。
 use std::{
     ffi::OsString,
     os::windows::process::CommandExt,
     process::{Command, ExitCode, Stdio},
 };
 
-/// 判断参数是否恰好表示静默普通部署。
+/// 返回静默包装器处理的数据操作模式参数。
 ///
-/// 两个参数可以任意顺序，但必须各自为 `--deploy` 与 `--silent`；其他选项或重复参数
-/// 均不属于此包装器处理的命令形式。
+/// 只接受 `--deploy` 与 `--sync`；其他选项不属于此包装器处理的命令形式。
+fn mode_argument(args: &[OsString]) -> Option<&'static str> {
+    ["--deploy", "--sync"]
+        .into_iter()
+        .find(|mode| args.iter().any(|arg| arg == *mode))
+}
+
+/// 判断参数是否恰好表示静默普通部署或静默同步。
+///
+/// 两个参数可以任意顺序，但必须各自为模式参数与 `--silent`；其他选项或重复参数均不
+/// 属于此包装器处理的命令形式。
 pub fn valid_arguments(args: &[OsString]) -> bool {
-    args.len() == 2
-        && args.iter().any(|arg| arg == "--deploy")
-        && args.iter().any(|arg| arg == "--silent")
+    args.len() == 2 && args.iter().any(|arg| arg == "--silent") && mode_argument(args).is_some()
 }
 
 /// 将子进程的标准输入、输出和错误流全部重定向到空设备后等待退出。
@@ -32,14 +39,17 @@ fn status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
         .status()
 }
 
-/// 以静默模式重新启动当前可执行文件的普通部署入口。
+/// 以静默模式重新启动当前可执行文件的普通部署或同步入口。
 ///
 /// `--silent` 只用于选择当前包装器，不会传递给子进程；子进程失败或无法启动时返回
-/// 失败退出码，只有部署子进程成功时返回成功码。
-pub fn run() -> ExitCode {
+/// 失败退出码，只有子进程成功时返回成功码。
+pub fn run(args: &[OsString]) -> ExitCode {
+    let Some(mode) = mode_argument(args) else {
+        return ExitCode::FAILURE;
+    };
     let result = std::env::current_exe().and_then(|exe| {
         // Do not forward --silent: only this parent is the redirection wrapper.
-        status(Command::new(exe).arg("--deploy"))
+        status(Command::new(exe).arg(mode))
     });
     match result {
         Ok(status) if status.success() => ExitCode::SUCCESS,
@@ -52,12 +62,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn silent_is_only_valid_for_plain_deployment() {
+    fn silent_is_only_valid_for_plain_deployment_or_sync() {
         let valid =
             |args: &[&str]| valid_arguments(&args.iter().map(OsString::from).collect::<Vec<_>>());
         assert!(valid(&["--deploy", "--silent"]));
         assert!(valid(&["--silent", "--deploy"]));
+        assert!(valid(&["--sync", "--silent"]));
+        assert!(valid(&["--silent", "--sync"]));
         assert!(!valid(&["--silent"]));
+        assert!(!valid(&["--sync"]));
+        assert!(!valid(&["--deploy", "--sync"]));
         assert!(!valid(&["--deploy-ui", "--silent"]));
         assert!(!valid(&["--deploy", "--silent", "--deploy-ui"]));
     }

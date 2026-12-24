@@ -44,6 +44,14 @@ impl OperationOutcome {
         }
     }
 
+    /// 操作成功且需要向用户展示结果。
+    fn completed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            failed: false,
+        }
+    }
+
     fn error(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -104,6 +112,7 @@ pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'sta
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
                     Operation::Deploy => deploy(&mut services),
+                    Operation::Sync => sync(&mut services),
                     Operation::Restart => restart_components(&mut services),
                     Operation::Stop => {
                         match stop_components(&mut services, "user stopped the service") {
@@ -224,81 +233,141 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
         Ok(())
     })();
 
-    let mut restoration = Ok(());
-    if services.server.is_none() && services.keeps_running {
-        // 部署 UI 崩溃后，其工作线程仍可能短暂持有 Rime 数据锁。
-        if !service_supervisor::is_stopping() {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match SingleInstance::acquire("server") {
-                    Ok(guard) => {
-                        drop(guard);
-                        break;
-                    }
-                    Err(weasel_common::process::SingleInstanceError::AlreadyRunning) => {
-                        if service_supervisor::is_stopping() || Instant::now() >= deadline {
-                            let error = workflow_result(
-                                result,
-                                Err(
-                                    "server instance lock remained busy; automatic retry deferred"
-                                        .into(),
-                                ),
-                            )
-                            .unwrap_err();
-                            service_supervisor::diagnostic(&error);
-                            return OperationOutcome::error(error);
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(lock_error) => {
-                        let error = workflow_result(
-                            result,
-                            Err(format!("无法确认部署进程已释放数据：{lock_error}")),
-                        )
-                        .unwrap_err();
-                        service_supervisor::diagnostic(&error);
-                        return OperationOutcome::error(error);
-                    }
-                }
-            }
-        }
-        if service_supervisor::is_stopping() {
-            let error =
-                workflow_result(result, Err("restoration skipped: broker is exiting".into()))
-                    .unwrap_err();
-            service_supervisor::diagnostic(&error);
-            return OperationOutcome::error(error);
-        }
-        match service_supervisor::start_child(
-            &services.paths.executable_directory,
-            "weasel-server.exe",
-            &[],
-        ) {
-            Ok(mut child) => {
-                service_supervisor::diagnostic(&format!(
-                    "ordinary server spawned pid={}",
-                    child.id()
-                ));
-                match service_supervisor::wait_for_server(&mut child) {
-                    Ok(()) => {
-                        service_supervisor::diagnostic("ordinary server answered readiness ping")
-                    }
-                    Err(error) => {
-                        service_supervisor::diagnostic(&error);
-                        restoration = Err(error);
-                    }
-                }
-                services.server = Some(child);
-            }
-            Err(error) => restoration = Err(format!("server restart failed: {error}")),
-        }
-    }
-    match workflow_result(result, restoration) {
+    match workflow_result(result, restore_server(services)) {
         Err(error) => {
             service_supervisor::diagnostic(&format!("deployment workflow failed: {error}"));
             OperationOutcome::error(format!("部署流程异常：\n{error}"))
         }
         Ok(()) => OperationOutcome::success(),
+    }
+}
+
+/// 用户数据同步的最长等待时间；超时后终止同步进程以释放用户数据锁。
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// 轮询同步进程退出状态的间隔。
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 在 server 让出所有权后运行静默同步子进程，并在结束后恢复普通 server。
+///
+/// 同步子进程独占用户数据锁，因此必须等它退出（或被终止）后才能恢复普通 server。
+fn sync(services: &mut OperationServices) -> OperationOutcome {
+    let result = (|| -> Result<(), String> {
+        service_supervisor::shutdown_server(services)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            use std::io::Write;
+
+            let mut log = ComponentLogger::for_paths(&services.paths, "broker-sync")
+                .map_err(|error| error.to_string())?;
+            let mut child = tokio::process::Command::new(
+                services
+                    .paths
+                    .executable_directory
+                    .join("weasel-server.exe"),
+            )
+            .args(["--sync", "--silent"])
+            .current_dir(&services.paths.executable_directory)
+            .creation_flags(CREATE_NO_WINDOW as u32)
+            // 超时或 broker 退出时必须结束子进程，否则它会一直持有用户数据锁。
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start user data sync: {error}"))?;
+            let _ = writeln!(log, "[broker] user data sync started pid={:?}", child.id());
+            let deadline = Instant::now() + SYNC_TIMEOUT;
+            let status = loop {
+                if service_supervisor::is_stopping() {
+                    return Err("broker shutdown interrupted user data sync".to_owned());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("user data sync timed out after {SYNC_TIMEOUT:?}"));
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => tokio::time::sleep(SYNC_POLL_INTERVAL).await,
+                    Err(error) => {
+                        return Err(format!("could not wait for user data sync: {error}"));
+                    }
+                }
+            };
+            let _ = writeln!(log, "[broker] user data sync exited with {status}");
+            let _ = log.flush();
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "同步进程退出码为 {:?}，详见日志目录中的 sync 日志。",
+                    status.code()
+                ))
+            }
+        })
+    })();
+
+    match (result, restore_server(services)) {
+        (Ok(()), Ok(())) => OperationOutcome::completed("用户数据已同步。"),
+        (Err(error), Ok(())) => OperationOutcome::error(format!("同步用户数据失败：\n{error}")),
+        (Ok(()), Err(error)) => {
+            OperationOutcome::error(format!("同步已完成，但算法服务恢复失败：\n{error}"))
+        }
+        (Err(sync_error), Err(restore_error)) => OperationOutcome::error(format!(
+            "同步用户数据失败：\n{sync_error}\n算法服务恢复失败：\n{restore_error}"
+        )),
+    }
+}
+
+/// 部署或同步结束后等待数据操作进程释放 server 实例锁，并在需要时恢复普通 server。
+///
+/// 数据操作进程可能仍短暂持有 Rime 数据锁；锁未释放或重启失败时返回错误，由调用方
+/// 决定如何向用户报告，监控器随后会按退避策略继续尝试拉起 server。
+fn restore_server(services: &mut OperationServices) -> Result<(), String> {
+    if services.server.is_some() || !services.keeps_running {
+        return Ok(());
+    }
+    if service_supervisor::is_stopping() {
+        return Err("restoration skipped: broker is exiting".into());
+    }
+    // 部署 UI 或同步进程崩溃后，其工作线程仍可能短暂持有 Rime 数据锁。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match SingleInstance::acquire("server") {
+            Ok(guard) => {
+                drop(guard);
+                break;
+            }
+            Err(weasel_common::process::SingleInstanceError::AlreadyRunning) => {
+                if service_supervisor::is_stopping() || Instant::now() >= deadline {
+                    return Err(
+                        "server instance lock remained busy; automatic retry deferred".into(),
+                    );
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(lock_error) => {
+                return Err(format!("无法确认数据操作进程已释放数据：{lock_error}"));
+            }
+        }
+    }
+    match service_supervisor::start_child(
+        &services.paths.executable_directory,
+        "weasel-server.exe",
+        &[],
+    ) {
+        Ok(mut child) => {
+            service_supervisor::diagnostic(&format!("ordinary server spawned pid={}", child.id()));
+            let ready = service_supervisor::wait_for_server(&mut child);
+            match &ready {
+                Ok(()) => service_supervisor::diagnostic("ordinary server answered readiness ping"),
+                Err(error) => service_supervisor::diagnostic(error),
+            }
+            services.server = Some(child);
+            ready
+        }
+        Err(error) => Err(format!("server restart failed: {error}")),
     }
 }
 

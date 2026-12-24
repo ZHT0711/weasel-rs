@@ -387,7 +387,7 @@ fn main() -> std::process::ExitCode {
             // Silent mode must not leak even argument errors to inherited handles.
             return std::process::ExitCode::FAILURE;
         }
-        return silent_deploy::run();
+        return silent_deploy::run(&args);
     }
     match run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -401,11 +401,12 @@ fn main() -> std::process::ExitCode {
 #[tokio::main]
 /// 根据命令行模式启动部署界面、独立部署任务或常驻服务。
 ///
-/// 常驻服务使用单实例锁；部署在具名线程中持有用户数据锁，线程错误和 panic
+/// 常驻服务使用单实例锁；部署与同步在具名线程中持有用户数据锁，线程错误和 panic
 /// 都会转换为启动错误。
 async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let deploy_ui_mode = args.iter().any(|arg| arg == "--deploy-ui");
     let deploy_mode = args.iter().any(|arg| arg == "--deploy");
+    let sync_mode = args.iter().any(|arg| arg == "--sync");
     let paths = RuntimePaths::discover()?;
     paths.ensure()?;
     if deploy_ui_mode {
@@ -415,23 +416,32 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
     let _instance = match SingleInstance::acquire("server") {
         Ok(instance) => instance,
         Err(error) => {
-            if deploy_mode {
+            if deploy_mode || sync_mode {
                 return Err(error.into());
             }
             tracing::info!("server instance already running");
             return Ok(());
         }
     };
-    if deploy_mode {
+    if deploy_mode || sync_mode {
         return std::thread::Builder::new()
-            .name("rime-deploy".into())
+            .name("rime-data-operation".into())
             .spawn(move || {
                 let _data_lock = data_lock::DataLock::acquire(&paths.user_data)?;
-                init_logging(&paths, "deploy")?;
-                librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
+                if sync_mode {
+                    init_logging(&paths, "sync")?;
+                    librime::Librime::sync(
+                        &paths.executable_directory,
+                        &paths.user_data,
+                        &paths.logs,
+                    )
+                } else {
+                    init_logging(&paths, "deploy")?;
+                    librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
+                }
             })?
             .join()
-            .map_err(|_| "deployment thread panicked")?
+            .map_err(|_| "data operation thread panicked")?
             .map_err(Into::into);
     }
     serve(paths).await.map_err(Into::into)

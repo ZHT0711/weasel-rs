@@ -245,7 +245,10 @@ fn show_menu(window: HWND) {
             let disabled = busy
                 && matches!(
                     id,
-                    command_menu::DEPLOY | command_menu::RESTART | command_menu::SERVICE
+                    command_menu::DEPLOY
+                        | command_menu::RESTART
+                        | command_menu::SERVICE
+                        | command_menu::SYNC
                 );
             let checked = running && id == command_menu::SERVICE;
             let flags = if id == 0 {
@@ -290,6 +293,7 @@ fn handle_command(window: HWND, command: u32) {
         }
         command_menu::DIAGNOSTICS => show_diagnostics(window),
         command_menu::DEPLOY => begin_operation(window, Operation::Deploy),
+        command_menu::SYNC => begin_operation(window, Operation::Sync),
         command_menu::RESTART => begin_operation(window, Operation::Restart),
         command_menu::SERVICE => {
             let operation = if service_supervisor::is_running() {

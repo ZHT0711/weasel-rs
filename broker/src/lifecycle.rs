@@ -12,7 +12,9 @@ pub enum Operation {
     Idle,
     /// 部署过程中暂停 server 监控，但继续监控 renderer。
     Deploy,
-    /// 在服务已停止状态下执行部署，部署完成后仍保持停止状态。
+    /// 同步用户数据过程中暂停 server 监控，但继续监控 renderer。
+    Sync,
+    /// 在服务已停止状态下执行部署或同步，完成后仍保持停止状态。
     DeployWhileStopped,
     /// 正在重启服务，不执行常规存活监控。
     Restart,
@@ -32,7 +34,7 @@ impl Operation {
 
     /// 当前操作是否允许监督 renderer。
     pub fn monitors_renderer(self) -> bool {
-        matches!(self, Self::Idle | Self::Deploy)
+        matches!(self, Self::Idle | Self::Deploy | Self::Sync)
     }
 
     /// 当前操作是否需要同时接管并停止 renderer。
@@ -42,7 +44,7 @@ impl Operation {
 
     /// 根据当前状态与请求的操作，计算进入的新状态。
     pub fn begin(self, operation: Self) -> Self {
-        if self == Self::Stop && operation == Self::Deploy {
+        if self == Self::Stop && matches!(operation, Self::Deploy | Self::Sync) {
             Self::DeployWhileStopped
         } else {
             operation
@@ -186,6 +188,8 @@ mod tests {
     fn deployment_preserves_renderer_supervision() {
         assert!(!Operation::Deploy.monitors_server());
         assert!(Operation::Deploy.monitors_renderer());
+        assert!(!Operation::Sync.monitors_server());
+        assert!(Operation::Sync.monitors_renderer());
         for operation in [Operation::Restart, Operation::Stop, Operation::Shutdown] {
             assert!(!operation.monitors_server());
             assert!(!operation.monitors_renderer());
@@ -211,6 +215,10 @@ mod tests {
             assert_ne!(restarting.finished(failed), Operation::Stop);
         }
         assert_eq!(Operation::Idle.begin(Operation::Deploy), Operation::Deploy);
+        assert_eq!(
+            Operation::Stop.begin(Operation::Sync),
+            Operation::DeployWhileStopped
+        );
     }
 
     #[test]
