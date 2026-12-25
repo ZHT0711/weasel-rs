@@ -3,6 +3,7 @@
 mod api;
 mod loader;
 mod raw;
+mod sync;
 
 use std::{
     ffi::{CStr, CString},
@@ -16,6 +17,14 @@ use weasel_common::message::{
 };
 
 use self::loader::RimeLibrary;
+
+/// 真实 librime 的状态由整个进程共享，部署、同步和输入测试必须依次执行。
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 const RIME_TRUE: std::os::raw::c_int = 1;
 const MAX_CANDIDATES: usize = 256;
@@ -57,10 +66,9 @@ fn candidate_count(count: i32) -> Option<usize> {
         .filter(|&count| count <= MAX_CANDIDATES)
 }
 
-/// 将路径转换为 C 字符串；包含 NUL 字节时返回可诊断错误。
-fn path_string(path: &Path) -> Result<CString, String> {
+fn path_string(path: &Path, kind: &str) -> Result<CString, String> {
     CString::new(path.to_string_lossy().as_bytes())
-        .map_err(|error| format!("invalid user data directory path: {error}"))
+        .map_err(|error| format!("invalid {kind} directory path: {error}"))
 }
 
 /// 已加载并初始化的 librime 引擎句柄。
@@ -75,12 +83,10 @@ struct Engine {
     api: RimeLibraryApi,
     /// 生产实例持有 DLL；仅使用伪造函数表的单元测试为 `None`。
     _library: Option<RimeLibrary>,
-    /// 传给 librime 的应用名，其存储须覆盖引擎生命周期。
-    app_name: CString,
-    /// 传给 librime 的共享数据目录，其存储须覆盖引擎生命周期。
-    shared_data_dir: CString,
-    /// 传给 librime 的用户数据目录，其存储须覆盖引擎生命周期。
-    user_data_dir: CString,
+    /// RimeTraits 引用的路径必须存活到 finalize 完成。
+    _shared_data_dir: CString,
+    _user_data_dir: CString,
+    _log_dir: Option<CString>,
 }
 
 /// 一个独立的 librime 输入会话。
@@ -111,111 +117,75 @@ enum ApiPurpose {
     Run,
 }
 
-impl Librime {
-    /// 加载并初始化 `base_dir/rime.dll`，配置共享数据和用户数据目录。
-    ///
-    /// DLL、API 表、路径或必需入口不可用时返回错误。成功后返回的引擎由其会话
-    /// 共同持有；最后一个持有者释放时调用 `finalize` 并卸载 DLL。
-    pub fn load(base_dir: &Path, user_data_dir: &Path) -> Result<Self, String> {
+impl Engine {
+    /// 所有模式共享 DLL、路径和 finalize 的生命周期，只有运行模式启动会话服务。
+    fn open(
+        base_dir: &Path,
+        user_data_dir: &Path,
+        purpose: ApiPurpose,
+        log_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let library = RimeLibrary::load(&base_dir.join("rime.dll"))?;
-        let api = unsafe { RimeLibraryApi::load(library.api().as_ptr(), ApiPurpose::Run)? };
-        let app_name = CString::new("rime.weasel-rs").expect("static app name has no NUL");
-        let shared_data_dir = CString::new(base_dir.join("rime-data").to_string_lossy().as_bytes())
-            .map_err(|error| format!("invalid shared data directory path: {error}"))?;
-        let user_data_dir = path_string(user_data_dir)?;
+        let api = unsafe { RimeLibraryApi::load(library.api().as_ptr(), purpose)? };
+        let shared_data_dir = path_string(&base_dir.join("rime-data"), "shared data")?;
+        let user_data_dir = path_string(user_data_dir, "user data")?;
+        let log_dir = log_dir.map(|path| path_string(path, "log")).transpose()?;
         let mut traits: raw::RimeTraits = unsafe { std::mem::zeroed() };
         traits.data_size = struct_data_size::<raw::RimeTraits>();
-        traits.shared_data_dir = shared_data_dir.as_ptr().cast();
-        traits.user_data_dir = user_data_dir.as_ptr().cast();
-        traits.app_name = app_name.as_ptr().cast();
-
-        unsafe {
-            api.required("setup", (*api.api).setup)?(&mut traits);
-            api.required("initialize", (*api.api).initialize)?(&mut traits);
+        traits.shared_data_dir = shared_data_dir.as_ptr();
+        traits.user_data_dir = user_data_dir.as_ptr();
+        traits.app_name = c"rime.weasel-rs".as_ptr();
+        if let Some(path) = &log_dir {
+            traits.log_dir = path.as_ptr();
         }
 
+        unsafe {
+            let initialize = match purpose {
+                ApiPurpose::Run => api.required("initialize", api.api.initialize)?,
+                ApiPurpose::Deploy | ApiPurpose::Sync => {
+                    api.required("deployer_initialize", api.api.deployer_initialize)?
+                }
+            };
+            api.required("setup", api.api.setup)?(&mut traits);
+            initialize(&mut traits);
+        }
         Ok(Self {
-            inner: Rc::new(Engine {
-                api,
-                _library: Some(library),
-                app_name,
-                shared_data_dir,
+            api,
+            _library: Some(library),
+            _shared_data_dir: shared_data_dir,
+            _user_data_dir: user_data_dir,
+            _log_dir: log_dir,
+        })
+    }
+}
+
+impl Librime {
+    /// 加载常驻引擎；最后一个会话和引擎句柄释放后才卸载 DLL。
+    pub fn load(base_dir: &Path, user_data_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            inner: Rc::new(Engine::open(
+                base_dir,
                 user_data_dir,
-            }),
+                ApiPurpose::Run,
+                None,
+            )?),
         })
     }
 
-    /// 执行一次独立的 librime 数据部署流程。
-    ///
-    /// 成功完成部署后先调用 `finalize` 再返回；部署函数返回非真值、必需入口
-    /// 缺失或加载/路径配置失败时返回错误。
+    /// 部署时用空日志路径，让部署 UI 从 stderr 收集 librime 的输出。
     pub fn deploy(base_dir: &Path, user_data_dir: &Path) -> Result<(), String> {
-        let library = RimeLibrary::load(&base_dir.join("rime.dll"))?;
-        let api = unsafe { RimeLibraryApi::load(library.api().as_ptr(), ApiPurpose::Deploy)? };
-        let app_name = CString::new("rime.weasel-rs").expect("static app name has no NUL");
-        let shared_data_dir = CString::new(base_dir.join("rime-data").to_string_lossy().as_bytes())
-            .map_err(|error| format!("invalid shared data directory path: {error}"))?;
-        let user_data_dir = path_string(user_data_dir)?;
-        let log_dir = CString::new("").expect("empty string has no NUL");
-        let mut traits: raw::RimeTraits = unsafe { std::mem::zeroed() };
-        traits.data_size = struct_data_size::<raw::RimeTraits>();
-        traits.shared_data_dir = shared_data_dir.as_ptr().cast();
-        traits.user_data_dir = user_data_dir.as_ptr().cast();
-        traits.app_name = app_name.as_ptr().cast();
-        traits.log_dir = log_dir.as_ptr().cast();
-
-        unsafe {
-            api.required("setup", (*api.api).setup)?(&mut traits);
-            api.required("deployer_initialize", (*api.api).deployer_initialize)?(&mut traits);
-            let deployed = api.required("deploy", (*api.api).deploy)?() == RIME_TRUE;
-            api.required("finalize", (*api.api).finalize)?();
-            if deployed {
-                Ok(())
-            } else {
-                Err("librime deploy returned failure".to_owned())
-            }
-        }
-    }
-
-    /// 执行一次独立的 librime 用户数据同步流程。
-    ///
-    /// 同步把用户词典与配置备份写入同步目录，并合并其中的其他设备快照。维护任务在
-    /// librime 自己的线程中执行，本函数等待其结束后才调用 `finalize`；同步函数返回
-    /// 非真值、必需入口缺失或加载/路径配置失败时返回错误。librime 的同步日志写入
-    /// `log_dir`，因为静默同步进程没有可用的标准错误输出。
-    pub fn sync(base_dir: &Path, user_data_dir: &Path, log_dir: &Path) -> Result<(), String> {
-        let library = RimeLibrary::load(&base_dir.join("rime.dll"))?;
-        let api = unsafe { RimeLibraryApi::load(library.api().as_ptr(), ApiPurpose::Sync)? };
-        let app_name = CString::new("rime.weasel-rs").expect("static app name has no NUL");
-        let shared_data_dir = CString::new(base_dir.join("rime-data").to_string_lossy().as_bytes())
-            .map_err(|error| format!("invalid shared data directory path: {error}"))?;
-        let user_data_dir = path_string(user_data_dir)?;
-        let log_dir = CString::new(log_dir.to_string_lossy().as_bytes())
-            .map_err(|error| format!("invalid log directory path: {error}"))?;
-        let mut traits: raw::RimeTraits = unsafe { std::mem::zeroed() };
-        traits.data_size = struct_data_size::<raw::RimeTraits>();
-        traits.shared_data_dir = shared_data_dir.as_ptr().cast();
-        traits.user_data_dir = user_data_dir.as_ptr().cast();
-        traits.app_name = app_name.as_ptr().cast();
-        traits.log_dir = log_dir.as_ptr().cast();
-
-        unsafe {
-            api.required("setup", (*api.api).setup)?(&mut traits);
-            api.required("deployer_initialize", (*api.api).deployer_initialize)?(&mut traits);
-            let started = api.required("sync_user_data", (*api.api).sync_user_data)?() == RIME_TRUE;
-            // 维护任务在后台线程执行；启动失败时没有任务需要等待。
-            if started {
-                api.required(
-                    "join_maintenance_thread",
-                    (*api.api).join_maintenance_thread,
-                )?();
-            }
-            api.required("finalize", (*api.api).finalize)?();
-            if started {
-                Ok(())
-            } else {
-                Err("librime sync_user_data returned failure".to_owned())
-            }
+        let engine = Engine::open(
+            base_dir,
+            user_data_dir,
+            ApiPurpose::Deploy,
+            Some(Path::new("")),
+        )?;
+        let api = &engine.api;
+        let deployed = unsafe { api.required("deploy", api.api.deploy)?() };
+        if deployed == RIME_TRUE {
+            Ok(())
+        } else {
+            Err("librime deploy returned failure".to_owned())
         }
     }
 
@@ -224,7 +194,7 @@ impl Librime {
     /// 返回的会话会持有引擎，因此可以独立于 `Librime` 变量继续使用。
     pub fn new_session(&self) -> Result<RimeSession, String> {
         let api = self.inner.api.clone();
-        let id = unsafe { api.required("create_session", (*api.api).create_session)?() };
+        let id = unsafe { api.required("create_session", api.api.create_session)?() };
         if id == 0 {
             return Err("librime create_session returned zero".to_owned());
         }
@@ -238,15 +208,9 @@ impl Librime {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let api = &self.api;
-        unsafe {
-            if let Ok(finalize) = api.required("finalize", (*api.api).finalize) {
-                finalize();
-            }
+        if let Some(finalize) = self.api.api.finalize {
+            unsafe { finalize() };
         }
-        let _ = &self.app_name;
-        let _ = &self.shared_data_dir;
-        let _ = &self.user_data_dir;
     }
 }
 
@@ -608,9 +572,9 @@ mod input_mode_tests {
                     api: Rc::new(table),
                 },
                 _library: None,
-                app_name: CString::default(),
-                shared_data_dir: CString::default(),
-                user_data_dir: CString::default(),
+                _shared_data_dir: CString::default(),
+                _user_data_dir: CString::default(),
+                _log_dir: None,
             }),
         }
     }

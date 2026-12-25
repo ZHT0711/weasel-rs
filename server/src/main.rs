@@ -13,10 +13,10 @@ mod deploy_telemetry;
 mod deploy_ui;
 mod engine;
 mod input;
+mod launch;
 mod librime;
 mod renderer_bridge;
 mod session_route;
-mod silent_deploy;
 mod ui_bindings;
 mod worker;
 
@@ -35,7 +35,7 @@ use weasel_common::{
         Envelope, Failure, FailureCode, PeerRole, Pong, QueryConfig, ShutdownResponse,
         UserNotification, UserNotificationSeverity, envelope::Payload,
     },
-    process::{RuntimePaths, SingleInstance},
+    process::{RuntimePaths, SingleInstance, SingleInstanceError},
     rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
 };
 /// 可同时接纳的活动客户端上限；等待接纳的连接另受 `admission::PENDING_LIMIT` 限制。
@@ -371,80 +371,45 @@ async fn read_connection(
     }
 }
 
-/// 解析服务启动参数并映射启动结果为进程退出码。
-///
-/// 静默部署模式不向继承句柄输出参数错误；普通模式将启动失败写入标准错误。
+/// 静默命令连参数错误也不能写入继承的标准流。
 fn main() -> std::process::ExitCode {
-    let args = match weasel_common::service_owner::take_launch_args(std::env::args_os().skip(1)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-    if args.iter().any(|arg| arg == "--silent") {
-        if !silent_deploy::valid_arguments(&args) {
-            // Silent mode must not leak even argument errors to inherited handles.
-            return std::process::ExitCode::FAILURE;
-        }
-        return silent_deploy::run(&args);
-    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let silent = args.iter().any(|arg| arg == "--silent");
     match run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:?}");
+            if !silent {
+                eprintln!("Error: {error}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-#[tokio::main]
-/// 根据命令行模式启动部署界面、独立部署任务或常驻服务。
-///
-/// 常驻服务使用单实例锁；部署与同步在具名线程中持有用户数据锁，线程错误和 panic
-/// 都会转换为启动错误。
-async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let deploy_ui_mode = args.iter().any(|arg| arg == "--deploy-ui");
-    let deploy_mode = args.iter().any(|arg| arg == "--deploy");
-    let sync_mode = args.iter().any(|arg| arg == "--sync");
-    let paths = RuntimePaths::discover()?;
-    paths.ensure()?;
-    if deploy_ui_mode {
-        init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
-        return deploy_ui::run().map_err(Into::into);
-    }
-    let _instance = match SingleInstance::acquire("server") {
-        Ok(instance) => instance,
-        Err(error) => {
-            if deploy_mode || sync_mode {
-                return Err(error.into());
-            }
-            tracing::info!("server instance already running");
-            return Ok(());
+fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    use launch::Mode;
+    let args = weasel_common::service_owner::take_launch_args(args)?;
+    match Mode::parse(&args).ok_or("invalid server arguments")? {
+        Mode::Silent(operation) => operation.run_silent()?,
+        Mode::Data(operation) => operation.run(RuntimePaths::discover()?)?,
+        Mode::DeployUi => {
+            let paths = RuntimePaths::discover()?;
+            paths.ensure()?;
+            init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
+            deploy_ui::run()?;
         }
-    };
-    if deploy_mode || sync_mode {
-        return std::thread::Builder::new()
-            .name("rime-data-operation".into())
-            .spawn(move || {
-                let _data_lock = data_lock::DataLock::acquire(&paths.user_data)?;
-                if sync_mode {
-                    init_logging(&paths, "sync")?;
-                    librime::Librime::sync(
-                        &paths.executable_directory,
-                        &paths.user_data,
-                        &paths.logs,
-                    )
-                } else {
-                    init_logging(&paths, "deploy")?;
-                    librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
-                }
-            })?
-            .join()
-            .map_err(|_| "data operation thread panicked")?
-            .map_err(Into::into);
+        Mode::Serve => {
+            let paths = RuntimePaths::discover()?;
+            paths.ensure()?;
+            let _instance = match SingleInstance::acquire("server") {
+                Ok(guard) => guard,
+                Err(SingleInstanceError::AlreadyRunning) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            serve(paths)?;
+        }
     }
-    serve(paths).await.map_err(Into::into)
+    Ok(())
 }
 
 /// 按运行时路径为指定组件安装日志订阅器。
@@ -464,6 +429,7 @@ fn init_logging(paths: &RuntimePaths, component: &str) -> Result<(), String> {
 ///
 /// 监听器错误会在引擎完成关闭后返回；broker 失联、收到关闭请求或引擎结束则进入
 /// 清理流程。关闭响应最多排空 250 毫秒，连接读取任务与渲染桥接任务都会被终止并汇合。
+#[tokio::main]
 async fn serve(paths: RuntimePaths) -> Result<(), String> {
     let (parent_exit, mut parent_dead) = tokio::sync::oneshot::channel();
     let _parent_watch = weasel_common::service_owner::ParentWatch::start(move || {

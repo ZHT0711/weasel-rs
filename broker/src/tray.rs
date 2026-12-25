@@ -7,7 +7,10 @@ use std::{
 };
 
 use crate::{
-    bindings::*, lifecycle::Operation, operations, service_supervisor, settings_rpc::SettingsStore,
+    bindings::*,
+    lifecycle::{Maintenance, Operation},
+    operations, service_supervisor,
+    settings_rpc::SettingsStore,
 };
 use weasel_common::{
     command_menu,
@@ -292,8 +295,10 @@ fn handle_command(window: HWND, command: u32) {
             show_about(window, &weasel_common::about::information("broker"));
         }
         command_menu::DIAGNOSTICS => show_diagnostics(window),
-        command_menu::DEPLOY => begin_operation(window, Operation::Deploy),
-        command_menu::SYNC => begin_operation(window, Operation::Sync),
+        command_menu::DEPLOY => {
+            begin_operation(window, Operation::Maintenance(Maintenance::Deploy))
+        }
+        command_menu::SYNC => begin_operation(window, Operation::Maintenance(Maintenance::Sync)),
         command_menu::RESTART => begin_operation(window, Operation::Restart),
         command_menu::SERVICE => {
             let operation = if service_supervisor::is_running() {
@@ -342,7 +347,7 @@ fn post_operation_complete(window: HWND) {
     }
 }
 
-/// 取出并显示后台操作结果；成功结果无需弹窗。
+/// 取出后台操作结果，显示非空提示。
 fn show_operation_result(window: HWND) {
     let Some(result) = operations::take_result() else {
         return;
@@ -371,7 +376,7 @@ fn show_operation_result(window: HWND) {
 fn show_diagnostics(window: HWND) {
     let mut info = weasel_common::about::information("broker");
     info.push_str(&format!(
-        "\n\n正在部署/重启：{}\n正在退出：{}\n{}",
+        "\n\n后台操作进行中：{}\n正在退出：{}\n{}",
         operations::is_busy(),
         service_supervisor::is_stopping(),
         service_supervisor::diagnostic_summary()

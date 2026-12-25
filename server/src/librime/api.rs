@@ -9,8 +9,8 @@ use std::{
 impl RimeLibraryApi {
     /// 按 `data_size` 安全读取 API 表前缀，并验证指定用途的必需入口。
     ///
-    /// 部署用途只要求设置、最终化及部署入口；同步用途要求设置、最终化、部署器
-    /// 初始化及同步入口；运行用途还要求会话、按键处理、组合操作和状态读取及其
+    /// 部署与同步都需要部署器初始化；同步还需注册完成通知并等待维护线程。
+    /// 运行用途需要会话、按键处理、组合操作和状态读取及其
     /// 配对释放入口。候选选择和翻页入口允许旧引擎缺省。`get_version` 不用于判定
     /// 结构布局，ABI 边界以 `data_size` 为准。
     ///
@@ -47,6 +47,7 @@ impl RimeLibraryApi {
         field!(finalize);
         field!(deployer_initialize);
         field!(deploy);
+        field!(set_notification_handler);
         field!(sync_user_data);
         field!(join_maintenance_thread);
         field!(create_session);
@@ -73,27 +74,36 @@ impl RimeLibraryApi {
             )+ };
         }
         required!(setup, finalize);
-        if purpose == ApiPurpose::Deploy {
-            required!(deployer_initialize, deploy);
-        } else if purpose == ApiPurpose::Sync {
-            required!(deployer_initialize, sync_user_data, join_maintenance_thread);
-        } else {
-            required!(
-                initialize,
-                create_session,
-                destroy_session,
-                process_key,
-                commit_composition,
-                clear_composition,
-                get_commit,
-                free_commit,
-                get_context,
-                free_context,
-                get_status,
-                free_status,
-                get_option,
-                set_option
-            );
+        match purpose {
+            ApiPurpose::Deploy => {
+                required!(deployer_initialize, deploy);
+            }
+            ApiPurpose::Sync => {
+                required!(
+                    deployer_initialize,
+                    sync_user_data,
+                    join_maintenance_thread,
+                    set_notification_handler
+                );
+            }
+            ApiPurpose::Run => {
+                required!(
+                    initialize,
+                    create_session,
+                    destroy_session,
+                    process_key,
+                    commit_composition,
+                    clear_composition,
+                    get_commit,
+                    free_commit,
+                    get_context,
+                    free_context,
+                    get_status,
+                    free_status,
+                    get_option,
+                    set_option
+                );
+            }
         }
         // Candidate selection and change_page remain optional for older engines.
         Ok(Self {
@@ -118,6 +128,18 @@ mod tests {
         1
     }
     unsafe extern "C" fn join_maintenance_thread() {}
+    unsafe extern "C" fn set_notification_handler(
+        handler: raw::RimeNotificationHandler,
+        context: *mut std::ffi::c_void,
+    ) {
+        if let Some(notify) = handler {
+            // 其他会话和非终态通知不能充当同步的完成结果。
+            unsafe {
+                notify(context, 1, c"deploy".as_ptr(), c"success".as_ptr());
+                notify(context, 0, c"deploy".as_ptr(), c"start".as_ptr());
+            }
+        }
+    }
 
     fn deploy_table() -> raw::RimeApi {
         let mut table: raw::RimeApi = unsafe { std::mem::zeroed() };
@@ -152,14 +174,30 @@ mod tests {
         let mut table = deploy_table();
         table.sync_user_data = Some(sync_user_data);
         table.join_maintenance_thread = Some(join_maintenance_thread);
-        assert!(unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }.is_ok());
         // 其他用途不要求同步入口。
         assert!(unsafe { RimeLibraryApi::load(&table, ApiPurpose::Deploy) }.is_ok());
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }
+            .err()
+            .unwrap();
+        assert!(error.contains("set_notification_handler"));
+        table.set_notification_handler = Some(set_notification_handler);
+        assert!(unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }.is_ok());
         table.join_maintenance_thread = None;
         let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }
             .err()
             .unwrap();
         assert!(error.contains("join_maintenance_thread"));
+    }
+
+    #[test]
+    fn started_sync_without_a_final_notification_is_not_successful() {
+        let mut table = deploy_table();
+        table.sync_user_data = Some(sync_user_data);
+        table.join_maintenance_thread = Some(join_maintenance_thread);
+        table.set_notification_handler = Some(set_notification_handler);
+        let api = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }.unwrap();
+        let error = api.sync_user_data().unwrap_err();
+        assert!(error.contains("did not report a sync result"));
     }
 
     #[test]

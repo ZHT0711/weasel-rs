@@ -1,8 +1,15 @@
-//! broker 生命周期状态、服务重启退避以及部署和关闭结果的归并规则。
+//! broker 生命周期状态、服务重启退避以及维护和关闭结果的归并规则。
 //!
 //! 这些纯状态逻辑让监督器能依据当前操作决定监控范围，并保留足够的错误信息
 //! 向调用方报告部署、恢复和子进程退出结果。
 use std::time::{Duration, Instant};
+
+/// 维护用户数据时由独立进程暂时接管 server 的数据目录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maintenance {
+    Deploy,
+    Sync,
+}
 
 /// broker 当前执行的操作，决定 server 与 renderer 是否继续受监督。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10,12 +17,10 @@ pub enum Operation {
     /// 空闲状态；同时监控 server 和 renderer。
     #[default]
     Idle,
-    /// 部署过程中暂停 server 监控，但继续监控 renderer。
-    Deploy,
-    /// 同步用户数据过程中暂停 server 监控，但继续监控 renderer。
-    Sync,
+    /// 维护过程中暂停 server 监控，但继续监控 renderer。
+    Maintenance(Maintenance),
     /// 在服务已停止状态下执行部署或同步，完成后仍保持停止状态。
-    DeployWhileStopped,
+    MaintenanceWhileStopped,
     /// 正在重启服务，不执行常规存活监控。
     Restart,
     /// 用户主动停止服务，在重新启动前不再自动拉起。
@@ -34,7 +39,7 @@ impl Operation {
 
     /// 当前操作是否允许监督 renderer。
     pub fn monitors_renderer(self) -> bool {
-        matches!(self, Self::Idle | Self::Deploy | Self::Sync)
+        matches!(self, Self::Idle | Self::Maintenance(_))
     }
 
     /// 当前操作是否需要同时接管并停止 renderer。
@@ -44,8 +49,8 @@ impl Operation {
 
     /// 根据当前状态与请求的操作，计算进入的新状态。
     pub fn begin(self, operation: Self) -> Self {
-        if self == Self::Stop && matches!(operation, Self::Deploy | Self::Sync) {
-            Self::DeployWhileStopped
+        if matches!(self, Self::Stop | Self::Failed) && matches!(operation, Self::Maintenance(_)) {
+            Self::MaintenanceWhileStopped
         } else {
             operation
         }
@@ -55,7 +60,7 @@ impl Operation {
     pub fn finished(self, failed: bool) -> Self {
         match self {
             Self::Stop if !failed => Self::Stop,
-            Self::DeployWhileStopped => Self::Stop,
+            Self::MaintenanceWhileStopped => Self::Stop,
             Self::Restart if failed => Self::Failed,
             _ => Self::Idle,
         }
@@ -65,7 +70,7 @@ impl Operation {
     pub fn is_running(self) -> bool {
         !matches!(
             self,
-            Self::Stop | Self::DeployWhileStopped | Self::Failed | Self::Shutdown
+            Self::Stop | Self::MaintenanceWhileStopped | Self::Failed | Self::Shutdown
         )
     }
 }
@@ -149,20 +154,23 @@ pub fn shutdown_error_result(
     }
 }
 
-/// 合并部署与服务恢复结果，确保任一阶段的失败都不会被另一阶段的成功覆盖。
+/// 合并数据操作与服务恢复结果，保留两个阶段各自的失败原因。
 pub fn workflow_result(
-    deployment: Result<(), String>,
+    task: Maintenance,
+    result: Result<(), String>,
     restoration: Result<(), String>,
 ) -> Result<(), String> {
-    match (deployment, restoration) {
+    let action = match task {
+        Maintenance::Deploy => "部署",
+        Maintenance::Sync => "同步用户数据",
+    };
+    match (result, restoration) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(format!("{error}\nService restored.")),
-        (Ok(()), Err(error)) => Err(format!(
-            "Deployment succeeded; service restoration failed: {error}"
+        (Err(error), Ok(())) => Err(format!("{action}失败：\n{error}")),
+        (Ok(()), Err(error)) => Err(format!("{action}已完成，但算法服务恢复失败：\n{error}")),
+        (Err(error), Err(restore)) => Err(format!(
+            "{action}失败：\n{error}\n算法服务恢复失败：\n{restore}"
         )),
-        (Err(deploy), Err(restore)) => {
-            Err(format!("{deploy}\nService restoration failed: {restore}"))
-        }
     }
 }
 
@@ -185,11 +193,14 @@ mod tests {
     }
 
     #[test]
-    fn deployment_preserves_renderer_supervision() {
-        assert!(!Operation::Deploy.monitors_server());
-        assert!(Operation::Deploy.monitors_renderer());
-        assert!(!Operation::Sync.monitors_server());
-        assert!(Operation::Sync.monitors_renderer());
+    fn maintenance_preserves_renderer_supervision() {
+        for task in [Maintenance::Deploy, Maintenance::Sync] {
+            let operation = Operation::Idle.begin(Operation::Maintenance(task));
+            assert!(!operation.monitors_server());
+            assert!(operation.monitors_renderer());
+            assert!(!operation.owns_renderer());
+            assert_eq!(operation.finished(true), Operation::Idle);
+        }
         for operation in [Operation::Restart, Operation::Stop, Operation::Shutdown] {
             assert!(!operation.monitors_server());
             assert!(!operation.monitors_renderer());
@@ -205,19 +216,20 @@ mod tests {
     }
 
     #[test]
-    fn deployment_does_not_start_a_stopped_service() {
-        let deploying = Operation::Stop.begin(Operation::Deploy);
-        assert!(!deploying.is_running());
-        assert!(!deploying.monitors_server() && !deploying.monitors_renderer());
-        for failed in [false, true] {
-            assert_eq!(deploying.finished(failed), Operation::Stop);
-            let restarting = Operation::Stop.begin(Operation::Restart);
-            assert_ne!(restarting.finished(failed), Operation::Stop);
+    fn maintenance_does_not_start_a_stopped_service() {
+        for task in [Maintenance::Deploy, Maintenance::Sync] {
+            for initial in [Operation::Stop, Operation::Failed] {
+                let operation = initial.begin(Operation::Maintenance(task));
+                assert!(!operation.is_running());
+                assert!(!operation.monitors_server() && !operation.monitors_renderer());
+                for failed in [false, true] {
+                    assert_eq!(operation.finished(failed), Operation::Stop);
+                }
+            }
         }
-        assert_eq!(Operation::Idle.begin(Operation::Deploy), Operation::Deploy);
         assert_eq!(
-            Operation::Stop.begin(Operation::Sync),
-            Operation::DeployWhileStopped
+            Operation::Stop.begin(Operation::Restart),
+            Operation::Restart
         );
     }
 
@@ -244,14 +256,21 @@ mod tests {
         assert!(completion_result(true, Some(1), "inconsistent").is_err());
         assert!(completion_result(true, Some(0), "done").is_ok());
         assert!(
-            workflow_result(Err("deploy failed".into()), Ok(()))
+            workflow_result(Maintenance::Deploy, Err("deploy failed".into()), Ok(()))
                 .unwrap_err()
                 .contains("deploy failed")
         );
         assert!(
-            workflow_result(Ok(()), Err("ping failed".into()))
+            workflow_result(Maintenance::Deploy, Ok(()), Err("ping failed".into()))
                 .unwrap_err()
-                .contains("Deployment succeeded")
+                .contains("部署已完成")
         );
+        let error = workflow_result(
+            Maintenance::Sync,
+            Err("sync error".into()),
+            Err("restore error".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("sync error") && error.contains("restore error"));
     }
 }
