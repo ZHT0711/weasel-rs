@@ -439,10 +439,12 @@ proptest! {
         x in 0..1000i32,
         y in 0..1000i32,
         outside in 0..4u8,
+        clipped in any::<bool>(),
     ) {
         let desk = Desk::new();
         let host = UiHost::attach(&desk.thread_mgr);
         let store = desk.store();
+        store.clipped.set(clipped);
         store.rect.set(Some(RECT::default()));
         store.screen.set(RECT::default());
         desk.type_keys("n");

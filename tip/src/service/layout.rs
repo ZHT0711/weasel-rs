@@ -325,7 +325,8 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             // GetScreenExt 的小矩形可能先于文本点移动。
             // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
             // 避免候选框闪烁或者消失。
-            let is_point = !clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom;
+            let is_point = rect == RECT::default()
+                || (!clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom);
             let mut can_retain = false;
             let point_document = if is_point {
                 let document = unsafe { view.GetScreenExt() }
