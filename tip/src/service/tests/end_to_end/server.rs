@@ -10,6 +10,11 @@ use std::{
 };
 
 use prost::Message;
+use weasel_common::input::{
+    CANDIDATE_LEASE_MS,
+    proto::{Visibility, server_frame::Body},
+    uptime_ms,
+};
 use weasel_common::{
     data_frame,
     input::{
@@ -62,6 +67,7 @@ struct Control {
     located: AtomicUsize,
     /// 最近一次上报的锚点坐标。
     anchor: Mutex<Option<(i32, i32)>>,
+    no_window: AtomicBool,
     /// 累计观察到客户端从失焦变为聚焦的次数。
     focus_gains: AtomicUsize,
     /// 模拟异常状态：置位后在下一次查询时让引擎返回空的 composition。
@@ -136,6 +142,10 @@ impl Server {
 
     pub fn private_keys(&self) -> usize {
         self.control.private_keys.load(Ordering::Acquire)
+    }
+
+    pub fn set_no_window(&self, hidden: bool) {
+        self.control.no_window.store(hidden, Ordering::Release);
     }
 
     pub fn has_anchor(&self) -> bool {
@@ -239,6 +249,24 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                         layout.anchor.map(|rect| (rect.left, rect.top));
                     if layout.anchor.is_some() {
                         control.located.store(connection, Ordering::Release);
+                    }
+                    if layout.visibility_id != 0 {
+                        let visible =
+                            layout.anchor.is_some() && !control.no_window.load(Ordering::Acquire);
+                        let report = Visibility {
+                            visibility_id: layout.visibility_id,
+                            visible_until_ms: if visible {
+                                uptime_ms() + u64::from(CANDIDATE_LEASE_MS)
+                            } else {
+                                0
+                            },
+                        };
+                        let frame = ServerFrame {
+                            body: Some(Body::Visibility(report)),
+                        };
+                        if data_frame::write(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
                     }
                     continue;
                 }

@@ -406,7 +406,7 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             self.session()?.send_layout(Layout {
                 applied_seq: applied.0,
                 anchor: is_valid.then(|| wire_rect(rect)),
-                mode_indicator_id: None,
+                ..Layout::default()
             });
             Ok(())
         })
@@ -480,11 +480,13 @@ impl LayoutProbe_Impl {
             return Ok(());
         }
         let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
-        let session = self.session()?;
+        let mut session = self.session()?;
+        let applied_seq = session.shown_seq().0;
         session.send_layout(Layout {
-            applied_seq: session.shown_seq().0,
+            applied_seq,
             anchor: is_valid.then(|| wire_rect(rect)),
             mode_indicator_id: Some(indicator.request_id),
+            ..Layout::default()
         });
         Ok(())
     }
