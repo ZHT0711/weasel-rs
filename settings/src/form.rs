@@ -22,6 +22,7 @@ pub enum Field {
         custom_default: f64,
     },
     Text,
+    Directory,
     Json {
         multiline: bool,
     },
@@ -287,7 +288,9 @@ impl Field {
             }
             return Ok(Self::Choice(options));
         }
-        if schema["type"] == "string" {
+        if schema["type"] == "string" && annotation["widget"] == "directory" {
+            Ok(Self::Directory)
+        } else if schema["type"] == "string" {
             Ok(Self::Text)
         } else {
             Ok(Self::Json {
@@ -319,11 +322,11 @@ impl Field {
             | Self::NumberChoice {
                 presets: options, ..
             } => options.get(index).ok_or("无效选项")?.value.clone(),
-            Self::Text | Self::Json { .. } | Self::Color { .. } => {
+            Self::Text | Self::Directory | Self::Json { .. } | Self::Color { .. } => {
                 if text.len() > 16 * 1024 {
                     return Err("单个字段超过 16 KiB，请使用配置文件编辑".into());
                 }
-                if matches!(self, Self::Text) {
+                if matches!(self, Self::Text | Self::Directory) {
                     Value::String(text.into())
                 } else {
                     serde_json::from_str(text).map_err(|e| e.to_string())?

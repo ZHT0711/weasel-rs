@@ -3,7 +3,7 @@ import { AppOptions, AppEntry, IconAction } from "app-options.slint";
 import { ColorEditor } from "color-editor.slint";
 import { WasmModules, WasmEntry } from "wasm-modules.slint";
 export { ColorCodec } from "color-editor.slint";
-export enum Editor { toggle, choice, number-choice, text-input, multiline, color-input, app-options, wasm-modules }
+export enum Editor { toggle, choice, number-choice, text-input, directory, multiline, color-input, app-options, wasm-modules }
 export struct SettingField { source-index: int, section: string, shown: bool, title: string, key: string, description: string, choices: [string], selected: int, checked: bool, text: string, editor: Editor, overridden: bool, allow-system-color: bool, adaptive-color: bool }
 export component SettingsWindow inherits Window {
     title: "小狼毫RS：设置";
@@ -34,6 +34,7 @@ export component SettingsWindow inherits Window {
     callback app-remove(string);
     callback app-edit(string, string, bool, bool);
     callback changed(int, int, string);
+    callback browse-directory(int);
     callback update-changed(bool);
     callback loaded();
     callback save(bool);
@@ -122,6 +123,30 @@ export component SettingsWindow inherits Window {
                         Text { text: field.title; font-size: 17px; font-weight: 600; wrap: word-wrap; }
                         Text { text: field.key; font-size: 12px; opacity: 0.65; wrap: word-wrap; }
                         if field.description != "": Text { text: field.description; font-size: 12px; opacity: 0.75; wrap: word-wrap; }
+                        if field.editor == Editor.directory: HorizontalLayout {
+                            padding-top: 8px;
+                            spacing: 12px;
+                            vertical-stretch: 0;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                accessible-label: field.title;
+                                enabled: root.editable;
+                                text <=> field.text;
+                                edited => { root.changed(field.source-index, 1, self.text); }
+                            }
+                            Button {
+                                text: "浏览…";
+                                accessible-label: "选择" + field.title;
+                                enabled: root.editable;
+                                clicked => { root.browse-directory(field.source-index); }
+                            }
+                            IconAction {
+                                icon: @image-url("reset_settings.svg");
+                                label: "清除覆盖，恢复继承";
+                                enabled: root.editable && field.overridden;
+                                clicked => { root.changed(field.source-index, 0, ""); }
+                            }
+                        }
                       }
                       if field.editor == Editor.color-input: ColorEditor {
                         allow-system: field.allow-system-color;
@@ -131,7 +156,7 @@ export component SettingsWindow inherits Window {
                         value: field.text;
                         edited(value) => { root.changed(field.source-index, 1, value); }
                       }
-                      if field.editor != Editor.color-input: Rectangle {
+                      if field.editor != Editor.color-input && field.editor != Editor.directory: Rectangle {
                         width: field.editor == Editor.number-choice && field.selected == field.choices.length - 1 ? 250px : field.editor == Editor.toggle ? 44px : field.editor == Editor.text-input ? 210px : 160px;
                         min-height: 32px;
                         horizontal-stretch: 0;
@@ -179,7 +204,7 @@ export component SettingsWindow inherits Window {
                     }
                     }
                       }
-                      Rectangle {
+                      if field.editor != Editor.directory: Rectangle {
                         width: 32px;
                         min-height: 32px;
                         horizontal-stretch: 0;

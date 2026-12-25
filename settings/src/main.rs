@@ -82,6 +82,10 @@ impl SettingField {
                 self.choices = Rc::new(VecModel::from(labels)).into();
                 editor
             }
+            Field::Directory => {
+                self.text = form::display(value).into();
+                Editor::Directory
+            }
             Field::Text => {
                 self.text = form::display(value).into();
                 Editor::TextInput
@@ -252,6 +256,27 @@ impl State {
         }
     }
 }
+fn pick_directory() -> windows_core::Result<Option<String>> {
+    use bindings::*;
+    let _sta = weasel_common::comrt::ComApartment::initialize_sta()?;
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER as _)?;
+        dialog
+            .SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        let result = dialog.Show(Some(GetActiveWindow()));
+        if result == windows_core::WIN32_ERROR(ERROR_CANCELLED as u32).to_hresult() {
+            return Ok(None);
+        }
+        result.ok()?;
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(name.as_ptr().cast());
+        path.map(Some).map_err(Into::into)
+    }
+}
+
 /// 初始化原生窗口后启动 Slint 事件循环；配置目录在后台线程读取。
 ///
 /// 所有 UI 状态和回调均留在事件循环线程，后台任务通过容量为 1 的通道回传结果。
@@ -291,6 +316,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
             .into(),
     );
+    let weak = window.as_weak();
+    window.on_browse_directory(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        match pick_directory() {
+            Ok(Some(path)) => ui.invoke_changed(index, 1, path.into()),
+            Ok(None) => {}
+            Err(error) => ui.set_status(format!("无法选择文件夹：{error}").into()),
+        }
+    });
     let state = Rc::new(RefCell::new(None::<State>));
     {
         let state = state.clone();
