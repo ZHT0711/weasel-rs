@@ -37,6 +37,7 @@ use weasel_common::{
     },
     process::{RuntimePaths, SingleInstance, SingleInstanceError},
     rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
+    settings::{self, ConfigSnapshot},
 };
 /// 可同时接纳的活动客户端上限；等待接纳的连接另受 `admission::PENDING_LIMIT` 限制。
 const MAX_CONNECTIONS: usize = 128;
@@ -45,7 +46,7 @@ const MAX_CONNECTIONS: usize = 128;
 ///
 /// 整个连接与请求流程最多等待两秒；连接失败、响应类型不符、配置缺失或 JSON 无效时
 /// 返回可用于诊断的错误，由调用方决定是否退回 Rime 默认配置。
-async fn load_broker_settings() -> Result<weasel_common::settings::ConfigSnapshot, String> {
+async fn load_broker_settings() -> Result<ConfigSnapshot, String> {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let pipe = try_default_broker_pipe_name().map_err(|error| error.to_string())?;
         let client = RpcClient::connect_as_with_timeout(
@@ -85,7 +86,7 @@ async fn load_broker_settings() -> Result<weasel_common::settings::ConfigSnapsho
                 eprintln!("weasel-server: could not report invalid settings: {error}");
             }
         }
-        Ok(weasel_common::settings::ConfigSnapshot::new(value))
+        Ok(ConfigSnapshot::new(value))
     })
     .await
     .map_err(|_| "configuration query timed out".to_owned())?
@@ -386,12 +387,24 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+/// 解析互斥的启动模式，并为服务和用户数据操作加载有效配置。
+async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     use launch::Mode;
     let args = weasel_common::service_owner::take_launch_args(args)?;
     match Mode::parse(&args).ok_or("invalid server arguments")? {
         Mode::Silent(operation) => operation.run_silent()?,
-        Mode::Data(operation) => operation.run(RuntimePaths::discover()?)?,
+        Mode::Data(operation) => {
+            let mut paths = RuntimePaths::discover()?;
+            let settings = match load_broker_settings().await {
+                Ok(settings) => Some(settings),
+                Err(_) => Some(settings::load(&paths, |warning| eprintln!("{warning}"))),
+            };
+            if let Some(dir) = settings.as_ref().and_then(ConfigSnapshot::user_data_dir) {
+                paths.user_data = dir.to_owned();
+            }
+            operation.run(paths)?;
+        }
         Mode::DeployUi => {
             let paths = RuntimePaths::discover()?;
             paths.ensure()?;
@@ -399,14 +412,26 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> 
             deploy_ui::run()?;
         }
         Mode::Serve => {
-            let paths = RuntimePaths::discover()?;
-            paths.ensure()?;
+            let mut paths = RuntimePaths::discover()?;
             let _instance = match SingleInstance::acquire("server") {
                 Ok(guard) => guard,
                 Err(SingleInstanceError::AlreadyRunning) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
-            serve(paths)?;
+            let settings = match load_broker_settings().await {
+                Ok(settings) => Some(settings),
+                Err(error) => {
+                    eprintln!(
+                        "weasel-server: broker settings unavailable: {error}; using Rime defaults"
+                    );
+                    None
+                }
+            };
+            if let Some(dir) = settings.as_ref().and_then(ConfigSnapshot::user_data_dir) {
+                paths.user_data = dir.to_owned();
+            }
+            paths.ensure()?;
+            serve(paths, settings).await?;
         }
     }
     Ok(())
@@ -429,20 +454,12 @@ fn init_logging(paths: &RuntimePaths, component: &str) -> Result<(), String> {
 ///
 /// 监听器错误会在引擎完成关闭后返回；broker 失联、收到关闭请求或引擎结束则进入
 /// 清理流程。关闭响应最多排空 250 毫秒，连接读取任务与渲染桥接任务都会被终止并汇合。
-#[tokio::main]
-async fn serve(paths: RuntimePaths) -> Result<(), String> {
+async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<(), String> {
     let (parent_exit, mut parent_dead) = tokio::sync::oneshot::channel();
     let _parent_watch = weasel_common::service_owner::ParentWatch::start(move || {
         let _ = parent_exit.send(());
     })
     .map_err(|e| e.to_string())?;
-    let settings = match load_broker_settings().await {
-        Ok(settings) => Some(settings),
-        Err(error) => {
-            eprintln!("weasel-server: broker settings unavailable: {error}; using Rime defaults");
-            None
-        }
-    };
     let (publisher, snapshots) = renderer_bridge::RendererPublisher::channel();
     let capability = publisher.clone();
     let eager_renderer = match settings.as_ref() {
