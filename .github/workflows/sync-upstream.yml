@@ -1,0 +1,33 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '43 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-master
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'ZHT0711/weasel-rs' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync master from ksqsf/weasel-rs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')
+          if [[ "$upstream" != "ksqsf/weasel-rs" ]]; then
+            echo "::error::Expected ksqsf/weasel-rs as the fork parent."
+            exit 1
+          fi
+
+          gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" \
+            -f branch=master --jq '.message' | tee -a "$GITHUB_STEP_SUMMARY"
