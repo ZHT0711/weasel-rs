@@ -431,6 +431,41 @@ proptest! {
         desk.check_store()?;
     }
 
+    /// 全零矩形的兼容策略。视图移过原点时检查上报位置。
+    #[test]
+    fn origin_anchor(
+        width in 2..2000i32,
+        height in 2..2000i32,
+        x in 0..1000i32,
+        y in 0..1000i32,
+        outside in 0..4u8,
+    ) {
+        let desk = Desk::new();
+        let store = desk.store();
+        store.rect.set(Some(RECT::default()));
+        let view = RECT { left: -x, top: -y, right: width, bottom: height };
+        let moved = match outside {
+            0 => RECT { left: 1, ..view },
+            1 => RECT { top: 1, ..view },
+            2 => RECT { left: -width, right: 0, ..view },
+            _ => RECT { top: -height, bottom: 0, ..view },
+        };
+        let corner = RECT { left: 0, top: 0, ..view };
+        for (area, expected) in [
+            (view, Some((0, 0))),
+            (moved, Some((moved.left, moved.top))),
+            (corner, Some((0, 0))),
+            (RECT::default(), None),
+        ] {
+            store.screen.set(area);
+            desk.type_keys("i");
+            desk.wait_for("同步候选位置", || desk.server.anchor() == expected);
+        }
+        desk.press(SPACE);
+        desk.wait_for_text(0, "IIII");
+        desk.check_store()?;
+    }
+
     /// 对应 `TsfLayout!CurrentAnchor` 与 `SendFresh`：`GetTextExt` 取样期间同视图发生重入滚动时，必须丢弃旧坐标并发布最新位置。
     #[test]
     fn current_anchor(top in 1..=2000i32, scrolls in 1..4usize) {

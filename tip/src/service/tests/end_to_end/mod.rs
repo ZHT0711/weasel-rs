@@ -2219,31 +2219,6 @@ fn the_code_moves_when_the_host_shows_or_hides_the_list() {
     desk.wait_for_text(0, "N");
 }
 
-/// 对应 `TsfLayout!Bounds`：全零矩形没有可用坐标，须清空先前由文本点得到的位置。
-#[test]
-fn an_all_zero_rectangle_clears_the_position() {
-    let desk = Desk::new();
-    let store = desk.store();
-    let point = |x, y| RECT {
-        left: x,
-        top: y,
-        right: x,
-        bottom: y,
-    };
-    store.screen.set(RECT {
-        left: 0,
-        top: 0,
-        right: 100,
-        bottom: 100,
-    });
-    store.rect.set(Some(point(0, 5)));
-    desk.type_keys("n");
-    desk.wait_for("报告文本点", || desk.server.has_anchor());
-    store.rect.set(Some(point(0, 0)));
-    desk.type_keys("i");
-    desk.wait_for("清空位置", || !desk.server.has_anchor());
-}
-
 #[test]
 fn hiding_the_list_needs_no_access_to_the_document() {
     let desk = Desk::new();

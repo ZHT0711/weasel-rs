@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -60,8 +60,8 @@ struct Control {
     floods: AtomicBool,
     /// 最近一次收到有效候选窗锚点位置（`Layout`）的连接编号（从 1 开始）。
     located: AtomicUsize,
-    /// 最近一次 `Layout` 是否带有有效的候选窗锚点位置。
-    has_anchor: AtomicBool,
+    /// 最近一次上报的锚点坐标。
+    anchor: Mutex<Option<(i32, i32)>>,
     /// 累计观察到客户端从失焦变为聚焦的次数。
     focus_gains: AtomicUsize,
     /// 模拟异常状态：置位后在下一次查询时让引擎返回空的 composition。
@@ -139,7 +139,11 @@ impl Server {
     }
 
     pub fn has_anchor(&self) -> bool {
-        self.control.has_anchor.load(Ordering::Acquire)
+        self.anchor().is_some()
+    }
+
+    pub fn anchor(&self) -> Option<(i32, i32)> {
+        *self.control.anchor.lock().unwrap()
     }
 
     pub fn located(&self) -> usize {
@@ -231,9 +235,8 @@ async fn serve(listener: PipeListener, control: Arc<Control>) {
                     message
                 }
                 FromTip::Layout(layout) => {
-                    control
-                        .has_anchor
-                        .store(layout.anchor.is_some(), Ordering::Release);
+                    *control.anchor.lock().unwrap() =
+                        layout.anchor.map(|rect| (rect.left, rect.top));
                     if layout.anchor.is_some() {
                         control.located.store(connection, Ordering::Release);
                     }
