@@ -8,6 +8,9 @@ use prost::Message;
 use std::io::{self, Write};
 use tokio::io::AsyncRead;
 
+/// 仅随 Broker 启动的部署界面传给部署子进程，防止失联后改用尚未应用的配置。
+pub const BROKER_PID_ENV: &str = "WEASEL_RS_DEPLOY_BROKER_PID";
+
 /// 将一个部署事件编码并写入输出流。
 ///
 /// 写入完整帧后会刷新输出。无效或超限消息、底层写入及刷新失败均以 [`io::Error`] 返回。

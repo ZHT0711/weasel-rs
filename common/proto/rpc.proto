@@ -27,6 +27,7 @@ enum PeerRole {
   PEER_ROLE_BROKER = 2;
   PEER_ROLE_SERVER = 3;
   PEER_ROLE_RENDERER = 4;
+  PEER_ROLE_SETTINGS = 5;
 }
 
 // 每条连接的第一帧，用于角色校验和连接实例识别
@@ -48,6 +49,7 @@ message Request {
     QueryConfig query_config = 15;
     UserNotification user_notification = 16;
     IdentifyService identify_service = 17;
+    QueryUserDirectory query_user_directory = 18;
   }
 }
 
@@ -63,6 +65,7 @@ message Response {
     InputOpened input_opened = 14;
     ConfigValue config_value = 15;
     ServiceIdentity service_identity = 17;
+    UserDirectory user_directory = 18;
   }
 }
 

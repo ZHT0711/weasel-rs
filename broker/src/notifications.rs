@@ -32,23 +32,23 @@ struct State {
 /// broker 允许用户从通知中确认执行的受控动作。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum NotificationAction {
-    /// 打开用户数据目录。
-    OpenUserDirectory,
+    /// 打开 weasel.custom.json 所在的配置目录。
+    OpenConfigDirectory,
 }
 
 impl NotificationAction {
     /// 返回 Toast 操作按钮使用的本地化文字。
     fn label(self) -> &'static str {
         match self {
-            Self::OpenUserDirectory => "打开用户文件夹",
+            Self::OpenConfigDirectory => "打开设置文件夹",
         }
     }
 
     /// 异步执行动作，避免阻塞 WinRT 激活回调或通知工作线程。
     fn invoke(self) {
         match self {
-            Self::OpenUserDirectory => {
-                crate::menu_actions::open(weasel_common::command_menu::USER_DIRECTORY)
+            Self::OpenConfigDirectory => {
+                crate::menu_actions::open(weasel_common::command_menu::USER_DIRECTORY, None)
             }
         }
     }
@@ -98,7 +98,7 @@ impl NotificationCenter {
                 message: "配置文件存在错误。请检查 weasel.custom.json。".into(),
                 details: warnings.join("\n"),
             },
-            Some(NotificationAction::OpenUserDirectory),
+            Some(NotificationAction::OpenConfigDirectory),
         );
     }
 
@@ -109,7 +109,7 @@ impl NotificationCenter {
     /// 测试环境只记录通知，不调用系统界面。
     pub fn report(&self, notice: UserNotification) {
         let action = (notice.code == "configuration.invalid")
-            .then_some(NotificationAction::OpenUserDirectory);
+            .then_some(NotificationAction::OpenConfigDirectory);
         self.report_with_action(notice, action);
     }
 

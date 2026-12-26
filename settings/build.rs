@@ -3,12 +3,34 @@ mod icon;
 
 fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let picker = out.join("folder-picker.winmd");
+    println!("cargo:rerun-if-changed=metadata/folder-picker.rdl");
+    windows_rdl::reader()
+        .input("metadata/folder-picker.rdl")
+        .reference_default()
+        .output(&picker)
+        .write()
+        .expect("failed to compile Windows App SDK folder picker metadata");
     windows_bindgen::builder()
         .input_default()
+        .input(&picker)
         .output(out.join("bindings.rs"))
         .filters([
             "Windows.Win32.DwmSetWindowAttribute",
-            "Windows.Win32.GetActiveWindow",
+            "Microsoft.UI.WindowId",
+            "Microsoft.Windows.Storage.Pickers.IFolderPickerFactory",
+            "Microsoft.Windows.Storage.Pickers.FolderPicker::{CreateInstance, CommitButtonText, Title, SettingsIdentifier, SuggestedFolder, PickSingleFolderAsync}",
+            "Microsoft.Windows.Storage.Pickers.PickFolderResult::Path",
+            "Windows.Win32.PackageDependencyLifetimeKind_Process",
+            "Windows.Win32.PackageDependencyProcessorArchitectures_None",
+            "Windows.Win32.CreatePackageDependencyOptions_None",
+            "Windows.Win32.AddPackageDependencyOptions_None",
+            "Windows.Win32.PACKAGE_DEPENDENCY_RANK_DEFAULT",
+            "Windows.Win32.PACKAGEDEPENDENCY_CONTEXT",
+            "Windows.Win32.PACKAGE_VERSION",
+            "Windows.Win32.GetProcessHeap",
+            "Windows.Win32.HeapFree",
+            "Windows.Win32.SHCreateItemFromParsingName",
             "Windows.Win32.CoCreateInstance",
             "Windows.Win32.CLSCTX_INPROC_SERVER",
             "Windows.Win32.FileOpenDialog",
@@ -17,10 +39,13 @@ fn main() {
             "Windows.Win32.IShellItem",
             "Windows.Win32.FOS_PICKFOLDERS",
             "Windows.Win32.FOS_FORCEFILESYSTEM",
+            "Windows.Win32.FOS_PATHMUSTEXIST",
+            "Windows.Win32.FOS_NOCHANGEDIR",
             "Windows.Win32.SIGDN_FILESYSPATH",
             "Windows.Win32.ERROR_CANCELLED",
             "Windows.Win32.CoTaskMemFree",
             "Windows.Win32.FindWindowW",
+            "Windows.Win32.GetWindowThreadProcessId",
             "Windows.Win32.PostMessageW",
             "Windows.Win32.WM_COMMAND",
             "Windows.Win32.DwmExtendFrameIntoClientArea",

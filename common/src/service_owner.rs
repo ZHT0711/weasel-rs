@@ -21,6 +21,11 @@ struct LaunchOwner {
 }
 static LAUNCH_OWNER: OnceLock<LaunchOwner> = OnceLock::new();
 
+/// 受管服务只能向启动自己的 Broker 获取运行配置。
+pub fn broker_pid() -> Option<u32> {
+    LAUNCH_OWNER.get().map(|owner| owner.pid)
+}
+
 /// 解析 Broker 启动时附带的所有权参数，并返回剩余参数。
 ///
 /// Broker 将私有所有权前缀放在命令行开头，使直接启动和 Shell 启动的子服务使用

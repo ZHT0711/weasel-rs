@@ -1,0 +1,50 @@
+// Windows App SDK 2.7.2 的 Microsoft.UI 和 Microsoft.Windows.Storage.Pickers。
+// 只声明单选所需的接口，保留各方法之前的 vtable 槽位。
+#[winrt]
+mod Microsoft {
+    mod UI {
+        struct WindowId {
+            Value: u64,
+        }
+    }
+    mod Windows {
+        mod Storage {
+            mod Pickers {
+                #[Windows::Foundation::Metadata::Activatable(IFolderPickerFactory, 65544, "Microsoft.Windows.Storage.Pickers.StoragePickersContract")]
+                class FolderPicker {
+                    IFolderPicker,
+                    IFolderPicker2,
+                }
+                #[guid(0xe1550d89_b389_5886_8395_022b1588d6a8)]
+                #[Windows::Foundation::Metadata::ExclusiveTo(FolderPicker)]
+                interface IFolderPickerFactory {
+                    fn CreateInstance(&self, windowId: super::super::super::UI::WindowId) -> FolderPicker;
+                }
+                #[guid(0x3ef0d1ca_97c6_5873_8ea2_02c450174290)]
+                #[Windows::Foundation::Metadata::ExclusiveTo(FolderPicker)]
+                interface IFolderPicker {
+                    ViewMode: i32;
+                    SuggestedStartLocation: i32;
+                    CommitButtonText: String;
+                    fn PickSingleFolderAsync(&self) -> Windows::Foundation::IAsyncOperation<PickFolderResult>;
+                }
+                #[guid(0x12647ff3_8cca_5d1f_9ee4_ee4195ee155d)]
+                #[Windows::Foundation::Metadata::ExclusiveTo(FolderPicker)]
+                interface IFolderPicker2 {
+                    Title: String;
+                    SettingsIdentifier: String;
+                    SuggestedFolder: String;
+                }
+                class PickFolderResult {
+                    IPickFolderResult,
+                }
+                #[guid(0x6f7fd316_fe29_59d1_9343_c49cf5cde680)]
+                #[Windows::Foundation::Metadata::ExclusiveTo(PickFolderResult)]
+                interface IPickFolderResult {
+                    #[get]
+                    Path: String;
+                }
+            }
+        }
+    }
+}

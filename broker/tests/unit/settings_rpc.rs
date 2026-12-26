@@ -174,6 +174,15 @@ fn concurrent_queries_and_role_restrictions() {
             assert!(a.shutdown("not allowed").await.is_err());
             let tip = connect(&pipe, PeerRole::Tip).await.unwrap();
             assert!(tip.query_config(".", false).await.is_err());
+            let settings = connect(&pipe, PeerRole::Settings).await.unwrap();
+            let query = Payload::QueryUserDirectory(Default::default());
+            let result = settings.0.request(query.clone()).await.unwrap();
+            // 此处只启动了配置服务，尚无算法服务，不能把配置中的路径当作运行目录。
+            assert!(
+                matches!(result.payload, Some(Payload::UserDirectory(dir)) if dir.path.is_empty())
+            );
+            assert!(settings.query_config(".", true).await.is_err());
+            assert!(engine.0.request(query).await.is_err());
             assert_eq!(
                 b.query_config(".", false).await.unwrap().unwrap()["theme"],
                 "eleven"

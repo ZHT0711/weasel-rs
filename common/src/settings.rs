@@ -3,7 +3,7 @@
 //! [`ConfigSnapshot`] 持有不可变 JSON 配置，查询结果借用快照中的值；合并主题默认值
 //! 会创建新快照，不修改原快照。配置从何处取得由各个消费组件决定。
 mod loader;
-pub use loader::load;
+pub use loader::{fits_rpc_frame, load};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -19,26 +19,89 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct ConfigSnapshot(Arc<Value>);
 
+/// 解析 Rime 目录覆盖。空串显式选择默认目录，其他值必须是带盘符的绝对路径。
+pub fn parse_user_data_dir(text: &str) -> Result<Option<&Path>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let path = Path::new(text);
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        return Err(r"请输入本地绝对路径（如 D:\Rime），或留空使用默认目录。");
+    }
+    if text.contains(['*', '?', '"', '<', '>', '|'])
+        || text.matches(':').count() != 1
+        || text.chars().any(|c| c < ' ')
+        || text
+            .split(['\\', '/'])
+            .any(|part| !matches!(part, "." | "..") && part.ends_with([' ', '.']))
+    {
+        return Err("文件夹名称含有无效字符，或以空格、句点结尾。");
+    }
+    if text.split(['\\', '/']).any(reserved_device_name) {
+        return Err("文件夹名称不能使用 Windows 保留的设备名。");
+    }
+    Ok(Some(path))
+}
+
+fn reserved_device_name(part: &str) -> bool {
+    // Windows 将 NUL.txt 等带扩展名的形式也解释为设备名。
+    let stem = part
+        .split_once('.')
+        .map_or(part, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    let name = stem.to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        name.strip_prefix("COM")
+            .or_else(|| name.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 impl ConfigSnapshot {
     /// 将 JSON 值封装为共享的只读快照。
     pub fn new(value: Value) -> Self {
         Self(Arc::new(value))
     }
+
+    /// 比较目录以外的完整配置，包含扩展字段。不复制主题或应用配置。
+    pub fn matches_except_user_data_dir(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.0.as_object(), other.0.as_object()) else {
+            return false;
+        };
+        const KEY: &str = "user_data_dir";
+        a.len() - usize::from(a.contains_key(KEY)) == b.len() - usize::from(b.contains_key(KEY))
+            && a.iter().all(|(k, v)| k == KEY || b.get(k) == Some(v))
+    }
+    /// 同一版本的设置程序和 Broker 用于识别异步应用期间的配置变更。
+    /// 只在进程间传递，不持久化，也不用作身份验证。零留给旧版重启命令。
+    pub fn apply_stamp(&self) -> isize {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.0.hash(&mut hasher);
+        (hasher.finish() as usize).max(1) as isize
+    }
+
+    /// 需要保留旧快照的应用流程必须能分辨无效目录和显式默认值。
+    pub fn checked_user_data_dir(&self) -> Result<Option<&Path>, &'static str> {
+        match self.0.get("user_data_dir") {
+            None => Ok(None),
+            Some(value) => {
+                parse_user_data_dir(value.as_str().ok_or("用户方案文件夹必须是字符串。")?)
+            }
+        }
+    }
+
     /// 返回为 librime 指定的 user_data_dir，留空时不覆盖默认路径。
     pub fn user_data_dir(&self) -> Option<&Path> {
-        let value = self.0.get("user_data_dir")?;
-        if value == "" {
-            return None;
-        }
-        if let Some(path) = value.as_str().map(Path::new)
-            && path.is_absolute()
-            && let Some(Component::Prefix(prefix)) = path.components().next()
-            && matches!(prefix.kind(), Prefix::Disk(_))
-        {
-            return Some(path);
-        }
-        tracing::warn!("invalid user_data_dir, using default directory");
-        None
+        self.checked_user_data_dir().unwrap_or_else(|reason| {
+            tracing::warn!(reason, "invalid user_data_dir, using default directory");
+            None
+        })
     }
     /// 解析 JSON 根对象并构造配置快照。
     pub fn from_json(json: &str) -> Result<Self, String> {
@@ -260,6 +323,55 @@ pub fn query<'a>(root: &'a Value, path: &str) -> Result<Option<&'a Value>, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_top_level_directory_is_ignored_for_renderer_reuse() {
+        let base = ConfigSnapshot::from_json(r#"{"themeSettings":{"user_data_dir":"a"}}"#).unwrap();
+        let changed = ConfigSnapshot::from_json(
+            r#"{"themeSettings":{"user_data_dir":"a"},"user_data_dir":"D:/Rime"}"#,
+        )
+        .unwrap();
+        assert!(base.matches_except_user_data_dir(&changed));
+        assert!(changed.matches_except_user_data_dir(&base));
+        for json in [
+            r#"{"themeSettings":{"user_data_dir":"b"}}"#,
+            r#"{"themeSettings":{"user_data_dir":"a"},"extra":true}"#,
+        ] {
+            let other = ConfigSnapshot::from_json(json).unwrap();
+            assert!(!other.matches_except_user_data_dir(&changed));
+            assert!(!changed.matches_except_user_data_dir(&other));
+        }
+    }
+
+    #[test]
+    fn rime_directory_requires_a_local_drive_or_an_empty_override() {
+        assert_eq!(parse_user_data_dir(""), Ok(None));
+        for text in [r"D:\拼音 方案\词库", "e:/Rime/", r"D:\COM10\.rime"] {
+            assert_eq!(parse_user_data_dir(text), Ok(Some(Path::new(text))));
+        }
+        for text in [
+            r"C:relative",
+            r"\folder",
+            r"\\host\share",
+            r"\\?\C:\Rime",
+            r"\\.\C:\Rime",
+            r"C:\bad:stream",
+            r"C:\bad*\name",
+            "D:\\dir\0",
+            r"D:\dir. ",
+            r"D:\con\Rime",
+            r"D:\NUL.txt",
+            r"D:\lpt²",
+            r"D:\com1 .tmp",
+        ] {
+            assert!(parse_user_data_dir(text).is_err(), "{text:?}");
+            assert!(
+                ConfigSnapshot::new(serde_json::json!({"user_data_dir": text}))
+                    .user_data_dir()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn application_preedit_overrides_global_and_enables_early_negotiation() {
         for global in [true, false] {

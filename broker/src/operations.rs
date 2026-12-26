@@ -1,6 +1,7 @@
 //! Broker 后台部署、停止与重启服务的操作。
 
 use std::{
+    path::PathBuf,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -16,6 +17,7 @@ use crate::{
     service_supervisor::{self, OperationServices},
 };
 use weasel_common::{
+    data_lock::DataLock,
     logging::ComponentLogger,
     process::SingleInstance,
     rpc::{default_pipe_name, default_renderer_pipe_name},
@@ -29,26 +31,16 @@ static RESULT: Mutex<Option<OperationOutcome>> = Mutex::new(None);
 static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// 可由任意 UI 展示的后台操作结果。
-pub(crate) struct OperationOutcome {
-    /// 空字符串表示操作成功且无需提示。
-    pub(crate) message: String,
-    /// 是否应按错误结果呈现。
-    pub(crate) failed: bool,
+pub(crate) enum OperationOutcome {
+    Success,
+    /// 切换到尚未编译的目录后，由用户决定是否部署。
+    OfferDeploy(PathBuf),
+    Error(String),
 }
 
 impl OperationOutcome {
-    fn success() -> Self {
-        Self {
-            message: String::new(),
-            failed: false,
-        }
-    }
-
     fn error(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            failed: true,
-        }
+        Self::Error(message.into())
     }
 }
 
@@ -80,7 +72,7 @@ pub(crate) fn take_result() -> Option<OperationOutcome> {
 /// 启动串行的后台工作线程。
 ///
 /// `notify` 仅表示“结果可读取”，可安全地把通知转发到任意 UI 消息循环。并发请求会被忽略。
-pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'static) {
+pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send + Sync + 'static) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -104,10 +96,10 @@ pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'sta
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
                     Operation::Deploy => deploy(&mut services),
-                    Operation::Restart => restart_components(&mut services),
+                    Operation::Restart => restart_components(&mut services, stamp),
                     Operation::Stop => {
-                        match stop_components(&mut services, "user stopped the service") {
-                            Ok(()) => OperationOutcome::success(),
+                        match stop_components(&mut services, "user stopped the service", false) {
+                            Ok(()) => OperationOutcome::Success,
                             Err(error) => OperationOutcome::error(error),
                         }
                     }
@@ -116,10 +108,10 @@ pub(crate) fn begin(operation: Operation, notify: impl Fn() + Send + Sync + 'sta
                 .unwrap_or_else(|_| {
                     OperationOutcome::error("Broker operation panicked; child ownership restored")
                 });
-            if result.failed {
-                service_supervisor::diagnostic(&result.message);
+            if let OperationOutcome::Error(message) = &result {
+                service_supervisor::diagnostic(message);
             }
-            let failed = result.failed;
+            let failed = matches!(result, OperationOutcome::Error(_));
             service_supervisor::restore_after_operation(operation, services, failed);
             *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(result);
             worker_notify();
@@ -189,6 +181,10 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
                     .join("weasel-server.exe"),
             )
             .arg("--deploy-ui")
+            .env(
+                weasel_common::deploy_protocol::BROKER_PID_ENV,
+                std::process::id().to_string(),
+            )
             .current_dir(&services.paths.executable_directory)
             .creation_flags(CREATE_NO_WINDOW as u32)
             .kill_on_drop(false)
@@ -298,14 +294,21 @@ fn deploy(services: &mut OperationServices) -> OperationOutcome {
             service_supervisor::diagnostic(&format!("deployment workflow failed: {error}"));
             OperationOutcome::error(format!("部署流程异常：\n{error}"))
         }
-        Ok(()) => OperationOutcome::success(),
+        Ok(()) => OperationOutcome::Success,
     }
 }
 
-/// 依次请求停止 server 与 renderer。
-fn stop_components(services: &mut OperationServices, reason: &str) -> Result<(), String> {
+/// 先关闭持有 Rime 数据锁的 Server。只切换方案时可保留 Renderer。
+fn stop_components(
+    services: &mut OperationServices,
+    reason: &str,
+    keep_renderer: bool,
+) -> Result<(), String> {
     service_supervisor::shutdown_component(&mut services.server, default_pipe_name(), reason)
         .map_err(|error| format!("无法停止 server：{error}"))?;
+    if keep_renderer {
+        return Ok(());
+    }
     service_supervisor::shutdown_component(
         &mut services.renderer,
         default_renderer_pipe_name(),
@@ -314,25 +317,106 @@ fn stop_components(services: &mut OperationServices, reason: &str) -> Result<(),
     .map_err(|error| format!("无法停止 renderer：{error}"))
 }
 
-/// 停止并重新启动两项服务，同时刷新设置和通知状态。
-fn restart_components(services: &mut OperationServices) -> OperationOutcome {
-    let mut errors = Vec::new();
-    if let Err(error) = stop_components(services, "broker requested restart") {
-        return OperationOutcome::error(format!("已取消重启：{error}"));
-    }
-
-    // renderer 启动时会立即查询主题，因此必须先同步发布新设置。
-    services.notifications.reset();
+/// 应用配置。仅方案目录改变时，Renderer 通过原有的断线清理机制接纳新 Server。
+fn restart_components(services: &mut OperationServices, stamp: isize) -> OperationOutcome {
     let mut settings_warnings = Vec::new();
     let settings = crate::settings::load(&services.paths, |warning| {
         service_supervisor::diagnostic(&warning);
         settings_warnings.push(warning);
     });
-    services.settings.replace(settings);
-    services
-        .notifications
-        .report_settings_errors(&settings_warnings);
+    if !settings_warnings.is_empty() {
+        return OperationOutcome::error(format!(
+            "未应用设置。配置文件读取失败，请检查后重试。\n{}",
+            settings_warnings.join("\n")
+        ));
+    }
+    if stamp != 0 && settings.apply_stamp() != stamp {
+        return OperationOutcome::error(
+            "配置已发生变化，未应用本次修改。请重新打开设置并确认目录。",
+        );
+    }
+    // 在原服务仍可用时检查目标。只发布这次检查过的快照，不再二次读盘。
+    let previous = services.settings.snapshot();
+    let default = &services.paths.user_data;
+    let current = previous.user_data_dir().unwrap_or(default);
+    let target = match settings.checked_user_data_dir() {
+        Ok(dir) => dir.unwrap_or(default),
+        Err(error) => return OperationOutcome::error(format!("未切换用户方案文件夹。{error}")),
+    };
+    let switching = match DataLock::check_switch(current, target) {
+        Ok(changed) => changed,
+        Err(error) => {
+            return OperationOutcome::error(format!(
+                "未切换用户方案文件夹。{error}\n新路径已保存。请检查路径或关闭占用它的实例，再点击“保存并应用”。"
+            ));
+        }
+    };
+    let new_directory =
+        (switching || services.resume == Some(Operation::Failed)).then(|| target.to_owned());
+    let previous_state = services.resume.take();
+    let keep_renderer = switching
+        && previous_state == Some(Operation::Idle)
+        && previous.matches_except_user_data_dir(&settings)
+        && services
+            .renderer
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+    if let Err(error) = stop_components(services, "broker requested restart", keep_renderer) {
+        if switching {
+            // 快照尚未变更，原来运行中的组件仍由监控器接管。
+            services.resume = previous_state;
+        }
+        return OperationOutcome::error(format!("已取消重启：{error}"));
+    }
 
+    // renderer 启动时会立即查询主题，因此必须先同步发布新设置。
+    services.notifications.reset();
+    services.settings.replace(settings);
+
+    if let Err(error) = start_components(services) {
+        if !switching {
+            return OperationOutcome::error(format!("重启流程异常：\n{error}"));
+        }
+        // 预检查到 Server 真正取得锁之间，目标可能离线或被另一个进程占用。
+        services.settings.replace(previous);
+        let mut message = format!("未能启用新的用户方案文件夹。\n{error}");
+        services.resume = previous_state;
+        if previous_state == Some(Operation::Idle) && !service_supervisor::is_stopping() {
+            if services.server.is_none() && services.renderer.is_none() {
+                match start_components(services) {
+                    Ok(()) => {
+                        message.push_str("\n已恢复原目录和服务。");
+                    }
+                    Err(reason) => {
+                        message.push_str(&format!("\n原服务尚未恢复，将自动重试。{reason}"))
+                    }
+                }
+            } else {
+                // 仍在退出的组件交还监控器，按原运行状态恢复缺失的组件。
+                message.push_str("\n已恢复原目录，正在等待服务恢复。");
+            }
+        }
+        message.push_str("\n新路径已保存。请检查目录后重试，或改选原目录并保存。");
+        return OperationOutcome::error(message);
+    }
+    if let Some(path) = new_directory
+        && !path.join("build/default.yaml").is_file()
+    {
+        return OperationOutcome::OfferDeploy(path);
+    }
+    OperationOutcome::Success
+}
+
+/// 优先复用仍在运行的 Renderer。任一组件未就绪时，先释放已启动的组件再返回。
+fn start_components(services: &mut OperationServices) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if services
+        .renderer
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+    {
+        services.renderer = None;
+    }
     if services.renderer.is_none() && !service_supervisor::is_stopping() {
         match service_supervisor::start_child(
             &services.paths.executable_directory,
@@ -358,8 +442,11 @@ fn restart_components(services: &mut OperationServices) -> OperationOutcome {
             Err(error) => errors.push(format!("无法启动 server：{error}")),
         }
     }
+    if errors.is_empty() && services.renderer.is_some() && services.server.is_some() {
+        return Ok(());
+    }
     if errors.is_empty() {
-        return OperationOutcome::success();
+        errors.push("服务启动已取消。".into());
     }
 
     // 重启拥有两个句柄；部分恢复失败时关闭已经启动的另一方，避免留下半初始化体系。
@@ -372,7 +459,7 @@ fn restart_components(services: &mut OperationServices) -> OperationOutcome {
             errors.push(error);
         }
     }
-    OperationOutcome::error(format!("重启流程异常：\n{}", errors.join("\n")))
+    Err(errors.join("\n"))
 }
 
 #[cfg(test)]

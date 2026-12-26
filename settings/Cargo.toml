@@ -6,12 +6,15 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+async-channel = "2"
+tokio = { version = "1", features = ["rt", "time"] }
 serde_json = "1"
 tempfile = "3"
 regex = "1"
 libloading = "0.8"
 slint = { version = "=1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "unstable-winit-030", "compat-1-2", "accessibility"] }
 windows-core = "0.100"
+windows-future = "0.100"
 windows-strings = "0.100"
 windows-version = "0.100"
 raw-window-handle = "0.6"
@@ -19,5 +22,6 @@ weasel-common = { path = "../common", features = ["wasm-metadata"] }
 
 [build-dependencies]
 windows-bindgen = "0.100"
+windows-rdl = "0.100"
 embed-resource = "3"
 slint-build = "=1.17.1"

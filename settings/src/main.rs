@@ -7,9 +7,11 @@ mod broker;
 mod catalog;
 mod colors;
 mod config;
+mod folder_picker;
 mod form;
 mod frame;
 mod metadata;
+mod save;
 mod updater;
 mod wasm_modules;
 use form::{Entry, Field};
@@ -17,9 +19,6 @@ use slint::{ComponentHandle, Model, VecModel};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use weasel_common::process::RuntimePaths;
 slint::include_modules!();
-
-/// 状态区最多展开的配置警告条数，其余仅显示计数。
-const MAX_WARNING_DETAILS: usize = 5;
 
 /// 设置窗口的运行时模型；仅在 Slint 事件循环线程内访问。
 ///
@@ -188,8 +187,7 @@ impl State {
         Ok(())
     }
     /// 判断目录分区是否匹配当前主题及可选的 WASM 主题挂载条件。
-    fn visible(&self, index: usize) -> bool {
-        let value = self.document.effective();
+    fn visible(&self, index: usize, value: &serde_json::Value) -> bool {
         let mount = &self.catalog.sections[index].mount;
         mount.is_empty()
             || (value["theme"].as_str() == mount.get(1).map(String::as_str)
@@ -203,7 +201,9 @@ impl State {
     /// 因此应在新建状态时调用；模型生成失败时返回错误。
     fn show(&mut self, ui: &SettingsWindow) -> Result<(), String> {
         let mut rows = Vec::new();
+        let effective = self.document.effective();
         for (index, section) in self.catalog.sections.iter().enumerate() {
+            let shown = self.visible(index, &effective);
             for (offset, entry) in form::fields(section, &self.document)?
                 .into_iter()
                 .enumerate()
@@ -215,7 +215,7 @@ impl State {
                     } else {
                         "".into()
                     },
-                    shown: self.visible(index),
+                    shown,
                     title: entry.title.as_str().into(),
                     key: entry.key.as_str().into(),
                     description: entry.description.as_str().into(),
@@ -245,35 +245,16 @@ impl State {
     /// 原位更新字段行的可见标志，不重建模型或改变编辑索引。
     fn update_visibility(&self, ui: &SettingsWindow) {
         let model = ui.get_fields();
+        let effective = self.document.effective();
         for (index, &owner) in self.owners.iter().enumerate() {
             if let Some(mut row) = model.row_data(index) {
-                let shown = self.visible(owner);
+                let shown = self.visible(owner, &effective);
                 if row.shown != shown {
                     row.shown = shown;
                     model.set_row_data(index, row);
                 }
             }
         }
-    }
-}
-fn pick_directory() -> windows_core::Result<Option<String>> {
-    use bindings::*;
-    let _sta = weasel_common::comrt::ComApartment::initialize_sta()?;
-    unsafe {
-        let dialog: IFileDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER as _)?;
-        dialog
-            .SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
-            .ok()?;
-        let result = dialog.Show(Some(GetActiveWindow()));
-        if result == windows_core::WIN32_ERROR(ERROR_CANCELLED as u32).to_hresult() {
-            return Ok(None);
-        }
-        result.ok()?;
-        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = name.to_string();
-        CoTaskMemFree(name.as_ptr().cast());
-        path.map(Some).map_err(Into::into)
     }
 }
 
@@ -316,15 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
             .into(),
     );
-    let weak = window.as_weak();
-    window.on_browse_directory(move |index| {
-        let Some(ui) = weak.upgrade() else { return };
-        match pick_directory() {
-            Ok(Some(path)) => ui.invoke_changed(index, 1, path.into()),
-            Ok(None) => {}
-            Err(error) => ui.set_status(format!("无法选择文件夹：{error}").into()),
-        }
-    });
+    folder_picker::install(&window, paths.user_data.clone());
     let state = Rc::new(RefCell::new(None::<State>));
     {
         let state = state.clone();
@@ -340,6 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(entry) = state.fields.get(index as usize) else {
                 return;
             };
+            let directory = entry.path == ["user_data_dir"];
             let result = entry
                 .field
                 .value(selected, text.as_str())
@@ -361,14 +335,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match result {
                 Ok(()) => {
                     state.invalid.remove(&(index as usize));
-                    state.update_visibility(&ui);
-                    if let Err(error) = state.show_apps(&ui) {
-                        ui.set_status(error.into());
+                    ui.set_status("有未保存的修改。".into());
+                    // 方案路径不影响主题挂载和应用选项，逐字输入时只更新这一行。
+                    if !directory {
+                        state.update_visibility(&ui);
+                        if let Err(error) = state.show_apps(&ui) {
+                            ui.set_status(error.into());
+                        }
+                        if let Err(error) = wasm_modules::show(state, &ui) {
+                            ui.set_status(error.into());
+                        }
                     }
-                    if let Err(error) = wasm_modules::show(state, &ui) {
-                        ui.set_status(error.into());
-                    }
-                    ui.set_status("有未保存修改；可仅保存或保存并应用。".into());
                 }
                 Err(error) => {
                     state.invalid.insert(index as usize);
@@ -401,96 +378,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    {
-        let state = state.clone();
-        let weak = window.as_weak();
-        let update_directory = paths.executable_directory.clone();
-        window.on_save(move |apply| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut guard = state.borrow_mut();
-            let Some(state) = guard.as_mut() else {
-                return;
-            };
-            if !state.invalid.is_empty() || !state.module_errors.is_empty() {
-                return;
-            }
-            let mut warnings = Vec::new();
-            // 所有分区都报告未知字段，已知值错误仍只阻止本次修改的分区保存。
-            for (index, section) in state.catalog.sections.iter().enumerate() {
-                match section
-                    .metadata
-                    .validate(&form::effective(section, &state.document))
-                {
-                    Ok(notices) => warnings.extend(
-                        notices
-                            .into_iter()
-                            .map(|notice| format!("{}：{notice}", section.title)),
-                    ),
-                    Err(error) if state.changed.contains(&index) => {
-                        ui.set_status(format!("{}：{error}", section.title).into());
-                        return;
-                    }
-                    Err(_) => {}
-                }
-            }
-            let config_changed = !state.changed.is_empty();
-            let update_changed = state
-                .auto_update_saved
-                .is_some_and(|saved| saved != state.auto_update_pending);
-            if config_changed {
-                if let Err(error) = state.document.save() {
-                    ui.set_status(format!("保存失败：{error}").into());
-                    return;
-                }
-                state.changed.clear();
-            }
-            if update_changed {
-                if let Err(error) = updater::write(&update_directory, state.auto_update_pending) {
-                    ui.set_dirty(true);
-                    let prefix = if config_changed {
-                        "普通配置已保存，但"
-                    } else {
-                        ""
-                    };
-                    ui.set_status(format!("{prefix}自动检查更新设置保存失败：{error}").into());
-                    return;
-                }
-                state.auto_update_saved = Some(state.auto_update_pending);
-            }
-            ui.set_dirty(false);
-            let mut messages = Vec::new();
-            // 现有重启命令只重启子组件，不重新初始化 broker 中的 WinSparkle。
-            if apply && (config_changed || !update_changed) {
-                messages.push(match broker::request_restart() {
-                    Ok(()) => "已向 broker 发送重启服务请求。".to_owned(),
-                    Err(error) => format!("未能请求应用普通配置：{error}"),
-                });
-            } else if config_changed {
-                messages.push("普通配置已保存，尚未请求应用。".to_owned());
-            }
-            if update_changed {
-                messages.push(
-                    "自动检查更新设置已保存，从菜单中退出小狼毫并重新启动后生效。".to_owned(),
-                );
-            }
-            if messages.is_empty() {
-                messages.push("没有需要保存的修改。".to_owned());
-            }
-            if !warnings.is_empty() {
-                warnings.sort();
-                warnings.dedup();
-                let count = warnings.len();
-                messages.push(format!("警告：{count} 个未声明字段已保留，不影响保存。"));
-                messages.extend(warnings.into_iter().take(MAX_WARNING_DETAILS));
-                if count > MAX_WARNING_DETAILS {
-                    messages.push(format!("另有 {} 项未列出。", count - MAX_WARNING_DETAILS));
-                }
-            }
-            ui.set_status(messages.join("\n").into());
-        });
-    }
+    save::install(&window, state.clone(), paths.executable_directory.clone());
     window.set_status("正在读取配置描述…".into());
     {
         let state = state.clone();
@@ -673,6 +561,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::quit_event_loop();
     });
     window.show()?;
+    broker::install(&window);
     backdrop::apply(&window);
     slint::run_event_loop()?;
     Ok(())

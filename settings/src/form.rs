@@ -326,6 +326,9 @@ impl Field {
                 if text.len() > 16 * 1024 {
                     return Err("单个字段超过 16 KiB，请使用配置文件编辑".into());
                 }
+                if matches!(self, Self::Directory) {
+                    weasel_common::settings::parse_user_data_dir(text)?;
+                }
                 if matches!(self, Self::Text | Self::Directory) {
                     Value::String(text.into())
                 } else {

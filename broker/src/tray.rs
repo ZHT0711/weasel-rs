@@ -12,7 +12,7 @@ use crate::{
 use weasel_common::{
     command_menu,
     logging::ComponentLogger,
-    task_dialog::{TaskDialog, TaskDialogIcon},
+    task_dialog::{BUTTON_OK, TaskDialog, TaskDialogButtons, TaskDialogIcon},
 };
 use windows_strings::{HSTRING, PCWSTR, w};
 
@@ -92,7 +92,13 @@ pub(crate) fn create(settings: SettingsStore) -> Result<TrayIcon, Box<dyn std::e
     }
     let tray = TrayIcon { window };
     SETTINGS.with(|cell| *cell.borrow_mut() = Some(settings));
-    sync_icon(window)?;
+    if let Err(error) = sync_icon(window) {
+        if !service_supervisor::needs_recovery() {
+            return Err(error);
+        }
+        // Explorer 尚未就绪时仍可从启动错误对话框打开设置。
+        service_supervisor::diagnostic(&format!("Recovery tray icon unavailable: {error}"));
+    }
     Ok(tray)
 }
 
@@ -113,7 +119,10 @@ fn icon_enabled() -> bool {
 }
 
 fn sync_icon(window: HWND) -> Result<(), Box<dyn std::error::Error>> {
-    match (icon_enabled(), ICON_SHOWN.get()) {
+    match (
+        icon_enabled() || service_supervisor::needs_recovery(),
+        ICON_SHOWN.get(),
+    ) {
         (true, false) => add_icon(window),
         (false, true) => {
             remove_icon(window);
@@ -223,7 +232,7 @@ unsafe extern "system" fn window_proc(
         }
         TRAY_CALLBACK_MESSAGE if lparam.0 as u32 == WM_RBUTTONUP as u32 => show_menu(window),
         message if message == WM_COMMAND as u32 => {
-            handle_command(window, (wparam.0 & 0xffff) as u32)
+            handle_command(window, (wparam.0 & 0xffff) as u32, lparam.0)
         }
         message if message == WM_DESTROY as u32 => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -283,14 +292,25 @@ fn show_menu(window: HWND) {
 }
 
 /// 分派托盘菜单命令。
-fn handle_command(window: HWND, command: u32) {
+fn handle_command(window: HWND, command: u32, stamp: isize) {
     match command {
         command_menu::ABOUT => {
             show_about(window, &weasel_common::about::information("broker"));
         }
         command_menu::DIAGNOSTICS => show_diagnostics(window),
         command_menu::DEPLOY => begin_operation(window, Operation::Deploy),
-        command_menu::RESTART => begin_operation(window, Operation::Restart),
+        command_menu::RESTART => {
+            if operations::is_busy() {
+                show_dialog(
+                    window,
+                    "暂时无法应用设置",
+                    "服务正在执行其他操作。请稍后再点“保存并应用”。",
+                    TaskDialogIcon::Warning,
+                );
+            } else {
+                begin_operation_for(window, Operation::Restart, stamp);
+            }
+        }
         command_menu::SERVICE => {
             let operation = if service_supervisor::is_running() {
                 Operation::Stop
@@ -315,15 +335,23 @@ fn handle_command(window: HWND, command: u32) {
             service_supervisor::request_stop();
             unsafe { PostQuitMessage(0) };
         }
-        id if command_menu::is_command(id) => crate::menu_actions::open(id),
+        command_menu::USER_DIRECTORY => {
+            // “仅保存”不会替换运行快照，菜单应与当前服务使用同一目录。
+            crate::menu_actions::open(command, service_supervisor::active_directory());
+        }
+        id if command_menu::is_command(id) => crate::menu_actions::open(id, None),
         _ => {}
     }
 }
 
 /// 启动后台操作，并把完成通知转换为窗口消息。
 fn begin_operation(window: HWND, operation: Operation) {
+    begin_operation_for(window, operation, 0);
+}
+
+fn begin_operation_for(window: HWND, operation: Operation, stamp: isize) {
     let raw_window = window.0 as usize;
-    operations::begin(operation, move || {
+    operations::begin(operation, stamp, move || {
         post_operation_complete(HWND(raw_window as *mut _));
     });
 }
@@ -338,29 +366,53 @@ fn post_operation_complete(window: HWND) {
     }
 }
 
-/// 取出并显示后台操作结果；成功结果无需弹窗。
+/// 取出并显示后台操作结果。仅在用户确认后部署新目录。
 fn show_operation_result(window: HWND) {
-    let Some(result) = operations::take_result() else {
-        return;
-    };
-    if result.message.is_empty() {
-        return;
+    use operations::OperationOutcome;
+    match operations::take_result() {
+        Some(OperationOutcome::Error(message)) => {
+            show_dialog(window, "操作失败", &message, TaskDialogIcon::Error)
+        }
+        Some(OperationOutcome::OfferDeploy(path)) => offer_deploy(window, &path),
+        _ => {}
     }
-    let icon = if result.failed {
-        TaskDialogIcon::Error
-    } else {
-        TaskDialogIcon::Information
-    };
-    show_dialog(
-        window,
-        if result.failed {
-            "操作失败"
-        } else {
-            "操作完成"
-        },
-        &result.message,
-        icon,
-    );
+}
+
+/// 启动失败时可以直接改选目录，也可以释放占用后从托盘重试。
+pub(crate) fn show_startup_problem(window: HWND, problem: &str) {
+    let answer = TaskDialog::new(
+        "小狼毫RS",
+        "未能启动算法服务，打开设置检查用户方案文件夹吗？",
+    )
+    .owner(window.0 as usize)
+    .icon(TaskDialogIcon::Warning)
+    .buttons(TaskDialogButtons::OkCancel)
+    .content(format!(
+        "{problem}\n\n请选择可写的本地文件夹并保存应用，或解除占用后从托盘启动服务。"
+    ))
+    .show();
+    if answer.is_ok_and(|r| r.button == BUTTON_OK) && !service_supervisor::is_stopping() {
+        crate::menu_actions::open(command_menu::SETTINGS, None);
+    }
+}
+
+pub(crate) fn offer_deploy(window: HWND, path: &Path) {
+    let answer = TaskDialog::new("小狼毫RS", "用户方案尚未编译，现在部署 Rime 吗？")
+                .owner(window.0 as usize)
+                .icon(TaskDialogIcon::Information)
+                .buttons(TaskDialogButtons::OkCancel)
+                .content(format!(
+                    "在 {} 中未找到编译结果。\n\n选择“确定”编译方案。选择“取消”保留当前目录，稍后可从菜单重新部署。",
+                    path.display()
+                ))
+                .show();
+    if answer.is_ok_and(|r| r.button == BUTTON_OK)
+        && !service_supervisor::is_stopping()
+        && service_supervisor::is_running()
+        && service_supervisor::active_directory().as_deref() == Some(path)
+    {
+        begin_operation(window, Operation::Deploy);
+    }
 }
 
 /// 显示 broker 和受管服务的诊断摘要。

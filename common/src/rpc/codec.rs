@@ -38,7 +38,11 @@ pub fn decode(bytes: &[u8]) -> Result<m::RpcFrame, RpcError> {
 /// 这项检查不分配请求编号，也不构造临时信封；其规则与 [`pack`] 对请求方向的约束一致。
 pub(super) fn validate_request(payload: &P) -> Result<(), RpcError> {
     match payload {
-        P::IdentifyService(_) | P::QueryConfig(_) | P::Ping(_) | P::Shutdown(_) => Ok(()),
+        P::IdentifyService(_)
+        | P::QueryConfig(_)
+        | P::QueryUserDirectory(_)
+        | P::Ping(_)
+        | P::Shutdown(_) => Ok(()),
         P::UserNotification(value) => notification(value),
         P::OpenInput(value) => token(&value.token),
         P::KeyEvent(value) => token(&value.token),
@@ -84,6 +88,14 @@ pub fn pack(envelope: &m::Envelope) -> Result<m::RpcFrame, RpcError> {
         P::ConfigValue(v) if id != protocol::EVENT_REQUEST_ID => B::Response(m::Response {
             id,
             result: Some(R::ConfigValue(v)),
+        }),
+        P::QueryUserDirectory(v) if id != protocol::EVENT_REQUEST_ID => B::Request(m::Request {
+            id,
+            operation: Some(Q::QueryUserDirectory(v)),
+        }),
+        P::UserDirectory(v) if id != protocol::EVENT_REQUEST_ID => B::Response(m::Response {
+            id,
+            result: Some(R::UserDirectory(v)),
         }),
         P::Ping(v) if id != protocol::EVENT_REQUEST_ID => B::Request(m::Request {
             id,
@@ -194,6 +206,7 @@ pub fn unpack(frame: m::RpcFrame) -> Result<m::Envelope, RpcError> {
                         P::UserNotification(v)
                     }
                     Q::QueryConfig(v) => P::QueryConfig(v),
+                    Q::QueryUserDirectory(v) => P::QueryUserDirectory(v),
                     Q::Shutdown(v) => P::Shutdown(v),
                     Q::OpenInput(v) => {
                         token(&v.token)?;
@@ -220,6 +233,7 @@ pub fn unpack(frame: m::RpcFrame) -> Result<m::Envelope, RpcError> {
                     R::Pong(v) => P::Pong(v),
                     R::ServiceIdentity(v) => P::ServiceIdentity(v),
                     R::ConfigValue(v) => P::ConfigValue(v),
+                    R::UserDirectory(v) => P::UserDirectory(v),
                     R::Shutdown(v) => P::ShutdownResponse(v),
                     R::InputOpened(v) => {
                         token(&v.token)?;

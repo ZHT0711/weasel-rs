@@ -6,7 +6,6 @@
 mod admission;
 mod bindings;
 mod client_connection;
-mod data_lock;
 mod deploy_drag;
 mod deploy_job;
 mod deploy_telemetry;
@@ -30,6 +29,7 @@ use std::{
     time::Duration,
 };
 use weasel_common::{
+    data_lock::DataLock,
     logging::ComponentLogger,
     message::{
         Envelope, Failure, FailureCode, PeerRole, Pong, QueryConfig, ShutdownResponse,
@@ -46,16 +46,16 @@ const MAX_CONNECTIONS: usize = 128;
 ///
 /// 整个连接与请求流程最多等待两秒；连接失败、响应类型不符、配置缺失或 JSON 无效时
 /// 返回可用于诊断的错误，由调用方决定是否退回 Rime 默认配置。
-async fn load_broker_settings() -> Result<ConfigSnapshot, String> {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+async fn load_broker_settings(expected_pid: Option<u32>) -> Result<ConfigSnapshot, String> {
+    const QUERY_LIMIT: Duration = Duration::from_secs(2);
+    let (client, mut value) = tokio::time::timeout(QUERY_LIMIT, async {
         let pipe = try_default_broker_pipe_name().map_err(|error| error.to_string())?;
-        let client = RpcClient::connect_as_with_timeout(
-            pipe,
-            PeerRole::Server,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let client = RpcClient::connect_as_with_timeout(pipe, PeerRole::Server, QUERY_LIMIT)
+            .await
+            .map_err(|error| error.to_string())?;
+        if expected_pid.is_some_and(|pid| pid != client.server_pid()) {
+            return Err("configuration pipe belongs to a different broker".into());
+        }
         let response = client
             .request(Payload::QueryConfig(QueryConfig {
                 refresh: false,
@@ -67,13 +67,19 @@ async fn load_broker_settings() -> Result<ConfigSnapshot, String> {
             return Err("broker returned an unexpected configuration response".into());
         };
         let json = value.json.ok_or("broker returned no configuration root")?;
-        let mut value: serde_json::Value = serde_json::from_str(&json)
+        let value: serde_json::Value = serde_json::from_str(&json)
             .map_err(|error| format!("broker returned invalid configuration JSON: {error}"))?;
         if !value.is_object() {
             return Err("broker returned a non-object configuration root".into());
         }
-        let warnings = normalize_server_settings(&mut value);
-        if !warnings.is_empty() {
+        Ok::<_, String>((client, value))
+    })
+    .await
+    .map_err(|_| "configuration query timed out".to_owned())??;
+    let warnings = normalize_server_settings(&mut value);
+    if !warnings.is_empty() {
+        // 通知失败不影响已经取得的运行快照，也不阻塞引擎就绪。
+        tokio::spawn(async move {
             let notice = UserNotification {
                 source: "server".into(),
                 code: "configuration.invalid".into(),
@@ -82,14 +88,21 @@ async fn load_broker_settings() -> Result<ConfigSnapshot, String> {
                 message: "算法服务配置无效，已使用内置默认值。".into(),
                 details: warnings.join("\n"),
             };
-            if let Err(error) = client.request(Payload::UserNotification(notice)).await {
-                eprintln!("weasel-server: could not report invalid settings: {error}");
+            match tokio::time::timeout(
+                QUERY_LIMIT,
+                client.request(Payload::UserNotification(notice)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    eprintln!("weasel-server: could not report invalid settings: {error}")
+                }
+                Err(_) => eprintln!("weasel-server: timed out reporting invalid settings"),
             }
-        }
-        Ok(ConfigSnapshot::new(value))
-    })
-    .await
-    .map_err(|_| "configuration query timed out".to_owned())?
+        });
+    }
+    Ok(ConfigSnapshot::new(value))
 }
 
 /// 校验 server 自己消费的字段，并将无效值逐项恢复为打包默认值。
@@ -106,6 +119,14 @@ fn normalize_server_settings(root: &mut serde_json::Value) -> Vec<String> {
         .as_object_mut()
         .expect("configuration root was checked before normalization");
     let mut warnings = Vec::new();
+    if let Some(value) = root.get("user_data_dir")
+        && !value
+            .as_str()
+            .is_some_and(|s| settings::parse_user_data_dir(s).is_ok())
+    {
+        root.remove("user_data_dir");
+        warnings.push("用户方案文件夹无效，请填写本地绝对路径或留空。".into());
+    }
     let checks = [
         (
             "theme",
@@ -423,16 +444,32 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
             return Ok(());
         }
     };
-    let settings = match load_broker_settings().await {
+    let mut expected_pid = weasel_common::service_owner::broker_pid();
+    if deploy_mode
+        && let Some(pid) = std::env::var_os(weasel_common::deploy_protocol::BROKER_PID_ENV)
+    {
+        expected_pid = Some(pid.to_string_lossy().parse()?);
+    }
+    let settings = match load_broker_settings(expected_pid).await {
         Ok(settings) => Some(settings),
-        // 安装后的首次部署可能早于 Broker 启动。
-        Err(_) if deploy_mode => Some(settings::load(&paths, |warning| eprintln!("{warning}"))),
+        // 受管服务和菜单部署必须使用运行快照，不能意外启用“仅保存”的目录。
+        Err(error) if expected_pid.is_some() => {
+            return Err(format!("无法读取当前生效的用户方案目录：{error}").into());
+        }
         Err(error) => {
-            eprintln!("weasel-server: broker settings unavailable: {error}; using Rime defaults");
+            if !deploy_mode {
+                eprintln!(
+                    "weasel-server: broker settings unavailable: {error}; reading local Rime directory"
+                );
+            }
             None
         }
     };
-    if let Some(dir) = settings.as_ref().and_then(ConfigSnapshot::user_data_dir) {
+    // 独立运行时只从磁盘获取方案目录，其余引擎设置沿用默认值。
+    let directory_settings = settings
+        .clone()
+        .unwrap_or_else(|| settings::load(&paths, |warning| eprintln!("{warning}")));
+    if let Some(dir) = directory_settings.user_data_dir() {
         paths.user_data = dir.to_owned();
     }
     paths.ensure()?;
@@ -440,7 +477,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
         return std::thread::Builder::new()
             .name("rime-deploy".into())
             .spawn(move || {
-                let _data_lock = data_lock::DataLock::acquire(&paths.user_data)?;
+                let _data_lock = DataLock::acquire(&paths.user_data)?;
                 init_logging(&paths, "deploy")?;
                 librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
             })?

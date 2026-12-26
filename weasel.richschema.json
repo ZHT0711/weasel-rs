@@ -62,8 +62,8 @@
       },
       "user_data_dir": {
         "type": "string",
-        "title": "用户数据目录",
-        "description": "填写本地绝对路径，留空使用默认值 %APPDATA%\\Weasel-RS\\Rime。weasel.custom.json 和 WASM 主题仍存于默认目录中。",
+        "title": "用户方案文件夹",
+        "description": "选择本地文件夹或输入绝对路径，留空使用默认目录。切换不会迁移方案和词库。新目录尚未编译时，可在切换后确认部署，也可稍后从菜单重新部署。",
         "pattern": "^(?:[A-Za-z]:[\\\\/][^:*?\"<>|\\x00-\\x1f]*)?$"
       },
       "inline_preedit": {
@@ -202,7 +202,7 @@
         "order": 45
       },
       "/user_data_dir": {
-        "order": 46,
+        "order": 5,
         "widget": "directory"
       },
       "/app_options": {

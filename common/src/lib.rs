@@ -7,6 +7,7 @@ pub mod command_menu;
 #[cfg(windows)]
 pub mod comrt;
 pub mod data_frame;
+pub mod data_lock;
 pub mod deploy_protocol;
 pub mod input;
 pub mod logging;

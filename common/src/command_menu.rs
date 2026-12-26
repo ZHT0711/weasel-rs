@@ -8,7 +8,7 @@ pub const PROGRAM_DIRECTORY: u32 = 1004;
 pub const LOG_DIRECTORY: u32 = 1005;
 pub const HELP: u32 = 1006;
 pub const FORUM: u32 = 1007;
-/// 不显示在托盘菜单中，仅供设置应用触发重启。
+/// 仅供设置应用触发重启。LPARAM 携带 ConfigSnapshot::apply_stamp，旧版传零。
 pub const RESTART: u32 = 1008;
 pub const ABOUT: u32 = 1009;
 pub const DIAGNOSTICS: u32 = 1010;

@@ -16,6 +16,10 @@ export component SettingsWindow inherits Window {
     min-width: 500px;
     min-height: 400px;
     in property <string> config-path;
+    in property <string> default-directory;
+    in property <string> active-directory;
+    in property <string> directory-status: "正在确认当前文件夹…";
+    in property <bool> picking-directory;
     in property <string> status;
     in property <bool> editable;
     in property <bool> dirty;
@@ -35,6 +39,8 @@ export component SettingsWindow inherits Window {
     callback app-edit(string, string, bool, bool);
     callback changed(int, int, string);
     callback browse-directory(int);
+    callback refresh-directory();
+    callback open-directory();
     callback update-changed(bool);
     callback loaded();
     callback save(bool);
@@ -50,7 +56,7 @@ export component SettingsWindow inherits Window {
             padding-right: 144px;
             Text { text: "小狼毫RS 设置"; font-size: 22px; vertical-alignment: center; }
         }
-        Text { text: root.config-path; wrap: word-wrap; }
+        Text { text: "设置文件  " + root.config-path; wrap: word-wrap; }
         ScrollView {
             VerticalBox {
                 padding: 0px;
@@ -130,21 +136,41 @@ export component SettingsWindow inherits Window {
                             LineEdit {
                                 horizontal-stretch: 1;
                                 accessible-label: field.title;
-                                enabled: root.editable;
+                                enabled: root.editable && !root.picking-directory;
+                                placeholder-text: root.default-directory;
                                 text <=> field.text;
                                 edited => { root.changed(field.source-index, 1, self.text); }
                             }
                             Button {
-                                text: "浏览…";
+                                text: "选择文件夹…";
                                 accessible-label: "选择" + field.title;
-                                enabled: root.editable;
+                                enabled: root.editable && !root.picking-directory;
                                 clicked => { root.browse-directory(field.source-index); }
                             }
-                            IconAction {
-                                icon: @image-url("reset_settings.svg");
-                                label: "清除覆盖，恢复继承";
-                                enabled: root.editable && field.overridden;
+                            Button {
+                                text: "恢复默认";
+                                accessible-label: "恢复" + field.title + "的默认设置";
+                                enabled: root.editable && field.overridden && !root.picking-directory;
                                 clicked => { root.changed(field.source-index, 0, ""); }
+                            }
+                        }
+                        if field.editor == Editor.directory: HorizontalLayout {
+                            padding-top: 4px;
+                            spacing: 12px;
+                            Text {
+                                text: root.active-directory == "" ? root.directory-status : "当前使用  " + root.active-directory;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: root.active-directory == "" ? "刷新状态" : "打开当前文件夹";
+                                enabled: !root.picking-directory;
+                                clicked => {
+                                    if (root.active-directory == "") { root.refresh-directory(); }
+                                    else { root.open-directory(); }
+                                }
                             }
                         }
                       }
@@ -273,8 +299,8 @@ export component SettingsWindow inherits Window {
         }
         Text { text: root.status; wrap: word-wrap; }
         HorizontalBox {
-            Button { text: "仅保存"; enabled: root.editable && root.dirty && !root.invalid; clicked => { root.save(false); } }
-            Button { text: "保存并应用"; enabled: root.editable && !root.invalid; clicked => { root.save(true); } }
+            Button { text: "仅保存"; enabled: root.editable && root.dirty && !root.invalid && !root.picking-directory; clicked => { root.save(false); } }
+            Button { text: "保存并应用"; enabled: root.editable && !root.invalid && !root.picking-directory; clicked => { root.save(true); } }
             Button { text: "关闭"; clicked => { root.request-close(); } }
         }
     }

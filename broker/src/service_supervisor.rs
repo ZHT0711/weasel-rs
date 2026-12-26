@@ -16,7 +16,7 @@ use crate::{
 };
 use weasel_common::{
     logging::{ComponentLogger, Level},
-    message::PeerRole,
+    message::{PeerRole, UserDirectory, user_directory::State as DirectoryState},
     process::{RuntimePaths, SingleInstance},
     rpc::{RpcClient, default_pipe_name, default_renderer_pipe_name},
 };
@@ -72,6 +72,8 @@ struct BrokerState {
 /// `Deploy` 只取得 server，`Restart` 与 `Stop` 同时取得 server 和 renderer。操作完成后必须调用
 /// [`restore_after_operation`] 归还资源；这样耗时操作无需长期占用共享状态锁。
 pub(crate) struct OperationServices {
+    /// 重启未开始、回滚或故障状态下部署时，归还接管前的状态。
+    pub(crate) resume: Option<Operation>,
     pub(crate) settings: crate::settings_rpc::SettingsStore,
     pub(crate) notifications: crate::notifications::NotificationCenter,
     pub(crate) paths: RuntimePaths,
@@ -102,18 +104,23 @@ pub(crate) fn install(
     settings: crate::settings_rpc::SettingsStore,
     notifications: crate::notifications::NotificationCenter,
     paths: RuntimePaths,
-    server: Child,
-    renderer: Child,
+    server: Option<Child>,
+    renderer: Option<Child>,
 ) -> Result<(), &'static str> {
+    let operation = if server.is_some() {
+        Operation::Idle
+    } else {
+        Operation::Failed
+    };
     let state = BrokerState {
         settings,
         notifications,
         paths,
-        server: Some(server),
-        renderer: Some(renderer),
+        server,
+        renderer,
         server_retry: RestartBackoff::new(Instant::now()),
         renderer_retry: RestartBackoff::new(Instant::now()),
-        operation: Operation::Idle,
+        operation,
     };
     BROKER_STATE
         .set(Arc::new(Mutex::new(state)))
@@ -164,6 +171,67 @@ pub(crate) fn is_running() -> bool {
     })
 }
 
+/// 启动失败时语言栏可能不可用，保留托盘入口以便重新选择目录。
+pub(crate) fn needs_recovery() -> bool {
+    BROKER_STATE.get().is_some_and(|state| {
+        state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .operation
+            == Operation::Failed
+    })
+}
+
+/// 返回已发布快照指定的方案目录，包含未配置覆盖时的默认目录。
+pub(crate) fn active_directory() -> Option<std::path::PathBuf> {
+    let state = BROKER_STATE
+        .get()?
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Some(state.directory())
+}
+
+impl BrokerState {
+    fn directory(&self) -> std::path::PathBuf {
+        self.settings
+            .snapshot()
+            .user_data_dir()
+            .unwrap_or(&self.paths.user_data)
+            .to_owned()
+    }
+}
+
+/// 新快照会先发布给启动中的组件。待 Server 完成握手且句柄归还后再对设置窗口展示。
+pub(crate) fn directory_status() -> UserDirectory {
+    let Some(shared) = BROKER_STATE.get() else {
+        return UserDirectory::default();
+    };
+    let Ok(mut state) = shared.try_lock() else {
+        return UserDirectory {
+            state: DirectoryState::Busy.into(),
+            ..Default::default()
+        };
+    };
+    let status = match state.operation {
+        _ if crate::operations::is_busy() => DirectoryState::Busy,
+        Operation::Stop | Operation::Shutdown => DirectoryState::Stopped,
+        Operation::Failed => DirectoryState::Failed,
+        Operation::Idle => match state.server.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => DirectoryState::Running,
+            _ => DirectoryState::Busy,
+        },
+        _ => DirectoryState::Busy,
+    };
+    UserDirectory {
+        state: status.into(),
+        path: if status == DirectoryState::Running {
+            state.directory().display().to_string()
+        } else {
+            String::new()
+        },
+    }
+}
+
 /// 生成供诊断对话框显示的服务状态摘要。
 pub(crate) fn diagnostic_summary() -> String {
     let Some(state) = BROKER_STATE.get() else {
@@ -173,8 +241,11 @@ pub(crate) fn diagnostic_summary() -> String {
         return "服务状态暂时不可读取。".into();
     };
     format!(
-        "路径：{:?}\n托管 server PID：{:?}\n托管 renderer PID：{:?}",
-        state.paths,
+        "设置目录：{}\n用户方案文件夹：{}\n日志目录：{}\n程序目录：{}\n托管 server PID：{:?}\n托管 renderer PID：{:?}",
+        state.paths.user_data.display(),
+        state.directory().display(),
+        state.paths.logs.display(),
+        state.paths.executable_directory.display(),
         state.server.as_ref().map(Child::id),
         state.renderer.as_ref().map(Child::id)
     )
@@ -184,8 +255,12 @@ pub(crate) fn diagnostic_summary() -> String {
 pub(crate) fn acquire_for_operation(operation: Operation) -> Option<OperationServices> {
     let state = BROKER_STATE.get()?;
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-    state.operation = state.operation.begin(operation);
+    let previous = state.operation;
+    state.operation = previous.begin(operation);
     let services = OperationServices {
+        resume: (operation == Operation::Restart
+            || (operation == Operation::Deploy && previous == Operation::Failed))
+            .then_some(previous),
         settings: state.settings.clone(),
         notifications: state.notifications.clone(),
         paths: state.paths.clone(),
@@ -218,7 +293,9 @@ pub(crate) fn restore_after_operation(
         state.renderer = services.renderer;
         state.renderer_retry.started(Instant::now());
     }
-    state.operation = state.operation.finished(failed);
+    state.operation = services
+        .resume
+        .unwrap_or_else(|| state.operation.finished(failed));
     drop(state);
     wake_monitor();
 }

@@ -71,6 +71,10 @@ pub mod envelope {
         QueryConfig(QueryConfig),
         /// 返回配置值。
         ConfigValue(ConfigValue),
+        /// 查询算法服务实际使用的方案目录。
+        QueryUserDirectory(QueryUserDirectory),
+        /// 目录和服务状态。
+        UserDirectory(UserDirectory),
         /// 保活请求。
         Ping(Ping),
         /// 保活响应。

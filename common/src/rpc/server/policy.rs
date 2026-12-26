@@ -21,7 +21,10 @@ pub(super) fn validate_peer_role(
                 || (allow_unspecified && peer == PeerRole::Unspecified)
         }
         PeerRole::Renderer => matches!(peer, PeerRole::Server | PeerRole::Broker),
-        PeerRole::Broker => matches!(peer, PeerRole::Renderer | PeerRole::Server),
+        PeerRole::Broker => matches!(
+            peer,
+            PeerRole::Renderer | PeerRole::Server | PeerRole::Settings
+        ),
         _ => false,
     };
     if allowed {
@@ -40,6 +43,7 @@ pub(super) fn validate_business(
     message: Envelope,
 ) -> Result<Envelope, RpcError> {
     let allowed = match (local, peer, message.payload.as_ref()) {
+        (PeerRole::Broker, PeerRole::Settings, Some(Payload::QueryUserDirectory(_))) => true,
         (
             PeerRole::Broker,
             PeerRole::Renderer | PeerRole::Server,

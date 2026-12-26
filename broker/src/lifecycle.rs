@@ -42,7 +42,7 @@ impl Operation {
 
     /// 根据当前状态与请求的操作，计算进入的新状态。
     pub fn begin(self, operation: Self) -> Self {
-        if self == Self::Stop && operation == Self::Deploy {
+        if matches!(self, Self::Stop | Self::Failed) && operation == Self::Deploy {
             Self::DeployWhileStopped
         } else {
             operation
@@ -211,6 +211,10 @@ mod tests {
             assert_ne!(restarting.finished(failed), Operation::Stop);
         }
         assert_eq!(Operation::Idle.begin(Operation::Deploy), Operation::Deploy);
+        assert_eq!(
+            Operation::Failed.begin(Operation::Deploy),
+            Operation::DeployWhileStopped
+        );
     }
 
     #[test]

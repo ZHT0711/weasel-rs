@@ -6451,6 +6451,7 @@ dependencies = [
 name = "weasel-settings"
 version = "0.1.10"
 dependencies = [
+ "async-channel",
  "embed-resource",
  "libloading",
  "raw-window-handle",
@@ -6459,9 +6460,12 @@ dependencies = [
  "slint",
  "slint-build",
  "tempfile",
+ "tokio",
  "weasel-common",
  "windows-bindgen",
  "windows-core 0.100.0",
+ "windows-future 0.100.0",
+ "windows-rdl",
  "windows-strings 0.100.0",
  "windows-version",
 ]

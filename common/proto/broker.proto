@@ -18,6 +18,21 @@ message ConfigValue {
   optional string json = 1;
 }
 
+// 只读查询，不刷新磁盘配置。服务未就绪时不返回目录。
+message QueryUserDirectory {}
+
+message UserDirectory {
+  enum State {
+    UNKNOWN = 0;
+    RUNNING = 1;
+    BUSY = 2;
+    STOPPED = 3;
+    FAILED = 4;
+  }
+  State state = 1;
+  string path = 2;
+}
+
 enum UserNotificationSeverity {
   USER_NOTIFICATION_SEVERITY_UNSPECIFIED = 0;
   USER_NOTIFICATION_SEVERITY_INFO = 1;

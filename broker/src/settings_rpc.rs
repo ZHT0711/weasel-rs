@@ -161,6 +161,17 @@ async fn serve(
     notifications: crate::notifications::NotificationCenter,
 ) -> Result<(), RpcError> {
     while let Some(request) = connection.recv().await? {
+        if let Some(Payload::QueryUserDirectory(_)) = &request.payload {
+            connection
+                .send(&Envelope {
+                    request_id: request.request_id,
+                    payload: Some(Payload::UserDirectory(
+                        crate::service_supervisor::directory_status(),
+                    )),
+                })
+                .await?;
+            continue;
+        }
         if let Some(Payload::UserNotification(notice)) = &request.payload {
             let center = notifications.clone();
             let notice = notice.clone();

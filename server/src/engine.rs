@@ -24,6 +24,7 @@ use weasel_common::message::{
     ContextToken, Failure, FailureCode, InputOpened, ModeIndicator, ModeIndicatorReason,
 };
 use weasel_common::{
+    data_lock::DataLock,
     message::{
         Envelope, KeyEventResponse, RenderRect, RenderSnapshot, RendererEvent, envelope::Payload,
     },
@@ -183,7 +184,7 @@ pub(crate) struct Engine {
     rime: librime::Librime,
     // Must outlive the Rime owner, including its finalize callback.
     /// 保持用户数据目录独占，生命周期覆盖 Rime 的初始化和终结。
-    _data_lock: crate::data_lock::DataLock,
+    _data_lock: DataLock,
     /// 当前向渲染器展示的会话标识。
     active_client: Option<u64>,
     /// 下一次分配的会话标识；溢出时拒绝继续分配并触发断言。
@@ -385,7 +386,7 @@ impl Engine {
         settings: Option<weasel_common::settings::ConfigSnapshot>,
         hub: Arc<Hub>,
     ) -> Result<Self, String> {
-        let data_lock = crate::data_lock::DataLock::acquire(&paths.user_data)?;
+        let data_lock = DataLock::acquire(&paths.user_data)?;
         crate::init_logging(&paths, "server")?;
         let rime = librime::Librime::load(&paths.executable_directory, &paths.user_data)?;
         tracing::info!("librime initialized on engine thread");

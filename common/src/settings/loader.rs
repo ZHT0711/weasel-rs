@@ -62,14 +62,17 @@ fn overlay_file(base: &mut Value, path: &Path) -> Result<(), String> {
     let mut next = base.clone();
     merge(&mut next, patch);
 
-    // 此处不理解 `theme`、`inline_preedit` 等业务选项。消费配置的组件负责验证
-    // 自己使用的字段、报告错误并选择回退值。这里只保留 RPC 帧大小这一传输约束。
-    // Leave room for protobuf fields when two individually valid files merge.
-    if next.to_string().len() > crate::data_frame::MAX_FRAME_SIZE - 4096 {
+    if !fits_rpc_frame(&next) {
         return Err("merged configuration exceeds RPC size limit".into());
     }
     *base = next;
     Ok(())
+}
+
+/// 合并后的配置必须能放入一帧 RPC 消息，预留 Protobuf 字段空间。
+pub fn fits_rpc_frame(value: &Value) -> bool {
+    const RPC_OVERHEAD: usize = 4096;
+    value.to_string().len() <= crate::data_frame::MAX_FRAME_SIZE - RPC_OVERHEAD
 }
 
 #[cfg(test)]

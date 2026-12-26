@@ -2,6 +2,7 @@
 //!
 //! 这些动作在独立线程中处理，避免阻塞托盘消息循环；调用边界也确保它们不在文本输入处理器（TIP）中运行。
 use crate::bindings::*;
+use std::path::PathBuf;
 use weasel_common::comrt::ComApartment;
 use weasel_common::{
     command_menu::*,
@@ -12,15 +13,15 @@ use windows_strings::{HSTRING, PCWSTR, w};
 
 /// 将菜单命令解析为可交给 Windows Shell 打开的目标。
 ///
-/// 设置程序缺失时回退到用户目录；用户数据和日志目录会按需创建，程序目录则必须已经存在。
+/// 设置程序缺失时打开配置目录。只有用户文件夹命令需要使用已生效的 Rime 路径。
 /// 路径发现、目录创建或不支持的命令以错误返回，调用方负责向用户展示。
-fn target(command: u32) -> Result<HSTRING, String> {
+fn target(command: u32, user_dir: Option<PathBuf>) -> Result<HSTRING, String> {
     match command {
         SETTINGS => {
             let paths = RuntimePaths::discover().map_err(|e| e.to_string())?;
             let executable = paths.executable_directory.join("weasel-settings.exe");
             if !executable.is_file() {
-                return target(USER_DIRECTORY);
+                return target(USER_DIRECTORY, None);
             }
             Ok(HSTRING::from(executable.as_os_str()))
         }
@@ -29,11 +30,7 @@ fn target(command: u32) -> Result<HSTRING, String> {
         USER_DIRECTORY | PROGRAM_DIRECTORY | LOG_DIRECTORY => {
             let paths = RuntimePaths::discover().map_err(|e| e.to_string())?;
             let path = match command {
-                USER_DIRECTORY => {
-                    crate::settings::load(&paths, |w| crate::service_supervisor::diagnostic(&w))
-                        .user_data_dir()
-                        .map_or(paths.user_data, |dir| dir.to_owned())
-                }
+                USER_DIRECTORY => user_dir.unwrap_or(paths.user_data),
                 LOG_DIRECTORY => paths.logs,
                 _ => paths.executable_directory,
             };
@@ -49,12 +46,12 @@ fn target(command: u32) -> Result<HSTRING, String> {
 /// 在专用线程中打开菜单目标，并将启动线程或 Shell 失败显示为错误对话框。
 ///
 /// 工作线程初始化单线程 COM apartment，完成 Shell 调用后再反初始化；本函数不等待打开操作结束。
-pub fn open(command: u32) {
+pub fn open(command: u32, user_dir: Option<PathBuf>) {
     let result = std::thread::Builder::new()
         .name("weasel-shell".into())
         .spawn(move || {
             let result = (|| -> Result<(), String> {
-                let target = target(command)?;
+                let target = target(command, user_dir)?;
                 let _apartment = ComApartment::initialize_sta().map_err(|e| e.to_string())?;
                 let result = unsafe {
                     ShellExecuteW(
