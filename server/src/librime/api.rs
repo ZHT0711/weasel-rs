@@ -1,23 +1,27 @@
 //! 读取 librime 版本化 API 表的安全前缀快照，并验证当前用途所需的入口。
 
-use super::{RimeLibraryApi, raw};
+use super::{ApiPurpose, RimeLibraryApi, raw};
 use std::{
     mem::{offset_of, size_of},
     rc::Rc,
 };
 
 impl RimeLibraryApi {
-    /// 按 `data_size` 安全读取 API 表前缀，并验证初始化或部署流程的必需入口。
+    /// 按 `data_size` 安全读取 API 表前缀，并验证指定用途的必需入口。
     ///
-    /// 部署模式只要求设置、最终化及部署入口；运行模式还要求会话、按键处理、
-    /// 组合操作和状态读取及其配对释放入口。候选选择和翻页入口允许旧引擎缺省。
-    /// `get_version` 不用于判定结构布局，ABI 边界以 `data_size` 为准。
+    /// 部署与同步都需要部署器初始化；同步还需注册完成通知并等待维护线程。
+    /// 运行用途需要会话、按键处理、组合操作和状态读取及其
+    /// 配对释放入口。候选选择和翻页入口允许旧引擎缺省。`get_version` 不用于判定
+    /// 结构布局，ABI 边界以 `data_size` 为准。
     ///
     /// # Safety
     /// `source` 必须指向 librime 提供的、可读且在调用期间不可变的 API 表。其头部
     /// `data_size` 字段必须可读，且该字段声明的每个已读取字节都必须位于实际分配
     /// 区域内。函数指针必须符合对应 C ABI。
-    pub(super) unsafe fn load(source: *const raw::RimeApi, deploy: bool) -> Result<Self, String> {
+    pub(super) unsafe fn load(
+        source: *const raw::RimeApi,
+        purpose: ApiPurpose,
+    ) -> Result<Self, String> {
         if source.is_null() {
             return Err("librime returned a null API table".into());
         }
@@ -43,6 +47,9 @@ impl RimeLibraryApi {
         field!(finalize);
         field!(deployer_initialize);
         field!(deploy);
+        field!(set_notification_handler);
+        field!(sync_user_data);
+        field!(join_maintenance_thread);
         field!(create_session);
         field!(destroy_session);
         field!(process_key);
@@ -67,25 +74,36 @@ impl RimeLibraryApi {
             )+ };
         }
         required!(setup, finalize);
-        if deploy {
-            required!(deployer_initialize, deploy);
-        } else {
-            required!(
-                initialize,
-                create_session,
-                destroy_session,
-                process_key,
-                commit_composition,
-                clear_composition,
-                get_commit,
-                free_commit,
-                get_context,
-                free_context,
-                get_status,
-                free_status,
-                get_option,
-                set_option
-            );
+        match purpose {
+            ApiPurpose::Deploy => {
+                required!(deployer_initialize, deploy);
+            }
+            ApiPurpose::Sync => {
+                required!(
+                    deployer_initialize,
+                    sync_user_data,
+                    join_maintenance_thread,
+                    set_notification_handler
+                );
+            }
+            ApiPurpose::Run => {
+                required!(
+                    initialize,
+                    create_session,
+                    destroy_session,
+                    process_key,
+                    commit_composition,
+                    clear_composition,
+                    get_commit,
+                    free_commit,
+                    get_context,
+                    free_context,
+                    get_status,
+                    free_status,
+                    get_option,
+                    set_option
+                );
+            }
         }
         // Candidate selection and change_page remain optional for older engines.
         Ok(Self {
@@ -106,6 +124,22 @@ mod tests {
     unsafe extern "C" fn change_page(_: raw::RimeSessionId, _: i32) -> i32 {
         1
     }
+    unsafe extern "C" fn sync_user_data() -> i32 {
+        1
+    }
+    unsafe extern "C" fn join_maintenance_thread() {}
+    unsafe extern "C" fn set_notification_handler(
+        handler: raw::RimeNotificationHandler,
+        context: *mut std::ffi::c_void,
+    ) {
+        if let Some(notify) = handler {
+            // 其他会话和非终态通知不能充当同步的完成结果。
+            unsafe {
+                notify(context, 1, c"deploy".as_ptr(), c"success".as_ptr());
+                notify(context, 0, c"deploy".as_ptr(), c"start".as_ptr());
+            }
+        }
+    }
 
     fn deploy_table() -> raw::RimeApi {
         let mut table: raw::RimeApi = unsafe { std::mem::zeroed() };
@@ -122,7 +156,7 @@ mod tests {
     fn older_table_does_not_expose_fields_beyond_its_version() {
         let mut table = deploy_table();
         table.data_size = (offset_of!(raw::RimeApi, change_page) - size_of::<i32>()) as i32;
-        let api = unsafe { RimeLibraryApi::load(&table, true) }.unwrap();
+        let api = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Deploy) }.unwrap();
         assert!(api.api.deploy.is_some());
         assert!(api.api.change_page.is_none());
     }
@@ -131,18 +165,61 @@ mod tests {
     fn future_table_versions_are_accepted() {
         let mut table = deploy_table();
         table.data_size += 128;
-        let api = unsafe { RimeLibraryApi::load(&table, true) }.unwrap();
+        let api = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Deploy) }.unwrap();
         assert!(api.api.change_page.is_some());
+    }
+
+    #[test]
+    fn sync_requires_its_own_entries() {
+        let mut table = deploy_table();
+        table.sync_user_data = Some(sync_user_data);
+        table.join_maintenance_thread = Some(join_maintenance_thread);
+        // 其他用途不要求同步入口。
+        assert!(unsafe { RimeLibraryApi::load(&table, ApiPurpose::Deploy) }.is_ok());
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }
+            .err()
+            .unwrap();
+        assert!(error.contains("set_notification_handler"));
+        table.set_notification_handler = Some(set_notification_handler);
+        assert!(unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }.is_ok());
+        table.join_maintenance_thread = None;
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }
+            .err()
+            .unwrap();
+        assert!(error.contains("join_maintenance_thread"));
+    }
+
+    #[test]
+    fn started_sync_without_a_final_notification_is_not_successful() {
+        let mut table = deploy_table();
+        table.sync_user_data = Some(sync_user_data);
+        table.join_maintenance_thread = Some(join_maintenance_thread);
+        table.set_notification_handler = Some(set_notification_handler);
+        let api = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }.unwrap();
+        let error = api.sync_user_data().unwrap_err();
+        assert!(error.contains("did not report a sync result"));
+    }
+
+    #[test]
+    fn older_table_without_sync_entries_is_rejected_for_sync() {
+        let mut table = deploy_table();
+        table.data_size = (offset_of!(raw::RimeApi, sync_user_data) - size_of::<i32>()) as i32;
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Sync) }
+            .err()
+            .unwrap();
+        assert!(error.contains("sync_user_data"));
     }
 
     #[test]
     fn missing_finalize_or_initialize_is_rejected_upfront() {
         let mut table = deploy_table();
         table.finalize = None;
-        let error = unsafe { RimeLibraryApi::load(&table, true) }.err().unwrap();
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Deploy) }
+            .err()
+            .unwrap();
         assert!(error.contains("finalize"));
         table.finalize = Some(finalize);
-        let error = unsafe { RimeLibraryApi::load(&table, false) }
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Run) }
             .err()
             .unwrap();
         assert!(error.contains("initialize"));
@@ -151,7 +228,10 @@ mod tests {
     #[test]
     fn header_only_and_negative_sizes_are_rejected_without_reading_fields() {
         for size in [-1i32, 0, 1] {
-            assert!(unsafe { RimeLibraryApi::load((&size as *const i32).cast(), false) }.is_err());
+            assert!(
+                unsafe { RimeLibraryApi::load((&size as *const i32).cast(), ApiPurpose::Run) }
+                    .is_err()
+            );
         }
     }
 
@@ -161,7 +241,7 @@ mod tests {
         table.data_size = (offset_of!(raw::RimeApi, setup) + size_of_val(&table.setup)
             - size_of::<i32>()
             - 1) as i32;
-        let error = unsafe { RimeLibraryApi::load(&table, false) }
+        let error = unsafe { RimeLibraryApi::load(&table, ApiPurpose::Run) }
             .err()
             .unwrap();
         assert!(error.contains("setup"));

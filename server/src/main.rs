@@ -12,10 +12,10 @@ mod deploy_telemetry;
 mod deploy_ui;
 mod engine;
 mod input;
+mod launch;
 mod librime;
 mod renderer_bridge;
 mod session_route;
-mod silent_deploy;
 mod ui_bindings;
 mod worker;
 
@@ -29,13 +29,12 @@ use std::{
     time::Duration,
 };
 use weasel_common::{
-    data_lock::DataLock,
     logging::ComponentLogger,
     message::{
         Envelope, Failure, FailureCode, PeerRole, Pong, QueryConfig, ShutdownResponse,
         UserNotification, UserNotificationSeverity, envelope::Payload,
     },
-    process::{RuntimePaths, SingleInstance},
+    process::{RuntimePaths, SingleInstance, SingleInstanceError},
     rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
     settings::{self, ConfigSnapshot},
 };
@@ -393,99 +392,85 @@ async fn read_connection(
     }
 }
 
-/// 解析服务启动参数并映射启动结果为进程退出码。
-///
-/// 静默部署模式不向继承句柄输出参数错误；普通模式将启动失败写入标准错误。
+/// 静默命令连参数错误也不能写入继承的标准流。
 fn main() -> std::process::ExitCode {
-    let args = match weasel_common::service_owner::take_launch_args(std::env::args_os().skip(1)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-    if args.iter().any(|arg| arg == "--silent") {
-        if !silent_deploy::valid_arguments(&args) {
-            // Silent mode must not leak even argument errors to inherited handles.
-            return std::process::ExitCode::FAILURE;
-        }
-        return silent_deploy::run();
-    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let silent = args.iter().any(|arg| arg == "--silent");
     match run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:?}");
+            if !silent {
+                eprintln!("Error: {error}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 #[tokio::main]
-/// 根据命令行模式启动部署界面、独立部署任务或常驻服务。
-///
-/// 常驻服务使用单实例锁；部署在具名线程中持有用户数据锁，线程错误和 panic
-/// 都会转换为启动错误。
+/// 解析互斥的启动模式，并为服务和用户数据操作加载有效配置。
 async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let deploy_ui_mode = args.iter().any(|arg| arg == "--deploy-ui");
-    let deploy_mode = args.iter().any(|arg| arg == "--deploy");
-    let mut paths = RuntimePaths::discover()?;
-    if deploy_ui_mode {
-        paths.ensure()?;
-        init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
-        return deploy_ui::run().map_err(Into::into);
-    }
-    let _instance = match SingleInstance::acquire("server") {
-        Ok(instance) => instance,
-        Err(error) => {
-            if deploy_mode {
-                return Err(error.into());
-            }
-            tracing::info!("server instance already running");
-            return Ok(());
+    use launch::Mode;
+    let args = weasel_common::service_owner::take_launch_args(args)?;
+    match Mode::parse(&args).ok_or("invalid server arguments")? {
+        Mode::Silent(operation) => operation.run_silent()?,
+        Mode::Data(operation) => {
+            let mut paths = RuntimePaths::discover()?;
+            let expected_pid =
+                std::env::var_os(weasel_common::service_owner::MAINTENANCE_BROKER_PID_ENV)
+                    .map(|pid| pid.to_string_lossy().parse())
+                    .transpose()?
+                    .or_else(weasel_common::service_owner::broker_pid);
+            configure_directory(&mut paths, expected_pid).await?;
+            operation.run(paths)?;
         }
-    };
-    let mut expected_pid = weasel_common::service_owner::broker_pid();
-    if deploy_mode
-        && let Some(pid) = std::env::var_os(weasel_common::deploy_protocol::BROKER_PID_ENV)
-    {
-        expected_pid = Some(pid.to_string_lossy().parse()?);
+        Mode::DeployUi => {
+            let paths = RuntimePaths::discover()?;
+            paths.ensure()?;
+            init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
+            deploy_ui::run()?;
+        }
+        Mode::Serve => {
+            let mut paths = RuntimePaths::discover()?;
+            let _instance = match SingleInstance::acquire("server") {
+                Ok(guard) => guard,
+                Err(SingleInstanceError::AlreadyRunning) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let settings =
+                configure_directory(&mut paths, weasel_common::service_owner::broker_pid()).await?;
+            paths.ensure()?;
+            serve(paths, settings).await?;
+        }
     }
+    Ok(())
+}
+
+/// 受管服务和菜单操作只使用启动它们的 Broker 发布的快照，避免误用“仅保存”的目录。
+async fn configure_directory(
+    paths: &mut RuntimePaths,
+    expected_pid: Option<u32>,
+) -> Result<Option<ConfigSnapshot>, String> {
     let settings = match load_broker_settings(expected_pid).await {
         Ok(settings) => Some(settings),
-        // 受管服务和菜单部署必须使用运行快照，不能意外启用“仅保存”的目录。
         Err(error) if expected_pid.is_some() => {
-            return Err(format!("无法读取当前生效的用户方案目录：{error}").into());
+            return Err(format!("无法读取当前生效的用户方案目录：{error}"));
         }
         Err(error) => {
-            if !deploy_mode {
-                eprintln!(
-                    "weasel-server: broker settings unavailable: {error}; reading local Rime directory"
-                );
-            }
+            eprintln!(
+                "weasel-server: broker settings unavailable: {error}; reading local Rime directory"
+            );
             None
         }
     };
     // 独立运行时只从磁盘获取方案目录，其余引擎设置沿用默认值。
     let directory_settings = settings
         .clone()
-        .unwrap_or_else(|| settings::load(&paths, |warning| eprintln!("{warning}")));
+        .unwrap_or_else(|| settings::load(paths, |warning| eprintln!("{warning}")));
     if let Some(dir) = directory_settings.user_data_dir() {
         paths.user_data = dir.to_owned();
     }
-    paths.ensure()?;
-    if deploy_mode {
-        return std::thread::Builder::new()
-            .name("rime-deploy".into())
-            .spawn(move || {
-                let _data_lock = DataLock::acquire(&paths.user_data)?;
-                init_logging(&paths, "deploy")?;
-                librime::Librime::deploy(&paths.executable_directory, &paths.user_data)
-            })?
-            .join()
-            .map_err(|_| "deployment thread panicked")?
-            .map_err(Into::into);
-    }
-    serve(paths, settings).await.map_err(Into::into)
+    Ok(settings)
 }
 
 /// 按运行时路径为指定组件安装日志订阅器。

@@ -21,6 +21,9 @@ struct LaunchOwner {
 }
 static LAUNCH_OWNER: OnceLock<LaunchOwner> = OnceLock::new();
 
+/// 托盘同步和部署子进程沿用部署界面传递的变量名，失联时禁止改用磁盘配置。
+pub const MAINTENANCE_BROKER_PID_ENV: &str = "WEASEL_RS_DEPLOY_BROKER_PID";
+
 /// 受管服务只能向启动自己的 Broker 获取运行配置。
 pub fn broker_pid() -> Option<u32> {
     LAUNCH_OWNER.get().map(|owner| owner.pid)

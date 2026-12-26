@@ -2,13 +2,7 @@
 //!
 //! 该测试依赖 `scripts/download_librime.ps1` 下载的 librime 动态库，因此默认标记为 `#[ignore]`。
 
-use std::{
-    fs,
-    path::PathBuf,
-    rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{fs, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use proptest::{prelude::*, test_runner::TestCaseResult};
 use prost::Message;
@@ -266,9 +260,6 @@ impl Tip {
     }
 }
 
-/// librime 的状态由整个进程共享，使用它的测试必须依次执行。
-static LIBRIME: Mutex<()> = Mutex::new(());
-
 /// 在临时目录中仅部署单一方案，并以 `patch` 修改该方案。
 fn deploy(patch: &str) -> (PathBuf, PathBuf) {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -347,7 +338,7 @@ async fn check(pipe_name: &str, worker: &Worker<Ideal>, steps: Vec<Step>) -> Tes
 #[test]
 #[ignore = "需要下载 librime"]
 fn reconnecting_does_not_change_results() {
-    let _librime = LIBRIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _librime = crate::librime::lock_for_test();
     // 关闭用户词典，使结果只取决于输入
     let (base, user) = deploy("translator/enable_user_dict: false");
     let runtime = tokio::runtime::Runtime::new().expect("可以启动");
@@ -381,7 +372,7 @@ fn reconnecting_does_not_change_results() {
 #[test]
 #[ignore = "需要下载 librime"]
 fn private_fields_do_not_teach_the_user_dictionary() {
-    let _librime = LIBRIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _librime = crate::librime::lock_for_test();
     let (base, user) = deploy("translator/enable_user_dict: true");
     let (renderer, _) = RendererPublisher::channel();
     let rime = Librime::load(&base, &user).expect("可以加载 librime");
