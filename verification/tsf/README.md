@@ -1,6 +1,6 @@
 # TSF 行为与 TLA+ 规约比对
 
-本目录用 `TsfIpc` 规约校验 `weasel-tip` 和 `weasel-ipc-core` 导出的实际编辑观测，验证 Rust 实现与形式化模型的一致性。
+本目录用 `TsfIpc` 和 `TsfLayout` 规约校验 `weasel-tip` 和 `weasel-ipc-core` 导出的实际编辑观测，验证 Rust 实现与形式化模型的一致性。
 
 ## 运行方式
 
@@ -11,6 +11,7 @@
 | `python verification/tsf/check.py` | 比对 TIP 与 `ipc-core` 的单步编辑 | Windows 测试或 `--tip-log` |
 | `python verification/tsf/check.py --core-only` | 仅比对 `ipc-core` 的单步编辑 | 仅需 Rust（可跨平台） |
 | `python verification/tsf/check.py --traces` | 从 `HostInit` 匹配 TIP 的连续轨迹 | Windows 测试或 `--tip-log` |
+| `python verification/tsf/check.py --layout` | 双向比对两次布局通知的定位结果 | Windows 测试或专用 `--tip-log` |
 | `python verification/tsf/check.py --model` | 固定按键类型，穷举模型内全部调度 | 无需 Rust |
 
 ### 复用 Windows 导出日志
@@ -23,7 +24,18 @@ python verification/tsf/check.py --tip-log tip.log
 python verification/tsf/check.py --tip-log tip.log --traces
 ```
 
-## 三种验证模式
+### 候选窗定位
+
+```sh
+cargo test --locked -p weasel-tip --lib export_tsf_layout -- --ignored --nocapture --test-threads=1 > layout.log
+python verification/tsf/check.py --layout --tip-log layout.log
+```
+
+[定位模型](../../spec/tsf/TsfGeometry.tla) 和 TIP 测试独立枚举起点、宽高、裁剪标志、视图和前态。对每组输入，Windows 测试在同一 composition 内通过两次 `OnLayoutChange` 建立前态并重新定位，在管道合并前记录发布矩形、隐藏或保留。脚本同时报告规约要求但 TIP 缺少的结果和 TIP 额外产生的结果。
+
+当前共 19,800 组。测试宿主返回空 HWND，允许两次查询之间视图移动或隐藏。零高非零宽等兼容样例来自宿主行为，TSF 文档没有穷举这些组合。定位与保留是产品策略。该检查不覆盖全部 TSF 调度、跨 DPI 转换或 Renderer 最终显隐。
+
+## 编辑验证模式
 
 - **单步编辑（[RustEdits.tla](RustEdits.tla)）**：直接按样本构造编辑前状态（不要求从 `HostInit` 可达），将编辑结果投影到 `TsfIpc`，检查动作是否符合 `RefuseEdit`、`DeclineComposition` 或 `EndEdit` 及对应安全性质。TIP 侧运行在真实 Windows TSF、测试用文本存储与管道 Server 上；`ipc-core` 侧穷举最多 3 项的队列组合（包含控制键和已补发队首）。
 - **连续轨迹（[RustTrace.tla](RustTrace.tla)）**：在同一个 visit 内连续采集正文、composition、目标 preedit、输出队列长度、异步请求和实际拒绝阶段。脚本将字母映射为 `P`、空格映射为 `S`，按完整按键类型序列分组设置 `N` 和 `Kinds`，让 TLC 从 `HostInit` 检查 `HostSpec`、`Spec` 与 `Refines`，并确认每条轨迹的全部观测均可到达。

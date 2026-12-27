@@ -145,12 +145,21 @@ layout("layout/update", "Spec", "CurrentAnchor", "BothCorners", "SendFresh", N=2
 layout("fault/screen", expect="CurrentAnchor", bug="StaleView")
 layout("fault/cancel", expect="CurrentAnchor", bug="AfterCancel", N=2, MaxCtx=1)
 layout("fault/drop", expect="SendFresh", bug="DropAnchor")
+layout("fault/fallback", expect="SendFresh", bug="SkipFallback")
 layout("fault/anchor", expect="CurrentAnchor", bug="StaleAnchor")
 layout("fault/dpi", expect="BothCorners", bug="HalfScaled")
 layout("reach/scroll", expect="NeverScrolled")
 layout("reach/round-trip", expect="NeverReturned", MaxChanges=2)
 layout("reach/left", expect="NeverOnLeft")
 layout("reach/supersede", expect="NeverSuperseded", N=2, MaxCtx=1)
+
+geometry = model("TsfGeometry", "SmallSpec", MaxChanges=0, **base)
+geometry("layout/geometry", "VisibleFallback", "Placement")
+desktop = model("TsfGeometry", "DesktopSpec", MaxChanges=0, **base)
+desktop("layout/desktop", "VisibleFallback", "Placement")
+desktop("reach/stardew", expect="NeverStardew")
+geometry("fault/point-only", expect="VisibleFallback", bug="PointOnly")
+geometry("fault/clipped", expect="VisibleFallback", bug="RejectClipped")
 
 # 5. TsfLifetime：激活、停用资源释放与 context 栈
 life = model("TsfLifetime", "Spec")

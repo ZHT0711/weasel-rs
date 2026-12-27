@@ -321,38 +321,29 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 // Transient geometry failure must not flood the key/log queue.
                 return Ok(());
             }
-            // 腾讯文档微信小程序的文档编辑区会返回 S_OK + 零尺寸文本点，且
-            // GetScreenExt 的小矩形可能先于文本点移动。
-            // 因此先校验并接受点状锚点，同一 composition 内暂时不匹配时保留已验证位置，
-            // 避免候选框闪烁或者消失。
-            let is_point = rect == RECT::default()
-                || (!clipped.as_bool() && rect.left == rect.right && rect.top == rect.bottom);
+            // 零高文本无论宽度和裁剪状态，都尝试用可见视图定位。
             let mut can_retain = false;
-            let point_document = if is_point {
-                let document = unsafe { view.GetScreenExt() }
-                    .ok()
-                    .filter(|area| area.right > area.left && area.bottom > area.top);
-                can_retain = document.is_some() && rect != RECT::default();
-                document.is_some_and(|area| {
-                    let inside = rect.left >= area.left
-                        && rect.left < area.right
-                        && rect.top >= area.top
-                        && rect.top < area.bottom;
-                    // 部分宿主始终返回全零矩形，原点在视图外时用视图左上角兜底。
-                    if !inside && rect == RECT::default() {
+            let point_document = rect.top == rect.bottom
+                && unsafe { view.GetScreenExt() }.is_ok_and(|area| {
+                    if area.right <= area.left || area.bottom <= area.top {
+                        return false;
+                    }
+                    if rect.left < area.left
+                        || rect.left >= area.right
+                        || rect.top < area.top
+                        || rect.top >= area.bottom
+                    {
+                        // 腾讯文档的视图可能先于文本移动，优先保留已验证的位置。
+                        can_retain = rect != RECT::default();
                         rect = RECT {
                             left: area.left,
                             right: area.left,
                             top: area.top,
                             bottom: area.top,
                         };
-                        return true;
                     }
-                    inside
-                })
-            } else {
-                false
-            };
+                    true
+                });
             let mut rect = physical_text_rect(&view, rect);
             if point_document {
                 // 在 DPI 转换后补物理像素，计算真实行高。
@@ -375,7 +366,6 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             {
                 return Ok(());
             }
-            let mut retain = false;
             {
                 let mut layout = self
                     .state
@@ -386,17 +376,13 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
                 if layout.serial != *self.ticket {
                     return Ok(());
                 }
-                if point_document && rect.bottom > rect.top {
-                    layout.has_point_anchor = true;
-                } else if can_retain {
-                    // 保持现有位置而不是隐藏，防止闪烁。
-                    retain = layout.has_point_anchor;
-                } else {
-                    layout.clear_point_anchor();
+                if can_retain && layout.has_point_anchor {
+                    #[cfg(test)]
+                    super::tests::trace::PLACEMENT
+                        .set(Some(super::tests::trace::Placement::Retain));
+                    return Ok(());
                 }
-            }
-            if retain {
-                return Ok(());
+                layout.has_point_anchor = point_document && !can_retain && rect.bottom > rect.top;
             }
             // 空 composition 的宽度可以为 0，但仍需具有有效的插入符高度
             let is_valid = rect.right >= rect.left && rect.bottom > rect.top;
@@ -404,9 +390,17 @@ impl ITfEditSession_Impl for LayoutProbe_Impl {
             if is_valid && super::tests::trace::FIRST_TOP.get().is_none() {
                 super::tests::trace::FIRST_TOP.set(Some(rect.top));
             }
+            let anchor = is_valid.then(|| wire_rect(rect));
+            #[cfg(test)]
+            {
+                use super::tests::trace::{PLACEMENT, Placement};
+                PLACEMENT.set(Some(Placement::Publish(
+                    anchor.as_ref().map(|r| [r.left, r.top, r.right, r.bottom]),
+                )));
+            }
             self.session()?.send_layout(Layout {
                 applied_seq: applied.0,
-                anchor: is_valid.then(|| wire_rect(rect)),
+                anchor,
                 ..Layout::default()
             });
             Ok(())

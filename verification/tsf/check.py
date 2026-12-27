@@ -1,4 +1,4 @@
-"""使用 TsfIpc 规约检查 Rust 单步编辑、连续轨迹，或穷举固定按键下的模型调度。"""
+"""比对 TSF 编辑、连续轨迹与候选窗定位，或穷举固定按键下的模型调度。"""
 import argparse
 from collections import defaultdict
 import json
@@ -17,14 +17,14 @@ sys.path.insert(0, str(ROOT))
 from spec.tsf import tlc, tsf_cases  # noqa: E402
 
 
-def collect(package, path=None):
+def collect(package, path=None, test="export_tsf_edits"):
     if path:
         log = path.read_text(encoding="utf-8-sig")
     else:
         log = subprocess.check_output(
-            ["cargo", "test", "--locked", "-p", package, "--lib", "export_tsf_edits",
+            ["cargo", "test", "--locked", "-p", package, "--lib", test,
              "--", "--ignored", "--nocapture", "--test-threads=1"],
-            cwd=ROOT, text=True, timeout=180,
+            cwd=ROOT, text=True, timeout=600 if test == "export_tsf_layout" else 180,
         )
     if log.count("test result:") != 1 or "test result: ok. 1 passed" not in log:
         raise ValueError(f"{package} 需要一次成功的导出测试日志")
@@ -186,9 +186,35 @@ def match_traces(inputs, runs, constants):
         print(f"{name} 匹配全部 {len(rows)} 个观测")
 
 
+def check_layout(log):
+    result = verify("RustLayout", "DesktopSpec", dict(MaxChanges=0), "RustRows", {},
+                    invariants=["Export"])
+    # TLC 输出仅含元组、整数、布尔值及 retain。空元组表示隐藏。
+    model = set()
+    for line in result.output.splitlines():
+        if line.startswith('"TSF_LAYOUT '):
+            row = json.loads(line).removeprefix("TSF_LAYOUT ")
+            row = row.replace("<<", "[").replace(">>", "]").replace("TRUE", "true").replace("FALSE", "false")
+            sample, before, after = json.loads(row)
+            model.add(json.dumps([sample, before, after or None]))
+    if len(model) != result.states:
+        raise ValueError(f"TLC 导出不完整 {len(model)}/{result.states}")
+    rows = [json.dumps(row) for row in observations(log, "TSF_LAYOUT")]
+    observed = set(rows)
+    if len(rows) != len(observed):
+        raise ValueError("TIP 重复导出布局")
+    if model != observed:
+        for label, diff in [("TIP 缺少", model - observed), ("规约未允许", observed - model)]:
+            if diff:
+                print(f"{label} {len(diff)} 项，示例 {min(diff)}", file=sys.stderr)
+        raise ValueError("布局观测不一致")
+    print(f"TLC 与 TIP 连续定位一致，共 {len(model)} 个状态")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--layout", action="store_true", help="双向比对连续候选定位")
     mode.add_argument("--traces", action="store_true", help="从 HostInit 匹配连续观测")
     mode.add_argument("--model", action="store_true", help="固定轨迹中的按键类型，穷举模型调度，无需 Rust")
     mode.add_argument("--core-only", action="store_true", help="只运行 ipc-core 的单步枚举")
@@ -196,6 +222,9 @@ def main():
     args = parser.parse_args()
     if args.tip_log and (args.model or args.core_only):
         parser.error("--model 和 --core-only 不读取 TIP 日志")
+    if args.layout:
+        log = collect("weasel-tip", args.tip_log, "export_tsf_layout")
+        return check_layout(log)
     if args.core_only:
         return check_edits(None, [])
     cases = json.loads((HERE / "cases.json").read_text(encoding="utf-8"), object_pairs_hook=unique_names)

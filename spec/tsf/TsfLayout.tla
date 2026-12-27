@@ -36,13 +36,30 @@ LayoutInit ==
 Logical(s) == IF s = 1 THEN <<80, 20, 84, 36>> ELSE <<-80, 20, -76, 36>>
 Physical(s) == IF s = 1 THEN Logical(s) ELSE <<-120, 30, -114, 54>>
 Unconverted == {"first", "neither", "noWnd"}
+\* 无 HWND 的零高样例：视图内使用文本起点，否则首次定位使用视图左上角。
+\* pfClipped 只表示文字被裁剪，和宽度一样不影响兜底。补高在 DPI 转换后执行。
+Fallback == {"zeroHeight", "outside"}
+FirstAnchor(box, area) ==
+  LET x == box[1]
+      y == box[2]
+  IN IF box[4] > y THEN box ELSE
+       CASE area = <<0,0,0,0>> -> <<>>
+       [] x >= area[1] /\ x < area[3] /\ y >= area[2] /\ y < area[4] ->
+            <<x, y, box[3], y + 1>>
+       [] OTHER -> <<area[1], area[2], area[1], area[2] + 1>>
+FallbackRect(s, result) ==
+  LET x == IF s = 1 THEN 80 ELSE -80
+      y == IF result = "zeroHeight" THEN 20 ELSE 0
+  IN FirstAnchor(<<x, y, x + 1, y>>, <<x, 10, x + 10, 30>>)
 Bounds(s, result) ==
   LET r == Logical(s)
       p == Physical(s)
   IN CASE result = "both" -> p
        [] result \in Unconverted ->
             IF result = "first" /\ "HalfScaled" \in Bugs THEN <<p[1], p[2], r[3], r[4]>> ELSE r
-       [] result = "noLayout" -> <<>>
+       [] result \in Fallback ->
+            IF "SkipFallback" \in Bugs THEN <<>> ELSE FallbackRect(s, result)
+       [] result \in {"noLayout", "hidden"} -> <<>>
 
 ----------------------------------------------------------------------------
 \* 状态演进、坐标取样与发布
@@ -65,7 +82,8 @@ LayoutChange ==
 
 \* ITfContext::GetActiveView 返回当前活动视图；ITfContextView::GetTextExt 需要读权限 ec，
 \* 输出屏幕坐标 prc，尚未完成布局时可返回 TS_E_NOLAYOUT。
-\* 窗口最小化或文本不可见时返回 S_OK 和全零矩形。TSF 未规定此时的候选窗定位策略，模型不作约束。
+\* 窗口最小化或文本不可见时返回 S_OK 和全零矩形。GetScreenExt 在文档未显示时也返回全零。
+\* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-getscreenext
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-getactiveview
 \* https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-gettextext
 \* 在一次获准的只读会话内完整取样，并记录当时的状态快照与转换结果，供后续发布步骤独立核验。
@@ -88,7 +106,7 @@ Publish ==
   /\ UNCHANGED <<all, views, version>>
 
 LayoutNext == HostAction \/ LayoutChange \/ Publish
-              \/ \E r \in {"both", "first", "neither", "noLayout", "noWnd"} : ReadRect(r)
+              \/ \E r \in {"both", "first", "neither", "noLayout", "noWnd", "hidden"} \cup Fallback : ReadRect(r)
 LayoutSpec == LayoutInit /\ [][LayoutNext]_system
 
 ----------------------------------------------------------------------------
@@ -103,8 +121,9 @@ CurrentAnchor == Published => Fresh /\ Range(shown) \cap Range(doc[ctx]) = {}
 BothCorners == Published =>
   \/ sent[1][2] = "both" /\ sent[2] = Physical(sent[1][1].layout)
   \/ sent[1][2] \in Unconverted /\ sent[2] = Logical(sent[1][1].layout)
+  \/ sent[1][2] \in Fallback /\ sent[2] = FallbackRect(sent[1][1].layout, sent[1][2])
 \* 快照新鲜且取得坐标时必须发出，防止靠恒定丢弃绕过安全检查。
-SendFresh == Fresh /\ sent[1][2] \in {"both"} \cup Unconverted => Published
+SendFresh == Fresh /\ sent[1][2] \in {"both"} \cup Unconverted \cup Fallback => Published
 
 ----------------------------------------------------------------------------
 \* 可达性探针：验证时预期被违反，用于确认跨屏发布与采样过期场景均可到达。

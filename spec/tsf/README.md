@@ -9,7 +9,8 @@
 | [TsfIpc](TsfIpc.tla) | 同步请求可能失败，异步请求等待授锁。context 销毁前未获锁的请求不再执行。宿主拒绝 `StartComposition` 时可返回 `S_OK` 和空指针。 | 检查旧 visit 的写请求、遗留 composition 清理、整批交付、对 `WeaselIpc` 和 `InputMethod` 的精化及自稳定。 |
 | [TsfCallbacks](TsfCallbacks.tla) | 只读会话内不可升级写锁。处理 `OnEndEdit`、`OnLayoutChange`、`OnStatusChange` 时同步读写请求会失败。需要在 `OnEndEdit` 中请求修改时必须异步。 | 检查本地锁的非阻塞重入、按键等待预算、死锁与 `NoSpin`。 |
 | [TsfKeys](TsfKeys.tla) | 预检决定是否继续调用 `KeyDown` 或 `KeyUp`，正式回调的结果决定是否透传。 | 检查每条按下消息只派发一次，以及 auto-repeat 和释放事件在 `KeyPair` 上的配对。 |
-| [TsfLayout](TsfLayout.tla) | `GetTextExt` 返回屏幕坐标。文本不可见时返回 `S_OK` 和全零矩形。布局未完成时可返回 `TS_E_NOLAYOUT`。 | 在 `TsfIpc` 上检查锚点与当前 visit、内容版本和布局匹配，两个角点使用同一坐标系。全零矩形的兼容策略只在 Rust 中测试。 |
+| [TsfLayout](TsfLayout.tla) | `GetTextExt` 返回屏幕坐标。文本不可见时返回 `S_OK` 和全零矩形。布局未完成时可返回 `TS_E_NOLAYOUT`。 | 在 `TsfIpc` 上检查锚点与当前 visit、内容版本和布局匹配，两个角点使用同一坐标系。零高文本在可见视图内用起点，首次定位越界时用视图左上角。[连续定位比对](../../verification/tsf/README.md#候选窗定位)另行枚举宽度、裁剪标志及已有位置的保留策略。 |
+| [TsfGeometry](TsfGeometry.tla) | 对 `GetTextExt` 成功且无 HWND 的样本，独立枚举文字矩形、裁剪标志和视图。 | 检查零高定位、隐藏及同一次 composition 的位置保留，注入宽度和裁剪限制验证反例。 |
 | [TsfLifetime](TsfLifetime.tla) | context 栈最多两层，仅与栈顶交互。同一 context 的异步请求按接收顺序执行。`Deactivate` 返回前释放所有 `ptim` 引用，停用前未获锁的请求不再执行。 | 检查初始化回滚、延迟清理期间禁止重启、栈顶变化后丢弃旧 visit 的请求。 |
 | [TsfUi](TsfUi.tla) | 显示前调用 `BeginUIElement`。遵循 `pbShow` 和 `Show`，保留隐藏列表时发送更新，结束时调用 `EndUIElement`。 | 检查过期的异步布局不会触发显示。获准显示时仍可推迟显示。 |
 
@@ -21,6 +22,15 @@
 - **自稳定的损坏范围**：`shown` 同时抽象了宿主 composition、TIP 持有的 `ITfComposition` 与状态机显示记录；`stabilize/shown` 仅覆盖显示记录丢失，不涵盖仅 `ITfComposition` 丢失。`stabilize/edits` 假设宿主丢弃请求时会释放 `ITfEditSession`，不建模已受理却长期不执行的宿主。
 - **DPI 坐标样例**：`TsfLayout` 仅使用 96 DPI 主屏与主屏左侧 144 DPI 副屏两组样例验证坐标来源及转换失败时整体回退为原始矩形的逻辑，不验证 Windows 自身的 DPI 换算算法。
 - **独立建模限制**：只有显式 `EXTENDS` 或投影到协议的模块才验证对应组合行为。独立模型未验证实际 COM 调用、宿主内部行为或任意跨线程交互均无死锁。
+
+## 布局输入的枚举范围
+
+`TsfGeometry` 将每组输入和前态作为一个初始状态，单独检查定位决策。布局通知与编辑、取消的交错仍由 `TsfLayout` 检查。
+
+- `layout/geometry` 穷举起点各轴 −2 到 2、宽高各 0 到 3、视图各边 −1 到 1 的全部正面积矩形及全零视图，交叉两种裁剪标志和两种前态，共 16,000 组。
+- `layout/desktop` 检查 19,800 组桌面边界样本，可与 Windows TIP [双向比对](../../verification/tsf/README.md#候选窗定位)。两个集合有重叠。未枚举的值不能据此判定为 TSF 禁止。
+- `reach/stardew` 复现一次已通过前置检查的 WinDbg 观测。中文主语言、内部候选索引和默认 composition 样式是样本背景。公开的 [CANDIDATEFORM](https://learn.microsoft.com/en-us/windows/win32/api/imm/ns-imm-candidateform) 索引范围为 0 到 3。模型不推断 MSCTF 内部路径的充分条件，也不要求其他宿主满足它们。视图取 2560×1600 是测试假设。
+- `fault/point-only` 和 `fault/clipped` 分别注入宽度和裁剪限制，都应违反 `VisibleFallback`。
 
 ## 运行检查
 
