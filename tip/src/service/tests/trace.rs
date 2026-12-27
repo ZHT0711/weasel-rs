@@ -11,7 +11,7 @@ use crate::bindings::{TF_ES_ASYNC, TF_ES_READWRITE};
 
 type OnCompartmentRead = Rc<dyn Fn(&GUID) -> Result<()>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     Retain,
     Publish(Option<[i32; 4]>),

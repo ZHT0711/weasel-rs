@@ -44,10 +44,11 @@ def verify(module, spec, constants, data_module, definitions, **checks):
         work = Path(directory)
         for source in HERE.glob("*.tla"):
             shutil.copyfile(source, work / source.name)
-        lines = [f"---- MODULE {data_module} ----"]
-        lines += [f"{name} == {tlc.value(data)}" for name, data in definitions.items()]
-        (work / f"{data_module}.tla").write_text("\n".join([*lines, "====", ""]), encoding="utf-8")
-        result = tlc.run(work, module, spec, tsf_cases.base | constants, **checks)
+        if data_module:
+            lines = [f"---- MODULE {data_module} ----"]
+            lines += [f"{name} == {tlc.value(data)}" for name, data in definitions.items()]
+            (work / f"{data_module}.tla").write_text("\n".join([*lines, "====", ""]), encoding="utf-8")
+        result = tlc.run(work, module, spec, constants, **checks)
         if not result.completed or not result.states:
             print(result.output, file=sys.stderr)
             raise SystemExit(f"{module} 超时" if result.code is None else f"{module} 检查失败")
@@ -100,7 +101,7 @@ def check_edits(tip_log, expected):
         if [row[:4] for row in tip] != expected:
             raise ValueError("TIP 单步观测与 cases.json 不符")
         rows.extend(tip)
-    result = verify("RustEdits", "Replay", dict(N=26), "RustRows",
+    result = verify("RustEdits", "Replay", tsf_cases.base | dict(N=26), "RustRows",
                     dict(Rows=[edit(*row) for row in rows]),
                     properties=["WholeGrant", "NoExpiredEdit", "NoPhantom", "RejectedIntact", "MatchesEdit"])
     # 每条观测必须有独立的前后两个状态，另有一个公共初态。
@@ -187,7 +188,7 @@ def match_traces(inputs, runs, constants):
 
 
 def check_layout(log):
-    result = verify("RustLayout", "DesktopSpec", dict(MaxChanges=0), "RustRows", {},
+    result = verify("RustLayout", "DesktopSpec", dict(Bugs=set()), None, {},
                     invariants=["Export"])
     # TLC 输出仅含元组、整数、布尔值及 retain。空元组表示隐藏。
     model = set()
@@ -195,8 +196,8 @@ def check_layout(log):
         if line.startswith('"TSF_LAYOUT '):
             row = json.loads(line).removeprefix("TSF_LAYOUT ")
             row = row.replace("<<", "[").replace(">>", "]").replace("TRUE", "true").replace("FALSE", "false")
-            sample, before, after = json.loads(row)
-            model.add(json.dumps([sample, before, after or None]))
+            sample, before, after, follow = json.loads(row)
+            model.add(json.dumps([sample, before, after or None, follow]))
     if len(model) != result.states:
         raise ValueError(f"TLC 导出不完整 {len(model)}/{result.states}")
     rows = [json.dumps(row) for row in observations(log, "TSF_LAYOUT")]
@@ -237,7 +238,7 @@ def main():
 
     runs = read_traces(log, plans) if args.traces else None
     for inputs, names in groups.items():
-        constants = dict(N=len(inputs), Kinds=set(inputs), MaxCtx=1)
+        constants = tsf_cases.base | dict(N=len(inputs), Kinds=set(inputs), MaxCtx=1)
         if args.model:
             result = verify("FixedInputs", "FixedSpec", constants, "RustRuns", dict(Inputs=list(inputs)),
                             **tsf_cases.classify(tsf_cases.safety))

@@ -229,30 +229,66 @@ fn export_tsf_layout() -> windows_core::Result<()> {
             },
         )
     };
-    for screen in [[0, 0, 0, 0], [0, 0, 2560, 1600], [-80, 10, 80, 50]] {
-        for x in [-81, -80, -79, -1, 0, 1, 79, 80, 2559, 2560] {
-            for y in [-1, 0, 1, 9, 10, 11, 49, 50, 1527, 1599, 1600] {
-                for w in [0, 1, 2, 13, 2560] {
-                    for h in [0, 1, 52] {
-                        for clipped in [false, true] {
-                            for previous in [false, true] {
-                                // 用真实布局通知建立前态，避免直接改 TIP 的缓存。
-                                let before = probe(
-                                    [5, 5, 0, if previous { 0 } else { 20 }],
-                                    false,
-                                    [0, 0, 10, 30],
-                                )?;
-                                let after = probe([x, y, w, h], clipped, screen)?;
-                                println!(
-                                    "TSF_LAYOUT {}",
-                                    json!([[x, y, w, h, clipped, screen, previous], before, after])
-                                );
+    let grid = |screens: &[[i32; 4]],
+                xs: &[i32],
+                ys: &[i32],
+                widths: &[i32],
+                heights: &[i32]|
+     -> windows_core::Result<()> {
+        for &screen in screens {
+            for &x in xs {
+                for &y in ys {
+                    for &w in widths {
+                        for &h in heights {
+                            for clipped in [false, true] {
+                                for previous in [false, true] {
+                                    // 用真实布局通知建立前态，避免直接改 TIP 的缓存。
+                                    let before = probe(
+                                        [5, 5, 0, if previous { 0 } else { 20 }],
+                                        false,
+                                        [0, 0, 10, 30],
+                                    )?;
+                                    let after = probe([x, y, w, h], clipped, screen)?;
+                                    // 再次越界，观测上一步是否错误地缓存了隐藏位置。
+                                    let follow = probe([10, 10, 1, 0], false, [0, 0, 10, 10])?;
+                                    println!(
+                                        "TSF_LAYOUT {}",
+                                        json!([
+                                            [x, y, w, h, clipped, screen, previous],
+                                            before,
+                                            after,
+                                            follow
+                                        ])
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    let edges = [0, 5, 10];
+    let sizes = [-1, 0, 1];
+    grid(
+        &[
+            [0, 0, 10, 10],
+            [5, 0, 5, 10],
+            [0, 5, 10, 5],
+            [10, 0, 5, 10],
+            [0, 10, 10, 5],
+        ],
+        &edges,
+        &edges,
+        &sizes,
+        &sizes,
+    )?;
+    grid(
+        &[[0, 0, 0, 0], [0, 0, 2560, 1600], [-80, 10, 80, 50]],
+        &[-81, -80, -79, -1, 0, 1, 79, 80, 2559, 2560],
+        &[-1, 0, 1, 9, 10, 11, 49, 50, 1527, 1599, 1600],
+        &[0, 1, 2, 13, 2560],
+        &[0, 1, 52],
+    )
 }

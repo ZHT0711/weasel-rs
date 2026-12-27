@@ -1,6 +1,6 @@
 # TSF 行为与 TLA+ 规约比对
 
-本目录用 `TsfIpc` 和 `TsfLayout` 规约校验 `weasel-tip` 和 `weasel-ipc-core` 导出的实际编辑观测，验证 Rust 实现与形式化模型的一致性。
+本目录用 `TsfIpc` 和 `TsfGeometry` 规约校验 `weasel-tip` 和 `weasel-ipc-core` 导出的实际编辑观测，验证 Rust 实现与形式化模型的一致性。
 
 ## 运行方式
 
@@ -11,7 +11,7 @@
 | `python verification/tsf/check.py` | 比对 TIP 与 `ipc-core` 的单步编辑 | Windows 测试或 `--tip-log` |
 | `python verification/tsf/check.py --core-only` | 仅比对 `ipc-core` 的单步编辑 | 仅需 Rust（可跨平台） |
 | `python verification/tsf/check.py --traces` | 从 `HostInit` 匹配 TIP 的连续轨迹 | Windows 测试或 `--tip-log` |
-| `python verification/tsf/check.py --layout` | 双向比对两次布局通知的定位结果 | Windows 测试或专用 `--tip-log` |
+| `python verification/tsf/check.py --layout` | 双向比对三次布局通知的定位结果 | Windows 测试或专用 `--tip-log` |
 | `python verification/tsf/check.py --model` | 固定按键类型，穷举模型内全部调度 | 无需 Rust |
 
 ### 复用 Windows 导出日志
@@ -31,9 +31,11 @@ cargo test --locked -p weasel-tip --lib export_tsf_layout -- --ignored --nocaptu
 python verification/tsf/check.py --layout --tip-log layout.log
 ```
 
-[定位模型](../../spec/tsf/TsfGeometry.tla) 和 TIP 测试独立枚举起点、宽高、裁剪标志、视图和前态。对每组输入，Windows 测试在同一 composition 内通过两次 `OnLayoutChange` 建立前态并重新定位，在管道合并前记录发布矩形、隐藏或保留。脚本同时报告规约要求但 TIP 缺少的结果和 TIP 额外产生的结果。
+[定位检查模型](../../spec/tsf/MCGeometry.tla) 和 TIP 测试独立枚举起点、宽高、裁剪标志、视图和前态。对每组输入，Windows 测试在同一 composition 内通过三次 `OnLayoutChange` 建立前态、重新定位，再让文本起点落在视图右下边界以检查缓存，在管道合并前记录发布矩形、隐藏或保留。脚本同时报告规约要求但 TIP 缺少的结果和 TIP 额外产生的结果。
 
-当前共 19,800 组。测试宿主返回空 HWND，允许两次查询之间视图移动或隐藏。零高非零宽等兼容样例来自宿主行为，TSF 文档没有穷举这些组合。定位与保留是产品策略。该检查不覆盖全部 TSF 调度、跨 DPI 转换或 Renderer 最终显隐。
+当前共 21,420 组。增加的 1,620 组用于检查反向文本、退化视图及缓存失效。测试宿主返回空 HWND，允许两次查询之间视图移动或隐藏。零高非零宽等兼容样例来自宿主行为，TSF 文档没有穷举这些组合。定位与保留是产品策略。该检查不覆盖全部 TSF 调度、跨 DPI 转换或 Renderer 最终显隐。
+
+`layout_recovery` 另用 Windows 回调检查 `GetTextExt` 和 `GetScreenExt` 失败后的恢复。`both_corners` 使用模拟的缩放和失败结果，检查双角点整体回退及正高度取整。两者不计入上述状态数。
 
 ## 编辑验证模式
 
