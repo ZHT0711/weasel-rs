@@ -7,92 +7,83 @@ use std::{
 use weasel_common::{
     data_lock::DataLock,
     process::{RuntimePaths, SingleInstance},
+    rime_task::RimeTask,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Serve,
-    DeployUi,
-    Data(DataOperation),
-    Silent(DataOperation),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DataOperation {
-    Deploy,
-    Sync,
+    TaskUi(RimeTask),
+    Task(RimeTask),
+    Silent(RimeTask),
 }
 
 impl Mode {
     pub(super) fn parse(args: &[OsString]) -> Option<Self> {
         let (mode, silent) = match args {
             [] => return Some(Self::Serve),
-            [arg] if arg == "--deploy-ui" => return Some(Self::DeployUi),
-            [arg] => (arg, false),
+            [arg] => {
+                if let Some(task) = RimeTask::ALL
+                    .into_iter()
+                    .find(|task| arg == task.ui_argument())
+                {
+                    return Some(Self::TaskUi(task));
+                }
+                (arg, false)
+            }
             [arg, flag] | [flag, arg] if flag == "--silent" => (arg, true),
             _ => return None,
         };
-        let operation = match mode.to_str()? {
-            "--deploy" => DataOperation::Deploy,
-            "--sync" => DataOperation::Sync,
-            _ => return None,
-        };
+        let task = RimeTask::ALL
+            .into_iter()
+            .find(|task| mode == task.argument())?;
         Some(if silent {
-            Self::Silent(operation)
+            Self::Silent(task)
         } else {
-            Self::Data(operation)
+            Self::Task(task)
         })
     }
 }
 
-impl DataOperation {
-    /// 在 CRT 初始化之前重定向原生库的输出，子进程不再接收 --silent。
-    pub(super) fn run_silent(self) -> std::io::Result<()> {
-        let arg = match self {
-            Self::Deploy => "--deploy",
-            Self::Sync => "--sync",
-        };
-        let exit = status(Command::new(std::env::current_exe()?).arg(arg))?;
-        if exit.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(exit.to_string()))
-        }
+/// 在 CRT 初始化之前重定向原生库的输出，子进程不再接收 --silent。
+pub(super) fn run_silent(task: RimeTask) -> std::io::Result<()> {
+    let exit = status(Command::new(std::env::current_exe()?).arg(task.argument()))?;
+    if exit.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(exit.to_string()))
     }
+}
 
-    pub(super) fn run(self, paths: RuntimePaths) -> Result<(), String> {
-        let component = match self {
-            Self::Deploy => "deploy",
-            Self::Sync => "sync",
-        };
-        // 静默子进程没有 stderr，获取锁之前就要准备好诊断日志。
-        crate::init_logging(&paths, component)?;
-        let result = std::thread::Builder::new()
-            .name(format!("rime-{component}"))
-            .spawn(move || self.execute(&paths))
-            .map_err(|error| error.to_string())
-            .and_then(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| Err("data operation thread panicked".into()))
-            });
-        match &result {
-            Ok(()) => tracing::info!(component, "Rime data operation completed"),
-            Err(error) => tracing::error!(component, %error, "Rime data operation failed"),
-        }
-        result
+pub(super) fn run_task(task: RimeTask, paths: RuntimePaths) -> Result<(), String> {
+    let component = task.id();
+    // 静默子进程没有 stderr，获取锁之前就要准备好诊断日志。
+    crate::init_logging(&paths, component)?;
+    let result = std::thread::Builder::new()
+        .name(format!("rime-{component}"))
+        .spawn(move || execute_task(task, &paths))
+        .map_err(|error| error.to_string())
+        .and_then(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(format!("{} thread panicked", task.id())))
+        });
+    match &result {
+        Ok(()) => tracing::info!(component, "Rime data operation completed"),
+        Err(error) => tracing::error!(component, %error, "Rime data operation failed"),
     }
+    result
+}
 
-    fn execute(self, paths: &RuntimePaths) -> Result<(), String> {
-        use crate::librime::Librime;
-        paths.ensure().map_err(|error| error.to_string())?;
-        let _instance = SingleInstance::acquire("server").map_err(|error| error.to_string())?;
-        let _data_lock = DataLock::acquire(&paths.user_data)?;
-        let base = &paths.executable_directory;
-        match self {
-            Self::Deploy => Librime::deploy(base, &paths.user_data),
-            Self::Sync => Librime::sync(base, &paths.user_data, &paths.logs),
-        }
+fn execute_task(task: RimeTask, paths: &RuntimePaths) -> Result<(), String> {
+    use crate::librime::Librime;
+    paths.ensure().map_err(|error| error.to_string())?;
+    let _instance = SingleInstance::acquire("server").map_err(|error| error.to_string())?;
+    let _data_lock = DataLock::acquire(&paths.user_data)?;
+    let base = &paths.executable_directory;
+    match task {
+        RimeTask::Deploy => Librime::deploy(base, &paths.user_data),
+        RimeTask::Sync => Librime::sync(base, &paths.user_data),
     }
 }
 
@@ -114,24 +105,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modes_are_exclusive_and_only_data_operations_can_be_silent() {
+    fn modes_are_exclusive_and_only_tasks_can_be_silent() {
         let parse =
             |args: &[&str]| Mode::parse(&args.iter().map(OsString::from).collect::<Vec<_>>());
         assert_eq!(parse(&[]), Some(Mode::Serve));
-        assert_eq!(parse(&["--deploy-ui"]), Some(Mode::DeployUi));
-        for (arg, op) in [
-            ("--deploy", DataOperation::Deploy),
-            ("--sync", DataOperation::Sync),
-        ] {
-            assert_eq!(parse(&[arg]), Some(Mode::Data(op)));
-            assert_eq!(parse(&[arg, "--silent"]), Some(Mode::Silent(op)));
-            assert_eq!(parse(&["--silent", arg]), Some(Mode::Silent(op)));
-            assert_eq!(parse(&[arg, arg]), None);
-            assert_eq!(parse(&[arg, "--deploy-ui"]), None);
+        for task in RimeTask::ALL {
+            assert_eq!(parse(&[task.ui_argument()]), Some(Mode::TaskUi(task)));
+            assert_eq!(parse(&[task.argument()]), Some(Mode::Task(task)));
+            assert_eq!(
+                parse(&[task.argument(), "--silent"]),
+                Some(Mode::Silent(task))
+            );
+            assert_eq!(
+                parse(&["--silent", task.argument()]),
+                Some(Mode::Silent(task))
+            );
+            assert_eq!(parse(&[task.argument(), task.argument()]), None);
+            assert_eq!(parse(&[task.argument(), task.ui_argument()]), None);
+            assert_eq!(parse(&[task.ui_argument(), "--silent"]), None);
         }
         assert_eq!(parse(&["--silent"]), None);
         assert_eq!(parse(&["--deploy", "--sync"]), None);
-        assert_eq!(parse(&["--deploy-ui", "--silent"]), None);
+        assert_eq!(parse(&["--deploy-ui", "--sync-ui"]), None);
         assert_eq!(parse(&["--deploy", "--silent", "--deploy-ui"]), None);
         assert_eq!(parse(&["--sync", "--unknown"]), None);
     }

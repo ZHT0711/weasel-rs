@@ -413,8 +413,8 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
     use launch::Mode;
     let args = weasel_common::service_owner::take_launch_args(args)?;
     match Mode::parse(&args).ok_or("invalid server arguments")? {
-        Mode::Silent(operation) => operation.run_silent()?,
-        Mode::Data(operation) => {
+        Mode::Silent(task) => launch::run_silent(task)?,
+        Mode::Task(task) => {
             let mut paths = RuntimePaths::discover()?;
             let expected_pid =
                 std::env::var_os(weasel_common::service_owner::MAINTENANCE_BROKER_PID_ENV)
@@ -422,13 +422,13 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Er
                     .transpose()?
                     .or_else(weasel_common::service_owner::broker_pid);
             configure_directory(&mut paths, expected_pid).await?;
-            operation.run(paths)?;
+            launch::run_task(task, paths)?;
         }
-        Mode::DeployUi => {
+        Mode::TaskUi(task) => {
             let paths = RuntimePaths::discover()?;
             paths.ensure()?;
-            init_logging(&paths, &format!("deploy-ui-{}", std::process::id()))?;
-            deploy_ui::run()?;
+            init_logging(&paths, &format!("{}-ui-{}", task.id(), std::process::id()))?;
+            deploy_ui::run(task)?;
         }
         Mode::Serve => {
             let mut paths = RuntimePaths::discover()?;

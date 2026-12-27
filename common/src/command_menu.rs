@@ -33,8 +33,8 @@ pub const ITEMS: &[(u32, &str)] = &[
     // 分隔线
     (0, ""),
     (SERVICE, "算法服务 (&E)"),
-    (DEPLOY, "重新部署Rime (&D)"),
-    (SYNC, "同步用户数据 (&Y)"),
+    (DEPLOY, "部署 (&D)"),
+    (SYNC, "同步 (&Y)"),
     (EXIT, "退出 (&X)"),
 ];
 

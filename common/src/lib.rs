@@ -16,6 +16,7 @@ pub mod message;
 pub mod pipe;
 #[cfg(windows)]
 pub mod process;
+pub mod rime_task;
 pub mod rpc;
 #[cfg(windows)]
 pub mod service_owner;

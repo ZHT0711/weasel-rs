@@ -4,12 +4,7 @@
 //! 向调用方报告部署、恢复和子进程退出结果。
 use std::time::{Duration, Instant};
 
-/// 维护用户数据时由独立进程暂时接管 server 的数据目录。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Maintenance {
-    Deploy,
-    Sync,
-}
+use weasel_common::rime_task::RimeTask;
 
 /// broker 当前执行的操作，决定 server 与 renderer 是否继续受监督。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,10 +12,10 @@ pub enum Operation {
     /// 空闲状态；同时监控 server 和 renderer。
     #[default]
     Idle,
-    /// 维护过程中暂停 server 监控，但继续监控 renderer。
-    Maintenance(Maintenance),
+    /// 部署或同步过程中暂停 server 监控，但继续监控 renderer。
+    RimeTask(RimeTask),
     /// 在服务已停止状态下执行部署或同步，完成后仍保持停止状态。
-    MaintenanceWhileStopped,
+    RimeTaskWhileStopped,
     /// 正在重启服务，不执行常规存活监控。
     Restart,
     /// 用户主动停止服务，在重新启动前不再自动拉起。
@@ -39,7 +34,7 @@ impl Operation {
 
     /// 当前操作是否允许监督 renderer。
     pub fn monitors_renderer(self) -> bool {
-        matches!(self, Self::Idle | Self::Maintenance(_))
+        matches!(self, Self::Idle | Self::RimeTask(_))
     }
 
     /// 当前操作是否需要同时接管并停止 renderer。
@@ -49,10 +44,9 @@ impl Operation {
 
     /// 根据当前状态与请求的操作，计算进入的新状态。
     pub fn begin(self, operation: Self) -> Self {
-        if matches!(self, Self::Stop | Self::Failed) && matches!(operation, Self::Maintenance(_)) {
-            Self::MaintenanceWhileStopped
-        } else {
-            operation
+        match (self, operation) {
+            (Self::Stop | Self::Failed, Self::RimeTask(_)) => Self::RimeTaskWhileStopped,
+            _ => operation,
         }
     }
 
@@ -60,17 +54,17 @@ impl Operation {
     pub fn finished(self, failed: bool) -> Self {
         match self {
             Self::Stop if !failed => Self::Stop,
-            Self::MaintenanceWhileStopped => Self::Stop,
+            Self::RimeTaskWhileStopped => Self::Stop,
             Self::Restart if failed => Self::Failed,
             _ => Self::Idle,
         }
     }
 
-    /// 判断服务按预期是否处于运行状态（包括执行部署、重启等过渡操作期间）。
+    /// 判断服务按预期是否处于运行状态（包括执行部署、同步、重启等过渡操作期间）。
     pub fn is_running(self) -> bool {
         !matches!(
             self,
-            Self::Stop | Self::MaintenanceWhileStopped | Self::Failed | Self::Shutdown
+            Self::Stop | Self::RimeTaskWhileStopped | Self::Failed | Self::Shutdown
         )
     }
 }
@@ -127,7 +121,7 @@ impl RestartBackoff {
     }
 }
 
-/// 根据部署进程的成功标志和退出码判断部署结果。
+/// 根据部署或同步进程的成功标志和退出码判断任务结果。
 ///
 /// 只有成功标志为真且退出码缺失或为零时才返回成功；其他组合均保留退出码和消息
 /// 生成错误，避免仅凭进程 API 的成功标志掩盖非零退出。
@@ -135,7 +129,7 @@ pub fn completion_result(success: bool, code: Option<i32>, message: &str) -> Res
     if success && code.is_none_or(|code| code == 0) {
         Ok(())
     } else {
-        Err(format!("deployment failed (exit={code:?}): {message}"))
+        Err(format!("Rime task failed (exit={code:?}): {message}"))
     }
 }
 
@@ -156,14 +150,11 @@ pub fn shutdown_error_result(
 
 /// 合并数据操作与服务恢复结果，保留两个阶段各自的失败原因。
 pub fn workflow_result(
-    task: Maintenance,
+    task: RimeTask,
     result: Result<(), String>,
     restoration: Result<(), String>,
 ) -> Result<(), String> {
-    let action = match task {
-        Maintenance::Deploy => "部署",
-        Maintenance::Sync => "同步用户数据",
-    };
+    let action = task.label();
     match (result, restoration) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(format!("{action}失败：\n{error}")),
@@ -193,9 +184,9 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_preserves_renderer_supervision() {
-        for task in [Maintenance::Deploy, Maintenance::Sync] {
-            let operation = Operation::Idle.begin(Operation::Maintenance(task));
+    fn rime_tasks_preserve_renderer_supervision() {
+        for task in RimeTask::ALL {
+            let operation = Operation::Idle.begin(Operation::RimeTask(task));
             assert!(!operation.monitors_server());
             assert!(operation.monitors_renderer());
             assert!(!operation.owns_renderer());
@@ -216,16 +207,18 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_does_not_start_a_stopped_service() {
-        for task in [Maintenance::Deploy, Maintenance::Sync] {
+    fn rime_tasks_do_not_start_a_stopped_service() {
+        for task in RimeTask::ALL {
+            let task = Operation::RimeTask(task);
             for initial in [Operation::Stop, Operation::Failed] {
-                let operation = initial.begin(Operation::Maintenance(task));
+                let operation = initial.begin(task);
                 assert!(!operation.is_running());
                 assert!(!operation.monitors_server() && !operation.monitors_renderer());
                 for failed in [false, true] {
                     assert_eq!(operation.finished(failed), Operation::Stop);
                 }
             }
+            assert_eq!(Operation::Idle.begin(task), task);
         }
         assert_eq!(
             Operation::Stop.begin(Operation::Restart),
@@ -256,17 +249,17 @@ mod tests {
         assert!(completion_result(true, Some(1), "inconsistent").is_err());
         assert!(completion_result(true, Some(0), "done").is_ok());
         assert!(
-            workflow_result(Maintenance::Deploy, Err("deploy failed".into()), Ok(()))
+            workflow_result(RimeTask::Deploy, Err("deploy failed".into()), Ok(()))
                 .unwrap_err()
                 .contains("deploy failed")
         );
         assert!(
-            workflow_result(Maintenance::Deploy, Ok(()), Err("ping failed".into()))
+            workflow_result(RimeTask::Deploy, Ok(()), Err("ping failed".into()))
                 .unwrap_err()
                 .contains("部署已完成")
         );
         let error = workflow_result(
-            Maintenance::Sync,
+            RimeTask::Sync,
             Err("sync error".into()),
             Err("restore error".into()),
         )

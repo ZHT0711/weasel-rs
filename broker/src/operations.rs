@@ -1,9 +1,9 @@
-//! Broker 后台维护、停止与重启服务的操作。
+//! Broker 后台部署、同步、停止与重启服务的操作。
 
 use std::{
     io::Write,
     path::PathBuf,
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     bindings::CREATE_NO_WINDOW,
-    lifecycle::{Maintenance, Operation, completion_result, workflow_result},
+    lifecycle::{Operation, completion_result, workflow_result},
     service_supervisor::{self, OperationServices},
 };
 use weasel_common::{
@@ -22,10 +22,11 @@ use weasel_common::{
     deploy_protocol::wait_for_completion,
     logging::ComponentLogger,
     process::SingleInstance,
+    rime_task::RimeTask,
     rpc::{default_pipe_name, default_renderer_pipe_name},
 };
 
-/// 是否已有后台操作正在进行或等待 UI 读取结果。
+/// 是否已有部署、同步或重启操作正在进行或等待 UI 读取结果。
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// 后台操作尚未被托盘线程读取的结果。
 static RESULT: Mutex<Option<OperationOutcome>> = Mutex::new(None);
@@ -35,7 +36,6 @@ static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 /// 可由任意 UI 展示的后台操作结果。
 pub(crate) enum OperationOutcome {
     Success,
-    Synced,
     /// 切换到尚未编译的目录后，由用户决定是否部署。
     OfferDeploy(PathBuf),
     Error(String),
@@ -98,7 +98,7 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
             };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
-                    Operation::Maintenance(task) => maintain(&mut services, task),
+                    Operation::RimeTask(task) => run_rime_task(&mut services, task),
                     Operation::Restart => restart_components(&mut services, stamp),
                     Operation::Stop => {
                         match stop_components(&mut services, "user stopped the service", false) {
@@ -142,13 +142,11 @@ pub(crate) fn join() {
     }
 }
 
-const DEPLOY_TIMEOUT: Duration = Duration::from_secs(300);
-const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+const TASK_TIMEOUT: Duration = Duration::from_secs(300);
 const SERVER_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-const SYNC_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 退出时只停止观察部署，部署 UI 可以继续运行。
+/// 退出时只停止观察任务，进度 UI 可以继续运行。
 async fn bounded_deployment<T>(
     future: impl std::future::Future<Output = std::io::Result<T>>,
     limit: Duration,
@@ -157,11 +155,11 @@ async fn bounded_deployment<T>(
     let mut future = std::pin::pin!(future);
     loop {
         if service_supervisor::is_stopping() {
-            return Err("Broker 正在退出，部署进程将继续运行".into());
+            return Err("Broker 正在退出，任务进程将继续运行".into());
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("等待部署结果超时，部署进程将继续运行".into());
+            return Err("等待任务结果超时，任务进程将继续运行".into());
         }
         if let Ok(result) =
             tokio::time::timeout(left.min(STOP_CHECK_INTERVAL), future.as_mut()).await
@@ -171,21 +169,17 @@ async fn bounded_deployment<T>(
     }
 }
 
-fn maintain(services: &mut OperationServices, task: Maintenance) -> OperationOutcome {
-    match run_maintenance(services, task) {
-        Ok(()) if task == Maintenance::Sync => OperationOutcome::Synced,
+fn run_rime_task(services: &mut OperationServices, task: RimeTask) -> OperationOutcome {
+    match execute_rime_task(services, task) {
         Ok(()) => OperationOutcome::Success,
         Err(error) => OperationOutcome::error(error),
     }
 }
 
 /// 在停服前准备好运行环境。停服后，无论任务成败都要检查是否需要恢复。
-fn run_maintenance(services: &mut OperationServices, task: Maintenance) -> Result<(), String> {
-    let component = match task {
-        Maintenance::Deploy => "broker-deploy",
-        Maintenance::Sync => "broker-sync",
-    };
-    let mut log = ComponentLogger::for_paths(&services.paths, component)
+fn execute_rime_task(services: &mut OperationServices, task: RimeTask) -> Result<(), String> {
+    let component = format!("broker-{}", task.id());
+    let mut log = ComponentLogger::for_paths(&services.paths, &component)
         .map_err(|error| format!("无法创建 {component} 日志：{error}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -208,7 +202,7 @@ fn run_maintenance(services: &mut OperationServices, task: Maintenance) -> Resul
             &mut log,
         ))
     });
-    // Windows 上取消部署观察后，stdout 的阻塞读取仍可能在等 UI 写入。
+    // Windows 上取消观察后，stdout 的阻塞读取仍可能在等 UI 写入。
     // 让它随管道关闭自行结束，避免销毁 runtime 时再次无限等待。
     runtime.shutdown_background();
     let finished_at = Instant::now();
@@ -229,17 +223,13 @@ fn run_maintenance(services: &mut OperationServices, task: Maintenance) -> Resul
     outcome
 }
 
-/// 部署 UI 按协议报告完成，同步进程则必须退出。
+/// 启动带进度窗口的部署或同步进程，并按完成协议等待结果。
 async fn run_worker(
     directory: &std::path::Path,
-    task: Maintenance,
+    task: RimeTask,
     log: &mut ComponentLogger,
 ) -> Result<(), String> {
-    let (argument, stdout) = match task {
-        Maintenance::Deploy => ("--deploy-ui", Stdio::piped()),
-        Maintenance::Sync => ("--sync", Stdio::null()),
-    };
-    // 由 Broker 直接重定向标准流，确保同步进程句柄对应实际持锁者。
+    let argument = task.ui_argument();
     let mut child = tokio::process::Command::new(directory.join("weasel-server.exe"))
         .arg(argument)
         .env(
@@ -248,67 +238,30 @@ async fn run_worker(
         )
         .current_dir(directory)
         .creation_flags(CREATE_NO_WINDOW as u32)
-        .kill_on_drop(task == Maintenance::Sync)
+        .kill_on_drop(false)
         .stdin(Stdio::null())
-        .stdout(stdout)
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("无法启动 {argument}：{error}"))?;
     let _ = writeln!(log, "[broker] {task:?} started pid={:?}", child.id());
-    match task {
-        Maintenance::Deploy => observe_deployment(&mut child, log).await,
-        Maintenance::Sync => {
-            let status = wait_for_sync(&mut child, SYNC_TIMEOUT).await?;
-            let _ = writeln!(log, "[broker] sync exited with {status}");
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "同步进程异常退出（{status}），请查看 sync 和 broker-sync 日志。"
-                ))
-            }
-        }
-    }
+    observe_deployment(&mut child, log).await
 }
 
 async fn observe_deployment(
     child: &mut tokio::process::Child,
     log: &mut ComponentLogger,
 ) -> Result<(), String> {
-    let mut stdout = child.stdout.take().ok_or("无法读取部署进程输出")?;
+    let mut stdout = child.stdout.take().ok_or("无法读取任务进程输出")?;
     let done =
-        bounded_deployment(wait_for_completion(&mut stdout, |_| Ok(())), DEPLOY_TIMEOUT).await?;
-    // 部署 UI 可继续显示结果窗口，无需等待窗口关闭。
+        bounded_deployment(wait_for_completion(&mut stdout, |_| Ok(())), TASK_TIMEOUT).await?;
+    // 进度窗口可继续显示结果，无需等待窗口关闭。
     let _ = writeln!(
         log,
         "[broker] received Complete success={} exit_code={:?}\n{}",
         done.success, done.exit_code, done.message
     );
     completion_result(done.success, done.exit_code, &done.message)
-}
-
-/// librime 复制配置时无法安全取消，正常退出仍使用同步原有的截止时间。
-/// 只有到达上限或等待失败才终止进程，限时确认退出后再恢复服务。
-async fn wait_for_sync(
-    child: &mut tokio::process::Child,
-    limit: Duration,
-) -> Result<ExitStatus, String> {
-    let reason = match tokio::time::timeout(limit, child.wait()).await {
-        Ok(Ok(status)) => return Ok(status),
-        Ok(Err(error)) => format!("等待同步进程失败：{error}"),
-        Err(_) => format!("同步超过 {} 秒", limit.as_secs()),
-    };
-    // 任务可能恰好在截止时刻完成。
-    if let Ok(Some(status)) = child.try_wait() {
-        return Ok(status);
-    }
-    match tokio::time::timeout(SYNC_REAP_TIMEOUT, child.kill()).await {
-        Ok(Ok(())) => Err(format!(
-            "{reason}，已终止同步进程。备份可能不完整，请重新同步。"
-        )),
-        Ok(Err(error)) => Err(format!("{reason}，终止同步进程失败：{error}")),
-        Err(_) => Err(format!("{reason}，等待同步进程退出超时")),
-    }
 }
 
 /// 部署或同步结束后等待数据操作进程释放 server 实例锁，并在需要时恢复普通 server。

@@ -37,8 +37,14 @@ unsafe extern "C" fn on_notification(
 
 impl Librime {
     /// 同步结果由维护线程通知。sync_user_data 只表示任务是否成功启动。
-    pub fn sync(base_dir: &Path, user_data_dir: &Path, log_dir: &Path) -> Result<(), String> {
-        let engine = Engine::open(base_dir, user_data_dir, ApiPurpose::Sync, Some(log_dir))?;
+    /// 同步时用空日志路径，让进度 UI 从 stderr 收集 librime 的输出。
+    pub fn sync(base_dir: &Path, user_data_dir: &Path) -> Result<(), String> {
+        let engine = Engine::open(
+            base_dir,
+            user_data_dir,
+            ApiPurpose::Sync,
+            Some(Path::new("")),
+        )?;
         engine.api.sync_user_data()
     }
 }
@@ -116,9 +122,9 @@ mod tests {
         // 普通文件占据同步目录，维护线程可以启动，但备份必然失败。
         let sync_dir = user.join("sync");
         fs::write(&sync_dir, b"").unwrap();
-        let failed = Librime::sync(&base, &user, &base);
+        let failed = Librime::sync(&base, &user);
         fs::remove_file(&sync_dir).unwrap();
-        let retried = Librime::sync(&base, &user, &base);
+        let retried = Librime::sync(&base, &user);
         let backup = fs::read(sync_dir.join("sync-test/default.custom.yaml"));
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(failed.unwrap_err(), "librime user data sync failed");
