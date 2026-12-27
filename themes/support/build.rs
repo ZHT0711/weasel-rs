@@ -8,10 +8,12 @@ fn main() {
     );
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is not set"));
     let native_rdl = manifest_dir.join("metadata/xaml_host_native.rdl");
+    let transparency_rdl = manifest_dir.join("metadata/xaml_transparency.rdl");
     let native_winmd = out.join("xaml-host-native.winmd");
 
     windows_rdl::reader()
         .input(&native_rdl)
+        .input(&transparency_rdl)
         .reference_default()
         .output(&native_winmd)
         .write()
@@ -52,6 +54,7 @@ fn main() {
             "Windows.Win32.DWM_WINDOW_CORNER_PREFERENCE::DWMWCP_ROUND",
             "Windows.Win32.WM_APP",
             "Windows.Win32.WM_DPICHANGED",
+            "Windows.Win32.WM_ERASEBKGND",
             "Windows.Win32.WM_SIZE",
             "Windows.Win32.WM_SETTINGCHANGE",
             "Windows.Win32.WM_THEMECHANGED",
@@ -74,6 +77,7 @@ fn main() {
             "Windows.Win32.WS_EX_TOOLWINDOW",
             "Windows.Win32.WS_EX_TOPMOST",
             "Windows.Win32.WS_EX_NOACTIVATE",
+            "Windows.Win32.WS_EX_NOREDIRECTIONBITMAP",
             "Windows.Win32.WS_POPUP",
             "Windows.Win32.SWP_NOACTIVATE",
             "Windows.Win32.SWP_NOZORDER",
@@ -90,6 +94,8 @@ fn main() {
             "Windows.UI.Xaml.Hosting.WindowsXamlManager::Close",
             "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource::Close",
             "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource::{CreateInstance, Content}",
+            "Windows.UI.Xaml.Window::Current",
+            "Windows.UI.Xaml.IXamlSourceTransparency",
             "Windows.UI.Xaml.Controls.Button::CreateInstance",
             "Windows.UI.Xaml.Controls.Border::CreateInstance",
             "Windows.UI.Xaml.Controls.Border::{Child, Padding, CornerRadius, BorderThickness, BorderBrush}",
@@ -148,6 +154,7 @@ fn main() {
             "Windows.UI.Color",
             "Windows.UI.ViewManagement.UISettings",
             "Windows.UI.ViewManagement.IUISettings3::{GetColorValue, ColorValuesChanged}",
+            "Windows.UI.ViewManagement.IUISettings4::{AdvancedEffectsEnabled, AdvancedEffectsEnabledChanged}",
             "Windows.UI.ViewManagement.UIColorType",
             "Windows.UI.Xaml.IFrameworkElement2::RequestedTheme",
             "Windows.UI.Xaml.ElementTheme",
@@ -220,4 +227,5 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_d2d.rs");
     println!("cargo:rerun-if-changed={}", native_rdl.display());
+    println!("cargo:rerun-if-changed={}", transparency_rdl.display());
 }

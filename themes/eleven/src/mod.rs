@@ -5,6 +5,7 @@
 //! 后端在 UI 运行时已初始化的 STA 线程上创建、使用并销毁窗口及 XAML
 //! 对象；实时模式保持非激活，预览模式则可由用户激活和关闭。
 
+mod backdrop;
 mod config;
 mod visual;
 
@@ -25,6 +26,8 @@ use visual::{CandidateTheme, ModeIndicatorVisual};
 
 const WINDOW_CLASS: PCWSTR = w!("weasel-rs-renderer");
 const ISLAND_WINDOW_PROPERTY: PCWSTR = w!("WeaselRS.Renderer.XamlIsland");
+const BACKDROP_WINDOW_PROPERTY: PCWSTR = w!("WeaselRS.Renderer.Backdrop");
+const BASE_DPI: u32 = 96;
 
 /// 以 RAII 方式持有宿主窗口；始终在其他 XAML 资源完成清理后销毁 HWND。
 struct WindowGuard(HWND);
@@ -64,6 +67,15 @@ impl Drop for IslandWindowGuard {
         }
     }
 }
+/// 暂存宿主窗口到 Composition 背景层的关联，确保背景层释放前移除该属性。
+struct BackdropWindowGuard(HWND);
+impl Drop for BackdropWindowGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RemovePropW(self.0, BACKDROP_WINDOW_PROPERTY);
+        }
+    }
+}
 
 /// 单个主题实例的 UI 线程状态及其原生/XAML 资源所有者。
 ///
@@ -90,6 +102,10 @@ struct UiState {
     mode_indicator: ModeIndicatorVisual,
     /// 负责候选树、配色及画刷缓存的主题状态。
     theme: CandidateTheme,
+    /// 背景层属性守卫；须先于 `backdrop` 析构，防止窗口过程读取悬空指针。
+    _backdrop_window_guard: Option<BackdropWindowGuard>,
+    /// 宿主窗口下方的 Composition `HostBackdrop` 亚克力背景层。
+    backdrop: Option<Box<backdrop::WindowBackdrop>>,
     /// 关联属性守卫；须先于 XAML 源析构。
     _island_window_guard: IslandWindowGuard,
     /// Island 源守卫；先脱离根内容再关闭。
@@ -106,6 +122,8 @@ struct UiState {
     preview: bool,
     /// 最近成功提交的候选内容，用于跳过未变化时的视觉树重建。
     last_snapshot: Option<CandidateView>,
+    /// 最近一次渲染时的系统透明效果开关状态。
+    last_transparency: Option<bool>,
     /// 根视觉树的 DIP 尺寸及测量时窗口 DPI；内容或 DPI 变化时失效。
     measured_size: Option<(u32, Size)>,
 }
@@ -170,6 +188,34 @@ unsafe fn create_initialized(
     let xaml_manager = WindowsXamlManager::InitializeForCurrentThread()
         .map_err(|error| format!("WindowsXamlManager initialization failed: {error}"))?;
     let manager_guard = ManagerGuard(xaml_manager);
+    // 须在创建 DesktopWindowXamlSource 之前启用线程级透明背景，否则 Island 会自带不透明底板。
+    let xaml_transparent = match XamlWindow::Current()
+        .and_then(|xaml_window| xaml_window.cast::<IXamlSourceTransparency>())
+        .and_then(|transparency| transparency.SetIsBackgroundTransparent(true))
+    {
+        Ok(()) => true,
+        Err(error) => {
+            crate::diagnostics::record(format_args!(
+                "XAML Island background transparency unavailable: {error}"
+            ));
+            false
+        }
+    };
+    let (backdrop, backdrop_window_guard) =
+        match backdrop::WindowBackdrop::new(window, xaml_transparent) {
+            Some(layer) => {
+                let ptr = &*layer as *const backdrop::WindowBackdrop as *mut core::ffi::c_void;
+                if SetPropW(window, BACKDROP_WINDOW_PROPERTY, Some(HANDLE(ptr))).as_bool() {
+                    (Some(layer), Some(BackdropWindowGuard(window)))
+                } else {
+                    crate::diagnostics::record(format_args!(
+                        "could not associate host backdrop with host window; using solid fallback"
+                    ));
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
     let source = DesktopWindowXamlSource::new()
         .map_err(|error| format!("DesktopWindowXamlSource creation failed: {error}"))?;
     let source_guard = SourceGuard(source);
@@ -256,6 +302,7 @@ unsafe fn create_initialized(
         .map_err(|error| format!("XAML root attachment failed: {error}"))?;
 
     let theme = CandidateTheme::new(config);
+    let use_host_backdrop = backdrop.is_some();
     theme
         .prepare(
             &root,
@@ -264,6 +311,7 @@ unsafe fn create_initialized(
             &quick_action_panel,
             &quick_actions,
             &mode_indicator,
+            use_host_backdrop,
         )
         .map_err(|error| format!("theme preparation failed: {error}"))?;
 
@@ -277,6 +325,8 @@ unsafe fn create_initialized(
         quick_actions,
         mode_indicator,
         theme,
+        _backdrop_window_guard: backdrop_window_guard,
+        backdrop,
         _island_window_guard: island_window_guard,
         _source_guard: source_guard,
         _manager_guard: manager_guard,
@@ -285,6 +335,7 @@ unsafe fn create_initialized(
         xaml_window,
         preview: mode != UiMode::Live,
         last_snapshot: None,
+        last_transparency: None,
         measured_size: None,
     }))
 }
@@ -311,6 +362,7 @@ impl ThemeBackend for UiState {
 
     fn hide(&mut self) {
         self.last_snapshot = None;
+        self.last_transparency = None;
         self.measured_size = None;
         self.revokers.clear();
         // XAML composition is asynchronous. Remove candidate visuals while the
@@ -330,6 +382,7 @@ impl ThemeBackend for UiState {
     fn refresh_appearance(&mut self) -> Result<(), String> {
         self.theme.refresh();
         self.last_snapshot = None;
+        self.last_transparency = None;
         Ok(())
     }
 }
@@ -360,10 +413,14 @@ unsafe fn create_window(mode: UiMode) -> Result<HWND, String> {
     // invisible, non-activating tool window.
     let (ex_style, title) = match mode {
         UiMode::Live => (
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) as u32,
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP)
+                as u32,
             WINDOW_CLASS,
         ),
-        UiMode::Preview => ((WS_EX_TOPMOST) as u32, w!("Weasel-RS 皮肤预览")),
+        UiMode::Preview => (
+            (WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP) as u32,
+            w!("Weasel-RS 皮肤预览"),
+        ),
     };
     let window = CreateWindowExW(
         ex_style,
@@ -440,6 +497,21 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        dispatch_window_message(window, message, wparam, lparam)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn dispatch_window_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_ERASEBKGND as u32 {
+        return LRESULT(1);
+    }
     // The preview window (the only non-tool-window variant) ends the process when
     // the user closes it. Live tool windows are destroyed by the shutdown path.
     if message == WM_CLOSE as u32
@@ -467,6 +539,11 @@ unsafe extern "system" fn window_proc(
                 height,
                 (SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW) as u32,
             );
+        }
+        let backdrop_ptr =
+            GetPropW(window, BACKDROP_WINDOW_PROPERTY).0 as *const backdrop::WindowBackdrop;
+        if let Some(backdrop) = backdrop_ptr.as_ref() {
+            backdrop.sync(width, height, GetDpiForWindow(window).max(BASE_DPI));
         }
         return LRESULT(0);
     }
@@ -502,11 +579,14 @@ fn render_snapshot(
         .as_ref()
         .ok_or("visible snapshot has no anchor")?;
     let preview = state.preview;
+    let transparency_enabled = crate::appearance::is_transparency_enabled();
+    let use_host_backdrop = state.backdrop.is_some();
 
-    let unchanged = state
-        .last_snapshot
-        .as_ref()
-        .is_some_and(|old| same_content(old, snapshot));
+    let unchanged = state.last_transparency == Some(transparency_enabled)
+        && state
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|old| same_content(old, snapshot));
     if !unchanged {
         state.revokers.clear();
         state.measured_size = None;
@@ -521,9 +601,14 @@ fn render_snapshot(
             snapshot,
             events,
             &mut state.revokers,
+            use_host_backdrop,
         ) {
             return Err(format!("theme update failed: {error}"));
         }
+        if let Some(backdrop) = &state.backdrop {
+            backdrop.set_spec(state.theme.backdrop_spec(transparency_enabled));
+        }
+        state.last_transparency = Some(transparency_enabled);
     }
 
     unsafe {
@@ -558,7 +643,7 @@ fn render_snapshot(
         // first frame on another monitor from combining old-DPI HWND bounds
         // with a newly scaled XAML Island.
         for _ in 0..3 {
-            let dpi = GetDpiForWindow(state.window).max(96);
+            let dpi = GetDpiForWindow(state.window).max(BASE_DPI);
             let (width, height) = desired_size(state);
             let (x, y) = if preview {
                 preview_position(width, height)
@@ -574,7 +659,7 @@ fn render_snapshot(
                 height,
                 SWP_NOACTIVATE as u32,
             );
-            if GetDpiForWindow(state.window).max(96) == dpi {
+            if GetDpiForWindow(state.window).max(BASE_DPI) == dpi {
                 break;
             }
             state.measured_size = None;
@@ -589,6 +674,9 @@ fn render_snapshot(
         } else {
             popup_position(anchor, width, height)
         };
+        if let Some(backdrop) = &state.backdrop {
+            backdrop.sync(width, height, GetDpiForWindow(state.window).max(BASE_DPI));
+        }
         // The preview window is a normal activatable window; the live strip must
         // never steal focus from the host application.
         let show_flags = if preview {

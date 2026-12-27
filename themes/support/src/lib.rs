@@ -3,6 +3,7 @@
 //! 本 crate 重导出主题 API，并集中维护多个原生主题共用的支持代码；它不负责主题注册、
 //! RPC 路由或主题后端生命周期管理。
 pub use weasel_theme_api as theme_api;
+pub use windows_numerics;
 pub mod appearance;
 pub mod bindings;
 pub mod d2d_bindings;

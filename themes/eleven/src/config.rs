@@ -7,6 +7,9 @@ use crate::bindings::Color;
 use serde_json::Value;
 use weasel_common::settings::ConfigSnapshot;
 
+const DEFAULT_FONT: &str = "Microsoft YaHei UI";
+const MAX_FONT_BYTES: usize = 256;
+
 #[derive(Clone, Copy)]
 enum Source {
     /// 使用对应模式的系统调色板值；强调色从系统读取，其他颜色沿用主题默认值。
@@ -22,7 +25,7 @@ enum Source {
 /// 与克隆共享，适用于同一 UI 线程上的创建与主题初始化流程，不支持跨线程访问。
 #[derive(Clone)]
 pub struct ThemeConfig {
-    /// 已验证存在的字体族名称，必要时回退到 Microsoft YaHei UI。
+    /// 按回退顺序排列的 XAML 字体族列表。
     pub font: String,
     /// 候选文字字号，单位为 DIP。
     pub font_size: f64,
@@ -59,39 +62,22 @@ impl ThemeConfig {
 
     /// 从设置快照读取并校验 eleven 配置；每个无效字段单独回退并产生告警。
     ///
-    /// 字体需在系统字体集合中存在；字号限于 1 至 256 DIP；颜色可按单值或
+    /// 每个字体族都需在系统字体集合中存在；字号限于 1 至 256 DIP；颜色可按单值或
     /// `light`/`dark` 分别指定。缺失、格式错误或字体不可用时使用相应默认值，
     /// 其余字段仍继续解析。
     pub fn load(settings: &ConfigSnapshot) -> Self {
         let mut notices = Vec::new();
         let object = settings.query(".themeSettings.eleven").ok().flatten();
         let get = |key: &str| object.and_then(|v| v.get(key)).unwrap_or(&Value::Null);
-        let font = match get("font")
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.contains('\0'))
-        {
-            Some(font) => match font_exists(font) {
-                Ok(true) => font.to_owned(),
-                result => {
-                    fallback(
-                        &mut notices,
-                        "font",
-                        get("font"),
-                        &format!("font unavailable ({result:?}); using Microsoft YaHei UI"),
-                    );
-                    "Microsoft YaHei UI".into()
-                }
-            },
-            None => {
-                fallback(
-                    &mut notices,
-                    "font",
-                    get("font"),
-                    "expected a nonempty font family; using Microsoft YaHei UI",
-                );
-                "Microsoft YaHei UI".into()
-            }
-        };
+        let font = resolve_font(get("font")).unwrap_or_else(|reason| {
+            fallback(
+                &mut notices,
+                "font",
+                get("font"),
+                &format!("{reason}; using {DEFAULT_FONT}"),
+            );
+            DEFAULT_FONT.into()
+        });
         let font_size = size(get("fontSize")).unwrap_or_else(|| {
             fallback(
                 &mut notices,
@@ -115,7 +101,7 @@ impl ThemeConfig {
     pub fn accent(&self, dark: bool, original: Color) -> Color {
         match self.accent[dark as usize] {
             Some(Source::Fixed(color)) => color,
-            Some(Source::System) => match system_accent() {
+            Some(Source::System) => match system_accent(dark) {
                 Ok(color) => color,
                 Err(error) => {
                     fallback(
@@ -123,7 +109,7 @@ impl ThemeConfig {
                         "accentColor",
                         &Value::String("system".into()),
                         &format!(
-                            "DWM AccentColor unavailable: {error}; using previous palette default"
+                            "system accent unavailable: {error}; using previous palette default"
                         ),
                     );
                     original
@@ -225,10 +211,19 @@ fn color(text: &str) -> Option<Color> {
     })
 }
 
-/// 从当前用户 DWM 注册表读取系统强调色，并将注册表 ABGR 转为 RGBA 通道。
-///
-/// 注册表打开或值读取失败均保留为 `windows_core::Error`，由调用方回退并告警。
-fn system_accent() -> windows_core::Result<Color> {
+/// 优先读取 Win11 Fluent 深浅色对应的系统强调色，失败时回退到 DWM 注册表值。
+fn system_accent(dark: bool) -> windows_core::Result<Color> {
+    use crate::bindings::{UIColorType, UISettings};
+    if let Ok(settings) = UISettings::new() {
+        let slot = if dark {
+            UIColorType::AccentLight2
+        } else {
+            UIColorType::AccentDark1
+        };
+        if let Ok(color) = settings.GetColorValue(slot) {
+            return Ok(color);
+        }
+    }
     let key = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\DWM")?;
     let n = key.get_u32("AccentColor")?;
     // Registry ABGR differs from the user-facing AARRGGBB syntax.
@@ -240,11 +235,24 @@ fn system_accent() -> windows_core::Result<Color> {
     })
 }
 
-/// 使用共享 DirectWrite 工厂查询系统字体集合中是否存在指定字体族。
-///
-/// 返回 `false` 表示字体族不存在；COM/DirectWrite 查询失败作为错误交由加载器
-/// 采用默认字体并记录告警。共享工厂避免每次配置检查创建独立字体基础设施。
-fn font_exists(name: &str) -> windows_core::Result<bool> {
+/// XAML 接受逗号分隔的回退列表，DirectWrite 每次只查询一个字体族。
+fn resolve_font(value: &Value) -> Result<String, String> {
+    let font = value
+        .as_str()
+        .filter(|s| s.len() <= MAX_FONT_BYTES && !s.contains('\0'))
+        .ok_or("invalid font string")?;
+    let families: Vec<_> = font.split(',').map(str::trim).collect();
+    if families.iter().any(|name| name.is_empty()) {
+        return Err("empty font family".into());
+    }
+    if !fonts_exist(&families).map_err(|error| format!("font lookup failed: {error}"))? {
+        return Err("font family unavailable".into());
+    }
+    Ok(families.join(", "))
+}
+
+/// 在同一份系统字体集合中校验整条回退列表。
+fn fonts_exist(families: &[&str]) -> windows_core::Result<bool> {
     use crate::d2d_bindings::*;
     unsafe {
         let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -255,22 +263,64 @@ fn font_exists(name: &str) -> windows_core::Result<bool> {
         let collection = collection.ok_or_else(|| {
             windows_core::Error::from_hresult(windows_core::HRESULT(0x80004005_u32 as i32))
         })?;
-        let mut index = 0;
-        let mut exists = Default::default();
-        collection
-            .FindFamilyName(
-                &windows_strings::HSTRING::from(name),
-                &mut index,
-                &mut exists,
-            )
-            .ok()?;
-        Ok(exists.as_bool())
+        for &name in families {
+            let mut index = 0;
+            let mut exists = Default::default();
+            collection
+                .FindFamilyName(
+                    &windows_strings::HSTRING::from(name),
+                    &mut index,
+                    &mut exists,
+                )
+                .ok()?;
+            if !exists.as_bool() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_with_font(font: &str) -> ThemeConfig {
+        let mut settings: Value = serde_json::from_str(include_str!("config.json")).unwrap();
+        settings["font"] = font.into();
+        ThemeConfig::load(&ConfigSnapshot::new(serde_json::json!({
+            "themeSettings": { "eleven": settings }
+        })))
+    }
+
+    #[test]
+    fn keeps_installed_font_families_in_fallback_order() {
+        for (font, expected) in [
+            ("Segoe UI", "Segoe UI"),
+            (" Segoe UI ,Segoe UI Emoji ", "Segoe UI, Segoe UI Emoji"),
+        ] {
+            let config = load_with_font(font);
+            assert_eq!(config.font, expected);
+            assert!(config.take_notices().is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_font_list_falls_back_with_one_notice() {
+        for font in [
+            "Segoe UI, ,Segoe UI Emoji",
+            "Segoe UI,",
+            "Segoe UI, WeaselMissingFont_9f3a",
+            "Segoe UI\0, Segoe UI Emoji",
+        ] {
+            let config = load_with_font(font);
+            assert_eq!(config.font, "Microsoft YaHei UI");
+            let notices = config.take_notices();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].message.contains("themeSettings.eleven.font"));
+        }
+    }
+
     #[test]
     fn parses_sizes_colors_and_independent_theme_fallbacks() {
         for (name, expected) in [

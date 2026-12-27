@@ -18,8 +18,9 @@ pub use Windows::UI::Xaml::Media::{
     AcrylicBackgroundSource, AcrylicBrush, FontFamily, SolidColorBrush,
 };
 pub use Windows::UI::Xaml::{
-    CornerRadius, ElementTheme, GridLength, GridUnitType, HorizontalAlignment, TextAlignment,
-    Thickness, VerticalAlignment, Visibility,
+    CornerRadius, ElementTheme, GridLength, GridUnitType, HorizontalAlignment,
+    IXamlSourceTransparency, TextAlignment, Thickness, VerticalAlignment, Visibility,
+    Window as XamlWindow,
 };
 pub use Windows::Win32::{
     CreateWindowExW, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -29,6 +30,6 @@ pub use Windows::Win32::{
     LRESULT, LoadIconW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PostQuitMessage,
     PostThreadMessageW, RECT, RegisterClassW, RemovePropW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_CLOSE, WM_DPICHANGED, WM_SETICON, WM_SIZE, WNDCLASSW, WPARAM, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_SETICON, WM_SIZE, WNDCLASSW, WPARAM,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };

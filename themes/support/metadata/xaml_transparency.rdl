@@ -1,0 +1,12 @@
+// Windows.UI.Xaml 线程级透明背景互操作接口（默认元数据未公开）。
+#[winrt]
+mod Windows {
+    mod UI {
+        mod Xaml {
+            #[guid(0x06636c29_5a17_458d_8ea2_2422d997a922)]
+            interface IXamlSourceTransparency {
+                IsBackgroundTransparent: bool;
+            }
+        }
+    }
+}
