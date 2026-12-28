@@ -1081,10 +1081,10 @@ impl WasmRuntime {
         };
         let init_fn = instance
             .get_typed_func(&mut store, EXPORT_INIT)
-            .map_err(&export_error)?;
+            .map_err(export_error)?;
         let version = instance
             .get_typed_func::<(), i32>(&mut store, EXPORT_ABI_VERSION)
-            .map_err(&export_error)?
+            .map_err(export_error)?
             .call(&mut store, ())
             .map_err(err_string)?;
         if version != ABI_VERSION {
@@ -1094,7 +1094,7 @@ impl WasmRuntime {
         }
         let capabilities = instance
             .get_typed_func::<(), i32>(&mut store, EXPORT_CAPABILITIES)
-            .map_err(&export_error)?
+            .map_err(export_error)?
             .call(&mut store, ())
             .map_err(err_string)?;
         let Some(capabilities) = Capability::from_bits(capabilities) else {
@@ -1103,12 +1103,12 @@ impl WasmRuntime {
         store.data_mut().declaration_query = false;
         let event_fn = instance
             .get_typed_func(&mut store, "theme_event")
-            .map_err(&export_error)?;
+            .map_err(export_error)?;
         let destroy_fn = if instance.get_export(&mut store, "theme_destroy").is_some() {
             Some(
                 instance
                     .get_typed_func(&mut store, "theme_destroy")
-                    .map_err(&export_error)?,
+                    .map_err(export_error)?,
             )
         } else {
             None
