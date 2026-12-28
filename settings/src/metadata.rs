@@ -484,10 +484,10 @@ impl<'a> Engine<'a> {
             };
         }
         let obj = schema.as_object().ok_or("invalid schema")?;
-        if let Some(r) = obj.get("$ref") {
-            if let Some(e) = self.check(self.resolve(r)?, value, path, depth + 1, work, warnings)? {
-                return Ok(Some(e));
-            }
+        if let Some(r) = obj.get("$ref")
+            && let Some(e) = self.check(self.resolve(r)?, value, path, depth + 1, work, warnings)?
+        {
+            return Ok(Some(e));
         }
         if let Some(t) = obj.get("type") {
             let matches = |t: &Value| match t.as_str().unwrap_or("") {
@@ -504,10 +504,10 @@ impl<'a> Engine<'a> {
                 return fail(&format!("expected type {t}"));
             }
         }
-        if let Some(expected) = obj.get("const") {
-            if !equal(value, expected, work)? {
-                return fail("does not match const");
-            }
+        if let Some(expected) = obj.get("const")
+            && !equal(value, expected, work)?
+        {
+            return fail("does not match const");
         }
         if let Some(options) = obj.get("enum").and_then(Value::as_array) {
             let mut found = false;
@@ -541,16 +541,16 @@ impl<'a> Engine<'a> {
             spend(work, s.len() + 1)?;
             let len = s.chars().count() as u64;
             for key in ["minLength", "maxLength"] {
-                if let Some(limit) = obj.get(key).and_then(Value::as_u64) {
-                    if (key == "minLength" && len < limit) || (key == "maxLength" && len > limit) {
-                        return fail(&format!("violates {key} {limit}"));
-                    }
+                if let Some(limit) = obj.get(key).and_then(Value::as_u64)
+                    && ((key == "minLength" && len < limit) || (key == "maxLength" && len > limit))
+                {
+                    return fail(&format!("violates {key} {limit}"));
                 }
             }
-            if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-                if !self.matches(pattern, s, work)? {
-                    return fail(&format!("does not match pattern {pattern}"));
-                }
+            if let Some(pattern) = obj.get("pattern").and_then(Value::as_str)
+                && !self.matches(pattern, s, work)?
+            {
+                return fail(&format!("does not match pattern {pattern}"));
             }
         }
         if let Some(values) = value.as_object() {
@@ -565,17 +565,17 @@ impl<'a> Engine<'a> {
             for (key, child) in values {
                 spend(work, key.len() + 1)?;
                 let child_path = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
-                if let Some(names) = obj.get("propertyNames") {
-                    if let Some(e) = self.check(
+                if let Some(names) = obj.get("propertyNames")
+                    && let Some(e) = self.check(
                         names,
                         &Value::String(key.clone()),
                         &child_path,
                         depth + 1,
                         work,
                         warnings,
-                    )? {
-                        return Ok(Some(e));
-                    }
+                    )?
+                {
+                    return Ok(Some(e));
                 }
                 let mut covered = false;
                 if let Some(property) = obj.get("properties").and_then(|p| p.get(key)) {
@@ -604,21 +604,18 @@ impl<'a> Engine<'a> {
                     let untyped = additional.is_none_or(Value::is_boolean);
                     if untyped && warnings.is_some() {
                         // 开放的无结构对象不声明字段清单，不将其中的任意键视为拼写错误。
-                        if obj.contains_key("properties")
+                        if (obj.contains_key("properties")
                             || obj.contains_key("patternProperties")
-                            || additional == Some(&Value::Bool(false))
+                            || additional == Some(&Value::Bool(false)))
+                            && let Some(warnings) = warnings
                         {
-                            if let Some(warnings) = warnings {
-                                warnings
-                                    .push(format!("{child_path}：Schema 未声明此字段，已保留。"));
-                            }
+                            warnings.push(format!("{child_path}：Schema 未声明此字段，已保留。"));
                         }
-                    } else if let Some(additional) = additional {
-                        if let Some(e) =
+                    } else if let Some(additional) = additional
+                        && let Some(e) =
                             self.check(additional, child, &child_path, depth + 1, work, warnings)?
-                        {
-                            return Ok(Some(e));
-                        }
+                    {
+                        return Ok(Some(e));
                     }
                 }
             }

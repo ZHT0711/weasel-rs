@@ -96,16 +96,15 @@ pub fn validate(snapshot: &RenderSnapshot) -> Result<(), String> {
     if snapshot.items.len() > MAX_ITEMS {
         return Err("snapshot exceeds 256 items".into());
     }
-    if let Some(indicator) = &snapshot.mode_indicator {
-        if indicator.id == 0
+    if let Some(indicator) = &snapshot.mode_indicator
+        && (indicator.id == 0
             || !matches!(
                 weasel_common::message::ModeIndicatorReason::try_from(indicator.reason),
                 Ok(weasel_common::message::ModeIndicatorReason::Focus)
                     | Ok(weasel_common::message::ModeIndicatorReason::UserSwitch)
-            )
-        {
-            return Err("invalid mode indicator".into());
-        }
+            ))
+    {
+        return Err("invalid mode indicator".into());
     }
     let mut bytes = 0;
     for item in &snapshot.items {
@@ -134,16 +133,15 @@ pub fn validate(snapshot: &RenderSnapshot) -> Result<(), String> {
     {
         return Err("invalid snapshot index/count".into());
     }
-    if let Some(anchor) = &snapshot.anchor {
-        if anchor.valid
-            && (anchor.left > anchor.right
-                || anchor.top > anchor.bottom
-                || [anchor.left, anchor.right, anchor.top, anchor.bottom]
-                    .iter()
-                    .any(|v| !(-1_000_000..=1_000_000).contains(v)))
-        {
-            return Err("invalid snapshot anchor".into());
-        }
+    if let Some(anchor) = &snapshot.anchor
+        && anchor.valid
+        && (anchor.left > anchor.right
+            || anchor.top > anchor.bottom
+            || [anchor.left, anchor.right, anchor.top, anchor.bottom]
+                .iter()
+                .any(|v| !(-1_000_000..=1_000_000).contains(v)))
+    {
+        return Err("invalid snapshot anchor".into());
     }
     Ok(())
 }

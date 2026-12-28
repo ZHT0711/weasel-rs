@@ -13,6 +13,7 @@ use std::fmt;
 
 use weasel_ipc_core::message as core;
 
+#[allow(clippy::all)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/weasel.input.v2.rs"));
 }

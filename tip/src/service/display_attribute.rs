@@ -64,12 +64,12 @@ impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
 
     /// 属性由服务固定定义，不接受 TSF 对其进行修改。
     fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
-        boundary::guard(None, || not_implemented())
+        boundary::guard(None, not_implemented)
     }
 
     /// 固定属性没有可重置的用户配置。
     fn Reset(&self) -> Result<()> {
-        boundary::guard(None, || not_implemented())
+        boundary::guard(None, not_implemented)
     }
 }
 

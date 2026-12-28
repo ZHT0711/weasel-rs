@@ -662,20 +662,20 @@ impl Presentation {
             crate::notifications::drain(self.theme_name, self.backend.as_mut());
             result?;
         }
-        if current_owner == Some(self.events.owner) {
-            if let Some(snapshot) = &self.last {
-                let view = crate::theme_adapter::view(snapshot, self.content_id);
-                if self.should_render(&view) {
-                    let events = crate::theme_adapter::events(
-                        self.events.owner,
-                        snapshot,
-                        self.events.sender.clone(),
-                    );
-                    {
-                        let result = self.backend.render(&view, &events);
-                        crate::notifications::drain(self.theme_name, self.backend.as_mut());
-                        result?;
-                    }
+        if current_owner == Some(self.events.owner)
+            && let Some(snapshot) = &self.last
+        {
+            let view = crate::theme_adapter::view(snapshot, self.content_id);
+            if self.should_render(&view) {
+                let events = crate::theme_adapter::events(
+                    self.events.owner,
+                    snapshot,
+                    self.events.sender.clone(),
+                );
+                {
+                    let result = self.backend.render(&view, &events);
+                    crate::notifications::drain(self.theme_name, self.backend.as_mut());
+                    result?;
                 }
             }
         }

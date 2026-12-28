@@ -445,10 +445,10 @@ unsafe fn run_initialized(
     let _drag_layout = root
         .LayoutUpdated(move |_, _| unsafe {
             let ptr = GetWindowLongPtrW(HWND(close_hwnd as *mut _), GWLP_USERDATA) as *const Layout;
-            if let Some(layout) = ptr.as_ref() {
-                if let Err(error) = layout.drag.update() {
-                    diagnostic(&format!("drag layer layout failed: {error}"));
-                }
+            if let Some(layout) = ptr.as_ref()
+                && let Err(error) = layout.drag.update()
+            {
+                diagnostic(&format!("drag layer layout failed: {error}"));
             }
         })
         .map_err(|e| e.to_string())?;
@@ -502,7 +502,7 @@ unsafe fn run_initialized(
     if let Err(error) = rounded.ok() {
         diagnostic(&format!("DWM rounded corners unavailable: {error}"));
     }
-    let backdrop = DWMSBT_MAINWINDOW as i32;
+    let backdrop = DWMSBT_MAINWINDOW;
     let backdrop_result = DwmSetWindowAttribute(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE as u32,
@@ -638,10 +638,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             );
         }
         let layout = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Layout;
-        if let Some(layout) = layout.as_ref() {
-            if let Err(error) = layout.resize() {
-                diagnostic(&format!("child layout failed: {error}"));
-            }
+        if let Some(layout) = layout.as_ref()
+            && let Err(error) = layout.resize()
+        {
+            diagnostic(&format!("child layout failed: {error}"));
         }
         return LRESULT(0);
     }

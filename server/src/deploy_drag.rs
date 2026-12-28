@@ -166,7 +166,7 @@ impl DragLayer {
             return Ok(());
         }
         let region = input_region(key.0, key.1, &key.2)?;
-        if SetWindowRgn(self.window, Some(region.0), true.into()) == 0 {
+        if SetWindowRgn(self.window, Some(region.0), true) == 0 {
             return Err("SetWindowRgn failed for drag input layer".into());
         }
         // USER owns the region after success; failed calls retain our ownership.

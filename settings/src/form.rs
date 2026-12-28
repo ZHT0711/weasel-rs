@@ -118,6 +118,7 @@ pub fn fields(section: &Section, doc: &Document) -> Result<Vec<Entry>, String> {
 ///
 /// 隐藏字段会跳过；对象属性按注解顺序稳定排序。递归深度超过 16 或累计字段达到
 /// 256 时失败，以限制元数据驱动的工作量。当前覆盖值不符合枚举约束时仍保留为可见原值。
+#[allow(clippy::too_many_arguments)]
 fn collect(
     schema: &Value,
     metadata: &crate::metadata::Metadata,

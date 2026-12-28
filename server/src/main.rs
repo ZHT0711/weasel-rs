@@ -332,7 +332,7 @@ async fn read_connection(
             _ => break,
         };
         if let Some(Payload::LayoutUpdate(update)) = envelope.payload.as_ref() {
-            connection.push_layout(update.clone());
+            connection.push_layout(*update);
             drop(request);
             continue;
         }

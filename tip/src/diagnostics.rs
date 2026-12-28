@@ -16,7 +16,7 @@ static WRITERS: AtomicUsize = AtomicUsize::new(0);
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 thread_local! {
-    static CURRENT: RefCell<Weak<Recorder>> = RefCell::new(Weak::new());
+    static CURRENT: RefCell<Weak<Recorder>> = const { RefCell::new(Weak::new()) };
 }
 
 #[derive(Clone)]

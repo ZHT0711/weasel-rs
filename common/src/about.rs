@@ -4,7 +4,7 @@ use windows_strings::{HSTRING, PCWSTR, w};
 
 /// 判断调用线程最近取得的键盘状态中 Shift 是否处于按下状态。
 pub fn shift_pressed() -> bool {
-    unsafe { crate::bindings::GetKeyState(crate::bindings::VK_SHIFT as i32) < 0 }
+    unsafe { crate::bindings::GetKeyState(crate::bindings::VK_SHIFT) < 0 }
 }
 
 /// 生成指定组件的本地构建与运行环境摘要。

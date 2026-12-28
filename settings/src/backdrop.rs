@@ -60,7 +60,7 @@ fn configure(window: &slint::winit_030::winit::window::Window) -> Result<(), Str
         DwmExtendFrameIntoClientArea(hwnd, &margins)
             .ok()
             .map_err(|e| e.to_string())?;
-        let backdrop = DWMSBT_MAINWINDOW as i32;
+        let backdrop = DWMSBT_MAINWINDOW;
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,

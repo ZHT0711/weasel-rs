@@ -106,43 +106,6 @@ fn emoji_glyph_for_version(version: OsVersion) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod icon_font_tests {
-    use super::*;
-
-    #[test]
-    fn windows_10_uses_mdl2() {
-        for build in [18362, 19041, 19045, 21999] {
-            assert_eq!(
-                icon_font_for_version(OsVersion::new(10, 0, 0, build)),
-                "Segoe MDL2 Assets"
-            );
-            assert_eq!(
-                emoji_glyph_for_version(OsVersion::new(10, 0, 0, build)),
-                "\u{E76E}"
-            );
-        }
-    }
-
-    #[test]
-    fn windows_11_and_later_keep_fluent() {
-        for build in [22000, 22621, 26100] {
-            assert_eq!(
-                icon_font_for_version(OsVersion::new(10, 0, 0, build)),
-                "Segoe Fluent Icons"
-            );
-            assert_eq!(
-                emoji_glyph_for_version(OsVersion::new(10, 0, 0, build)),
-                "\u{F6B8}"
-            );
-        }
-        assert_eq!(
-            icon_font_for_version(OsVersion::new(11, 0, 0, 0)),
-            "Segoe Fluent Icons"
-        );
-    }
-}
-
 /// eleven 候选窗的视觉配置和 UI 资源缓存。
 ///
 /// 内部 `RefCell`/`Cell` 缓存允许渲染辅助方法通过共享引用复用 COM 对象；因此
@@ -291,6 +254,7 @@ impl CandidateTheme {
     ///
     /// 当宿主 `WindowBackdrop` 可用时，XAML 根面板保持全透明以透出下层亚克力材质；
     /// 否则直接由 XAML 根面板绘制不透明回退背景色。
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
         root: &Border,
@@ -970,5 +934,42 @@ fn corner_radius(value: f64) -> CornerRadius {
         TopRight: value,
         BottomRight: value,
         BottomLeft: value,
+    }
+}
+
+#[cfg(test)]
+mod icon_font_tests {
+    use super::*;
+
+    #[test]
+    fn windows_10_uses_mdl2() {
+        for build in [18362, 19041, 19045, 21999] {
+            assert_eq!(
+                icon_font_for_version(OsVersion::new(10, 0, 0, build)),
+                "Segoe MDL2 Assets"
+            );
+            assert_eq!(
+                emoji_glyph_for_version(OsVersion::new(10, 0, 0, build)),
+                "\u{E76E}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_11_and_later_keep_fluent() {
+        for build in [22000, 22621, 26100] {
+            assert_eq!(
+                icon_font_for_version(OsVersion::new(10, 0, 0, build)),
+                "Segoe Fluent Icons"
+            );
+            assert_eq!(
+                emoji_glyph_for_version(OsVersion::new(10, 0, 0, build)),
+                "\u{F6B8}"
+            );
+        }
+        assert_eq!(
+            icon_font_for_version(OsVersion::new(11, 0, 0, 0)),
+            "Segoe Fluent Icons"
+        );
     }
 }

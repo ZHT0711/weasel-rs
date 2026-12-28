@@ -415,10 +415,9 @@ pub fn clear_stale(directory: &Path, executable: &str) -> io::Result<()> {
                 crate::service_rpc::identify(&client),
             )
             .await
+                && (identity.pid != pid || identity.component != component)
             {
-                if identity.pid != pid || identity.component != component {
-                    return Err(io::Error::other("stale service identity mismatch"));
-                }
+                return Err(io::Error::other("stale service identity mismatch"));
             }
             drop(client);
             let client = RpcClient::connect_as(&control_pipe, PeerRole::Broker)

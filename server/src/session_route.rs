@@ -26,7 +26,7 @@ impl SessionRoute {
         }
         match (&self.token, token) {
             (None, Some(token)) if token.context_id != 0 && token.connection_epoch != 0 => {
-                self.token = Some(token.clone());
+                self.token = Some(*token);
                 true
             }
             (Some(current), Some(next))
@@ -34,7 +34,7 @@ impl SessionRoute {
                     && current.connection_epoch == next.connection_epoch
                     && next.generation >= current.generation =>
             {
-                self.token = Some(next.clone());
+                self.token = Some(*next);
                 true
             }
             _ => false,
@@ -46,17 +46,15 @@ impl SessionRoute {
     /// 焦点迁移仍要求连接代次相同且上下文代次严格有效并不倒退。其余命令遵循
     /// [`Self::observe`] 的同上下文规则，失败时不改变路由。
     pub fn observe_command(&mut self, token: Option<&ContextToken>, action: ContextAction) -> bool {
-        if action == ContextAction::Focus {
-            if let (Some(current), Some(next)) = (&self.token, token) {
-                if next.context_id != 0
-                    && current.connection_epoch == next.connection_epoch
-                    && next.generation >= current.generation
-                    && next.generation != 0
-                {
-                    self.token = Some(next.clone());
-                    return true;
-                }
-            }
+        if action == ContextAction::Focus
+            && let (Some(current), Some(next)) = (&self.token, token)
+            && next.context_id != 0
+            && current.connection_epoch == next.connection_epoch
+            && next.generation >= current.generation
+            && next.generation != 0
+        {
+            self.token = Some(*next);
+            return true;
         }
         self.observe(token)
     }
@@ -83,7 +81,7 @@ mod tests {
         let next = ContextToken {
             context_id: 3,
             generation: 2,
-            ..first.clone()
+            ..first
         };
         assert!(!route.observe(Some(&next)));
         assert!(!route.observe_command(Some(&next), ContextAction::Submit));
@@ -103,15 +101,15 @@ mod tests {
         assert!(!route.observe(None));
         assert!(!route.observe(Some(&ContextToken {
             context_id: 8,
-            ..token.clone()
+            ..token
         })));
         assert!(!route.observe(Some(&ContextToken {
             connection_epoch: 2,
-            ..token.clone()
+            ..token
         })));
         assert!(route.observe(Some(&ContextToken {
             generation: 2,
-            ..token.clone()
+            ..token
         })));
         assert!(!route.observe(Some(&token)));
     }

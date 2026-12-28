@@ -153,9 +153,8 @@ async fn run_rpc(server: RpcServer, mut ui: UiHandle) -> Result<(), String> {
             }
             event = ui.events.recv() => {
                 if let Some((owner, event)) = event {
-                    if commands.is_owner(owner) {
-                        if let Some(route) = routes.get(&owner) { let _ = route.try_send(event); }
-                    }
+                    if commands.is_owner(owner)
+                        && let Some(route) = routes.get(&owner) { let _ = route.try_send(event); }
                 } else { break Err("UI event channel closed".into()); }
             }
             finished = &mut ui.finished => {

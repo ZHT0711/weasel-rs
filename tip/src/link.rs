@@ -56,6 +56,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 /// 收发队列容量：除在途输入窗口外，还需为 Attach、Sync、Detach 及诊断类消息预留空间。
 const QUEUE_CAPACITY: usize = 2 * WINDOW;
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     Connected,
     Received(FromServer),

@@ -221,7 +221,7 @@ impl RimeSession {
     /// 的初始偏好。
     pub fn set_ascii_mode(&mut self, ascii: bool) {
         unsafe {
-            if let Some(set) = (*self.api.api).set_option {
+            if let Some(set) = self.api.api.set_option {
                 set(self.id, c"ascii_mode".as_ptr(), ascii as i32);
             }
         }
@@ -232,12 +232,11 @@ impl RimeSession {
     /// 误提交无关的组合。状态读取通过响应报告实际模式。
     pub fn set_ascii_mode_response(&mut self, ascii: bool) -> KeyEventResponse {
         unsafe {
-            if let Some(get) = (*self.api.api).get_option {
-                if (get(self.id, c"ascii_mode".as_ptr()) != 0) != ascii {
-                    if let Some(commit) = (*self.api.api).commit_composition {
-                        commit(self.id);
-                    }
-                }
+            if let Some(get) = self.api.api.get_option
+                && (get(self.id, c"ascii_mode".as_ptr()) != 0) != ascii
+                && let Some(commit) = self.api.api.commit_composition
+            {
+                commit(self.id);
             }
         }
         self.set_ascii_mode(ascii);
@@ -258,39 +257,39 @@ impl RimeSession {
             match action {
                 ContextAction::ToggleAscii => {
                     if let (Some(get), Some(set)) =
-                        ((*self.api.api).get_option, (*self.api.api).set_option)
+                        (self.api.api.get_option, self.api.api.set_option)
                     {
                         // Finish existing preedit before switching modes so the
                         // TIP receives its commit on the same ordered reply stream.
-                        if let Some(commit) = (*self.api.api).commit_composition {
+                        if let Some(commit) = self.api.api.commit_composition {
                             commit(self.id);
                         }
                         let ascii = get(self.id, c"ascii_mode".as_ptr()) != 0;
                         set(self.id, c"ascii_mode".as_ptr(), (!ascii) as i32);
                     }
-                    return self.read_response(false, String::new());
+                    self.read_response(false, String::new())
                 }
                 ContextAction::Focus => {
                     let mut response = KeyEventResponse::default();
-                    if let Some(get) = (*self.api.api).get_option {
+                    if let Some(get) = self.api.api.get_option {
                         response.ascii_mode = Some(get(self.id, c"ascii_mode".as_ptr()) != 0);
                     }
-                    return response;
+                    response
                 }
                 ContextAction::Submit => {
-                    if let Some(commit) = (*self.api.api).commit_composition {
+                    if let Some(commit) = self.api.api.commit_composition {
                         commit(self.id);
                     }
-                    return self.read_response(false, String::new());
+                    self.read_response(false, String::new())
                 }
                 ContextAction::Cancel | ContextAction::HostTerminated => {
-                    if let Some(clear) = (*self.api.api).clear_composition {
+                    if let Some(clear) = self.api.api.clear_composition {
                         clear(self.id);
                     }
                     // Drain any engine commit without reinserting host-owned text.
                     let mut response = self.read_response(false, String::new());
                     response.commit_text.clear();
-                    return response;
+                    response
                 }
                 _ => KeyEventResponse::default(),
             }
@@ -309,7 +308,7 @@ impl RimeSession {
     fn send_key(&mut self, keycode: i32, mask: i32) -> bool {
         unsafe {
             self.api
-                .required("process_key", (*self.api.api).process_key)
+                .required("process_key", self.api.api.process_key)
                 .is_ok_and(|process| process(self.id, keycode, mask) == RIME_TRUE)
         }
     }
@@ -344,11 +343,13 @@ impl RimeSession {
     pub fn set_private_mode(&mut self, is_private: bool) -> bool {
         const PRIVATE_MODE: &std::ffi::CStr = c"private_mode";
         unsafe {
-            let previous = (*self.api.api)
+            let previous = self
+                .api
+                .api
                 .get_option
                 .is_some_and(|get| get(self.id, PRIVATE_MODE.as_ptr()) != 0);
             if previous != is_private
-                && let Some(set) = (*self.api.api).set_option
+                && let Some(set) = self.api.api.set_option
             {
                 set(self.id, PRIVATE_MODE.as_ptr(), is_private as i32);
             }
@@ -358,7 +359,8 @@ impl RimeSession {
 
     pub fn is_ascii_mode(&self) -> bool {
         unsafe {
-            (*self.api.api)
+            self.api
+                .api
                 .get_option
                 .is_some_and(|get| get(self.id, c"ascii_mode".as_ptr()) != 0)
         }
@@ -380,26 +382,26 @@ impl RimeSession {
                     .api
                     .required(
                         "select_candidate_on_current_page",
-                        (*self.api.api).select_candidate_on_current_page,
+                        self.api.api.select_candidate_on_current_page,
                     )
                     .map(|select| select(self.id, event.item_index as usize) == RIME_TRUE),
                 Some(RendererEventAction::NavigatePrevious) => self
                     .api
-                    .required("change_page", (*self.api.api).change_page)
+                    .required("change_page", self.api.api.change_page)
                     .map(|change| change(self.id, RIME_TRUE) == RIME_TRUE),
                 Some(RendererEventAction::NavigateNext) => self
                     .api
-                    .required("change_page", (*self.api.api).change_page)
+                    .required("change_page", self.api.api.change_page)
                     .map(|change| change(self.id, 0) == RIME_TRUE),
                 Some(RendererEventAction::Dismiss) => self
                     .api
-                    .required("clear_composition", (*self.api.api).clear_composition)
+                    .required("clear_composition", self.api.api.clear_composition)
                     .map(|clear| {
                         clear(self.id);
                         true
                     }),
                 Some(RendererEventAction::OpenEmojiPanel) => {
-                    let Some(clear) = (*self.api.api).clear_composition else {
+                    let Some(clear) = self.api.api.clear_composition else {
                         eprintln!(
                             "weasel-server: cannot open emoji panel: clear_composition unavailable"
                         );
@@ -499,7 +501,7 @@ impl RimeSession {
                 }
             }
             if let (Some(get_status), Some(free_status)) =
-                ((*self.api.api).get_status, (*self.api.api).free_status)
+                (self.api.api.get_status, self.api.api.free_status)
             {
                 let mut status: raw::RimeStatus = std::mem::zeroed();
                 status.data_size = struct_data_size::<raw::RimeStatus>();
@@ -512,10 +514,10 @@ impl RimeSession {
                     response.ascii_mode = Some(status.is_ascii_mode != 0);
                 }
             }
-            if response.state_updated {
-                if let Some(get_input) = self.api.api.get_input {
-                    response.raw_input = Some(c_string(get_input(self.id)));
-                }
+            if response.state_updated
+                && let Some(get_input) = self.api.api.get_input
+            {
+                response.raw_input = Some(c_string(get_input(self.id)));
             }
             response
         }
@@ -527,7 +529,7 @@ impl Drop for RimeSession {
         unsafe {
             if let Ok(destroy) = self
                 .api
-                .required("destroy_session", (*self.api.api).destroy_session)
+                .required("destroy_session", self.api.api.destroy_session)
             {
                 let _ = destroy(self.id);
             }
@@ -540,6 +542,23 @@ impl RimeLibraryApi {
     unsafe fn required<T>(&self, name: &str, function: Option<T>) -> Result<T, String> {
         function.ok_or_else(|| format!("librime API function is unavailable: {name}"))
     }
+}
+
+/// 计算 librime 结构体头部之后的数据字节数，用于其 `data_size` ABI 字段。
+fn struct_data_size<T>() -> i32 {
+    (size_of::<T>() - size_of::<i32>()) as i32
+}
+
+/// 将引擎提供的 C 字符串复制为有损 UTF-8 `String`；空指针转换为空串。
+///
+/// # Safety
+/// 非空指针必须指向可读且以 NUL 结尾的内存，并在本次复制期间保持有效。调用方
+/// 负责保证 librime 输出仍由对应输出守卫持有；Rust 无法验证裸指针有效性。
+unsafe fn c_string(pointer: *const std::os::raw::c_char) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(pointer).to_string_lossy().into_owned() }
 }
 
 #[cfg(test)]
@@ -812,21 +831,4 @@ mod input_mode_tests {
             Some(false)
         );
     }
-}
-
-/// 计算 librime 结构体头部之后的数据字节数，用于其 `data_size` ABI 字段。
-fn struct_data_size<T>() -> i32 {
-    (size_of::<T>() - size_of::<i32>()) as i32
-}
-
-/// 将引擎提供的 C 字符串复制为有损 UTF-8 `String`；空指针转换为空串。
-///
-/// # Safety
-/// 非空指针必须指向可读且以 NUL 结尾的内存，并在本次复制期间保持有效。调用方
-/// 负责保证 librime 输出仍由对应输出守卫持有；Rust 无法验证裸指针有效性。
-unsafe fn c_string(pointer: *const std::os::raw::c_char) -> String {
-    if pointer.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(pointer).to_string_lossy().into_owned() }
 }

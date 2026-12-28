@@ -121,10 +121,10 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 /// 注册 COM 服务器及 TSF 配置文件和类别，并将 Rust 错误转换为 HRESULT。
 pub extern "system" fn DllRegisterServer() -> HRESULT {
     boundary::guard(None, || {
-        Ok((|| match registration::register() {
+        Ok(match registration::register() {
             Ok(()) => S_OK,
             Err(error) => error.code(),
-        })())
+        })
     })
     .unwrap_or_else(|error| error.code())
 }
@@ -133,10 +133,10 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
 /// 撤销本 TIP 的 TSF 类别、配置文件和 COM 注册。
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
     boundary::guard(None, || {
-        Ok((|| {
+        Ok({
             registration::unregister();
             S_OK
-        })())
+        })
     })
     .unwrap_or_else(|error| error.code())
 }

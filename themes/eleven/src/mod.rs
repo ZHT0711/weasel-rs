@@ -156,19 +156,6 @@ fn create(
     unsafe { create_initialized(mode, config) }
 }
 
-#[cfg(test)]
-mod version_tests {
-    use super::*;
-    #[test]
-    fn checks_build_not_service_pack() {
-        for build in [17763, 18362, 19044, 19045, 21999] {
-            assert!(!supports_eleven(OsVersion::new(10, 0, 0, build)));
-        }
-        assert!(supports_eleven(OsVersion::new(10, 0, 0, 22000)));
-        assert!(supports_eleven(OsVersion::new(10, 0, 0, 22621)));
-    }
-}
-
 /// 在当前 UI STA 上逐层创建宿主窗口、XAML 管理器、Island 和主题视觉树。
 ///
 /// 局部 RAII 守卫按依赖关系排列，使任一步失败都能逆序释放已取得的资源；
@@ -808,5 +795,18 @@ impl crate::theme_api::ThemeFactory for Factory {
         let backend = create(mode, config.clone());
         let notices = config.take_notices();
         crate::theme_api::ThemeCreation { backend, notices }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn checks_build_not_service_pack() {
+        for build in [17763, 18362, 19044, 19045, 21999] {
+            assert!(!supports_eleven(OsVersion::new(10, 0, 0, build)));
+        }
+        assert!(supports_eleven(OsVersion::new(10, 0, 0, 22000)));
+        assert!(supports_eleven(OsVersion::new(10, 0, 0, 22621)));
     }
 }
