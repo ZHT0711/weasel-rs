@@ -31,6 +31,20 @@ pub fn try_default_pipe_name() -> std::io::Result<String> {
     crate::windows_security::RuntimeIdentity::current()?.pipe_name("server")
 }
 
+/// 返回当前用户登录会话中 Broker 与服务端控制面共用的管道名。
+///
+/// 若无法建立运行时身份则 panic；不会退回到共享名称。
+pub fn default_server_control_pipe_name() -> String {
+    try_default_server_control_pipe_name().expect("cannot establish server control pipe identity")
+}
+
+/// 尝试返回当前用户登录会话中 Broker 与服务端控制面共用的管道名。
+///
+/// 返回新分配的字符串；身份或管道名构造失败时以 [`std::io::Error`] 返回。
+pub fn try_default_server_control_pipe_name() -> std::io::Result<String> {
+    crate::windows_security::RuntimeIdentity::current()?.pipe_name("server-control")
+}
+
 /// 返回当前用户登录会话中服务端与渲染器共用的管道名。
 ///
 /// 若无法建立运行时身份则 panic；不会退回到共享名称。

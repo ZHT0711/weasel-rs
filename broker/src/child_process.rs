@@ -18,7 +18,9 @@ use weasel_common::{
     comrt::ComApartment,
     message::PeerRole,
     process::{SingleInstance, SingleInstanceError},
-    rpc::{RpcClient, default_pipe_name, default_renderer_pipe_name},
+    rpc::{
+        RpcClient, default_pipe_name, default_renderer_pipe_name, default_server_control_pipe_name,
+    },
     service_owner::{self, SERVER_START_LIMIT, StopSignal},
 };
 use windows_strings::{HSTRING, w};
@@ -147,7 +149,7 @@ fn component(executable: &str) -> io::Result<&'static str> {
 /// 返回指定组件用于 RPC 握手的默认命名管道名称。
 fn pipe(component: &str) -> String {
     if component == "server" {
-        default_pipe_name()
+        default_server_control_pipe_name()
     } else {
         default_renderer_pipe_name()
     }
@@ -369,13 +371,29 @@ pub fn clear_stale(directory: &Path, executable: &str) -> io::Result<()> {
     let expected = directory.join(executable).canonicalize()?;
     let process = runtime()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let client = RpcClient::connect_as_with_timeout(
-                pipe(component),
+            let primary_pipe = pipe(component);
+            let (control_pipe, client) = match RpcClient::connect_as_with_timeout(
+                &primary_pipe,
                 PeerRole::Broker,
                 Duration::from_secs(2),
             )
             .await
-            .map_err(io::Error::other)?;
+            {
+                Ok(client) => (primary_pipe, client),
+                // 升级期间旧版 server 仅监听默认输入管道，仅在清理遗留进程时回退。
+                Err(_) if component == "server" => {
+                    let legacy_pipe = default_pipe_name();
+                    let client = RpcClient::connect_as_with_timeout(
+                        &legacy_pipe,
+                        PeerRole::Broker,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                    (legacy_pipe, client)
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
             let pid = client.server_pid();
             if pid == 0 {
                 return Err(io::Error::other("cannot identify stale pipe owner"));
@@ -403,7 +421,7 @@ pub fn clear_stale(directory: &Path, executable: &str) -> io::Result<()> {
                 }
             }
             drop(client);
-            let client = RpcClient::connect_as(pipe(component), PeerRole::Broker)
+            let client = RpcClient::connect_as(&control_pipe, PeerRole::Broker)
                 .await
                 .map_err(io::Error::other)?;
             if client.server_pid() != pid

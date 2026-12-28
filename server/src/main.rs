@@ -35,11 +35,16 @@ use weasel_common::{
         UserNotification, UserNotificationSeverity, envelope::Payload,
     },
     process::{RuntimePaths, SingleInstance, SingleInstanceError},
-    rpc::{RpcClient, RpcServer, default_pipe_name, try_default_broker_pipe_name},
+    rpc::{
+        RpcClient, RpcConnection, RpcServer, default_pipe_name, default_server_control_pipe_name,
+        try_default_broker_pipe_name,
+    },
     settings::{self, ConfigSnapshot},
 };
 /// 可同时接纳的活动客户端上限；等待接纳的连接另受 `admission::PENDING_LIMIT` 限制。
 const MAX_CONNECTIONS: usize = 128;
+/// 控制面管道允许同时保持的 Broker 连接上限。
+const MAX_CONTROL_CONNECTIONS: usize = 16;
 
 /// 向 broker 查询服务配置。
 ///
@@ -237,7 +242,7 @@ impl Drop for ClientLife {
 /// 服务端收到关闭请求后交给主循环的排空信息。
 struct ShutdownNotice {
     /// 保持连接存活，直到关闭响应有机会写出。
-    connection: Arc<ClientConnection>,
+    connection: Arc<RpcConnection>,
     /// 响应写入结果；入队失败时为空，主循环最多等待有限时间。
     written: Option<tokio::sync::oneshot::Receiver<Result<(), weasel_common::rpc::RpcError>>>,
 }
@@ -245,7 +250,7 @@ struct ShutdownNotice {
 /// 直接生成无需引擎或会话参与的控制面响应。
 ///
 /// 未就绪时拒绝 Ping；关闭请求一经接受即返回响应并交由主循环执行关闭，其他载荷
-/// 返回 `None`，继续由连接处理逻辑分派。
+/// 返回 `None`。
 fn control_reply(envelope: &Envelope, ready: bool) -> Option<Envelope> {
     let payload = match envelope.payload.as_ref()? {
         Payload::IdentifyService(_) => {
@@ -270,17 +275,39 @@ fn control_reply(envelope: &Envelope, ready: bool) -> Option<Envelope> {
     })
 }
 
-/// 持续读取一个客户端连接，并将输入消息非阻塞地投递到引擎队列。
+/// 持续读取受登录会话 ACL 保护的控制面连接，并直接应答服务控制请求。
+async fn read_control_connection(
+    connection: Arc<RpcConnection>,
+    ready: Arc<AtomicBool>,
+    shutdown: tokio::sync::mpsc::Sender<ShutdownNotice>,
+) {
+    while let Ok(Some(envelope)) = connection.recv().await {
+        let Some(reply) = control_reply(&envelope, ready.load(Ordering::Acquire)) else {
+            break;
+        };
+        let written = connection.enqueue(reply);
+        if matches!(envelope.payload, Some(Payload::Shutdown(_))) {
+            let _ = shutdown.try_send(ShutdownNotice {
+                connection: connection.clone(),
+                written: written.ok(),
+            });
+            break;
+        }
+        if written.is_err() {
+            break;
+        }
+    }
+}
+
+/// 持续读取一个旧版输入客户端连接，并将输入消息非阻塞地投递到引擎队列。
 ///
-/// 控制请求在本任务内应答，布局更新只更新连接缓存。处于待接纳状态的连接必须先通过
-/// 首个输入上下文的令牌校验才能占用活动名额；等待期间仍受接纳截止时间约束。工作项
-/// 持有请求完成守卫和客户端存活标志，使断连能够被引擎观察到。
+/// 布局更新只更新连接缓存。处于待接纳状态的连接必须先通过首个输入上下文的令牌校验
+/// 才能占用活动名额；等待期间仍受接纳截止时间约束。工作项持有请求完成守卫和客户端
+/// 存活标志，使断连能够被引擎观察到。
 async fn read_connection(
     client_id: u64,
     connection: Arc<ClientConnection>,
     engine: worker::Sender<Work>,
-    ready: Arc<AtomicBool>,
-    shutdown: tokio::sync::mpsc::Sender<ShutdownNotice>,
     mut admission: Option<admission::Admission>,
 ) {
     let life = ClientLife(Arc::new(AtomicBool::new(true)), engine.notifier());
@@ -307,20 +334,6 @@ async fn read_connection(
         if let Some(Payload::LayoutUpdate(update)) = envelope.payload.as_ref() {
             connection.push_layout(update.clone());
             drop(request);
-            continue;
-        }
-        if let Some(reply) = control_reply(&envelope, ready.load(Ordering::Acquire)) {
-            let written = connection.enqueue(reply);
-            if matches!(envelope.payload, Some(Payload::Shutdown(_))) {
-                let _ = shutdown.try_send(ShutdownNotice {
-                    connection: connection.clone(),
-                    written: written.ok(),
-                });
-                break;
-            }
-            if written.is_err() {
-                break;
-            }
             continue;
         }
         if let Some(a) = admission.as_mut().filter(|a| a.pending()) {
@@ -535,9 +548,11 @@ async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<
         default_pipe_name(),
         weasel_common::message::PeerRole::Server,
     );
+    let control_server = RpcServer::server_control(default_server_control_pipe_name());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
 
     let mut readers = tokio::task::JoinSet::new();
+    let mut control_readers = tokio::task::JoinSet::new();
     let mut connections = std::collections::HashMap::<u64, Arc<ClientConnection>>::new();
     let gate = admission::Gate::new(MAX_CONNECTIONS);
     let mut task_clients = std::collections::HashMap::new();
@@ -551,12 +566,23 @@ async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<
             _ = &mut parent_dead, if _parent_watch.is_some() => { tracing::info!("broker exited; shutting down"); break; }
             request = shutdown_rx.recv() => { notice = request; break; }
             _ = &mut engine.finished => { break; }
+            Some(_) = control_readers.join_next(), if !control_readers.is_empty() => {}
             Some(result) = readers.join_next_with_id(), if !readers.is_empty() => {
                 let task = match result { Ok((task, _)) => task, Err(error) => error.id() };
                 if let Some(id) = task_clients.remove(&task) {
                     connections.remove(&id);
                     gate.peers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 }
+            },
+            accepted = control_server.accept() => {
+                let connection = match accepted {
+                    Ok(connection) => Arc::new(connection),
+                    Err(error) => { listener_error = Some(error.to_string()); break; }
+                };
+                if control_readers.len() >= MAX_CONTROL_CONNECTIONS { continue; }
+                let ready = engine.ready.clone();
+                let shutdown = shutdown_tx.clone();
+                control_readers.spawn(read_control_connection(connection, ready, shutdown));
             },
             accepted = server.accept() => {
                 let connection = match accepted {
@@ -570,10 +596,8 @@ async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<
                 connections.insert(client_id, connection.clone());
                 gate.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(client_id, connection.clone());
                 let sender = engine.sender.clone();
-                let ready = engine.ready.clone();
-                let shutdown = shutdown_tx.clone();
                 let task = readers.spawn(async move {
-                    read_connection(client_id, connection, sender, ready, shutdown, Some(admission)).await;
+                    read_connection(client_id, connection, sender, Some(admission)).await;
                     client_id
                 });
                 task_clients.insert(task.id(), client_id);
@@ -582,8 +606,11 @@ async fn serve(paths: RuntimePaths, settings: Option<ConfigSnapshot>) -> Result<
     }
     engine.request_stop();
     drop(server);
+    drop(control_server);
     readers.abort_all();
+    control_readers.abort_all();
     while readers.join_next().await.is_some() {}
+    while control_readers.join_next().await.is_some() {}
     for task in [renderer, input_listener] {
         task.abort();
         let _ = task.await;
@@ -663,7 +690,7 @@ mod control_tests {
             r"\\.\pipe\weasel-server-control-test-{}",
             std::process::id()
         );
-        let server = RpcServer::new(&name);
+        let server = RpcServer::server_control(&name);
         let client = async {
             loop {
                 if let Ok(client) = RpcClient::connect_as(&name, PeerRole::Broker).await {
@@ -678,13 +705,10 @@ mod control_tests {
         .await
         .unwrap();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
-        let reader = tokio::spawn(read_connection(
-            1,
-            Arc::new(ClientConnection::new(connection.unwrap())),
-            engine.sender.clone(),
+        let reader = tokio::spawn(read_control_connection(
+            Arc::new(connection.unwrap()),
             engine.ready.clone(),
             shutdown_tx,
-            None,
         ));
         assert!(
             tokio::time::timeout(

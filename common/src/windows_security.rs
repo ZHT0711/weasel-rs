@@ -6,6 +6,13 @@ use crate::bindings::*;
 use std::io;
 use windows_strings::HSTRING;
 
+/// Named Pipe 客户端匿名安全服务质量标志，防止服务端模拟高权限调用方。
+pub const PIPE_CLIENT_SQOS_FLAGS: u32 = (SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS) as u32;
+
+/// 输入管道向 AppContainer 授予的客户端读写权限（不含创建管道实例和修改安全描述符权限）。
+const INPUT_PIPE_CLIENT_ACCESS: u32 =
+    ((FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_CREATE_PIPE_INSTANCE) as u32;
+
 /// 验证将要嵌入 Windows 内核对象名称的组件名。
 ///
 /// 合法名称由 1 至 64 个 ASCII 字母、数字、连字符或下划线组成。
@@ -163,14 +170,11 @@ impl LocalSecurityDescriptor {
     pub fn for_input_pipe(identity: &RuntimeIdentity) -> io::Result<Self> {
         // 参考 Mozc 的 kSharablePipe 实现
         // - 抑制隐式所有者权限
-        // - 授权 System、管理员、App Packages 和当前用户
+        // - 授权 System、管理员和当前用户完整权限，仅向 App Packages 授予客户端读写权限
         // - 设置低完整性标签
         // - 拒绝网络登录
         // - 不向 Everyone 或 Restricted Code 授权
-        Self::from_sddl(format!(
-            "O:{}D:P(D;;GA;;;NU)(A;;;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AC)(A;;GA;;;{})S:(ML;;NX;;;LW)",
-            identity.user_sid, identity.user_sid
-        ))
+        Self::from_sddl(input_pipe_sddl(&identity.user_sid))
     }
     /// 为仅限当前登录会话访问的本地对象创建安全描述符。
     pub(crate) fn for_logon(identity: &RuntimeIdentity) -> io::Result<Self> {
@@ -210,6 +214,13 @@ impl LocalSecurityDescriptor {
         }
     }
 }
+/// 生成输入管道的安全描述符 SDDL 字符串。
+fn input_pipe_sddl(user_sid: &str) -> String {
+    format!(
+        "O:{user_sid}D:P(D;;GA;;;NU)(A;;;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{INPUT_PIPE_CLIENT_ACCESS:08x};;;AC)(A;;GA;;;{user_sid})S:(ML;;NX;;;LW)"
+    )
+}
+
 impl Drop for LocalSecurityDescriptor {
     fn drop(&mut self) {
         unsafe {
@@ -221,6 +232,56 @@ impl Drop for LocalSecurityDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_pipe_sddl_restricts_appcontainer_to_client_rw() {
+        let user_sid = "S-1-5-21-1-2-3-1001";
+        let sddl = input_pipe_sddl(user_sid);
+        assert!(!sddl.contains("(A;;GA;;;AC)"));
+        assert!(sddl.contains(&format!("(A;;0x{INPUT_PIPE_CLIENT_ACCESS:08x};;;AC)")));
+        assert!(sddl.contains("(A;;GA;;;SY)"));
+        assert!(sddl.contains("(A;;GA;;;BA)"));
+        assert!(sddl.contains(&format!("(A;;GA;;;{user_sid})")));
+        assert!(sddl.contains("S:(ML;;NX;;;LW)"));
+        assert_eq!(
+            INPUT_PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE as u32,
+            0
+        );
+        assert_eq!(INPUT_PIPE_CLIENT_ACCESS & WRITE_DAC as u32, 0);
+        assert_eq!(INPUT_PIPE_CLIENT_ACCESS & WRITE_OWNER as u32, 0);
+    }
+
+    #[test]
+    fn input_pipe_security_descriptor_excludes_pipe_instance_creation_for_ac() {
+        let identity = RuntimeIdentity::current().unwrap();
+        let descriptor = LocalSecurityDescriptor::for_input_pipe(&identity).unwrap();
+        let attributes = descriptor.security_attributes();
+        let mut text = windows_core::PWSTR::null();
+        assert!(
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    PSECURITY_DESCRIPTOR(attributes.lpSecurityDescriptor),
+                    SDDL_REVISION_1 as u32,
+                    SECURITY_INFORMATION(DACL_SECURITY_INFORMATION as u32),
+                    &mut text,
+                    None,
+                )
+            }
+            .as_bool()
+        );
+        let dacl = unsafe {
+            let mut len = 0;
+            while *text.0.add(len) != 0 {
+                len += 1;
+            }
+            let dacl = String::from_utf16_lossy(std::slice::from_raw_parts(text.0, len));
+            LocalFree(HANDLE(text.0.cast()));
+            dacl
+        };
+        assert!(!dacl.contains("(A;;GA;;;AC)"));
+        assert!(!dacl.contains("(A;;FA;;;AC)"));
+        assert!(dacl.contains(&format!("(A;;0x{INPUT_PIPE_CLIENT_ACCESS:x};;;AC)")));
+    }
 
     #[test]
     fn identity_and_security() {

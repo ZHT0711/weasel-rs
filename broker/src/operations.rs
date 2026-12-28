@@ -23,7 +23,7 @@ use weasel_common::{
     logging::ComponentLogger,
     process::SingleInstance,
     rime_task::RimeTask,
-    rpc::{default_pipe_name, default_renderer_pipe_name},
+    rpc::{default_renderer_pipe_name, default_server_control_pipe_name},
 };
 
 /// 是否已有部署、同步或重启操作正在进行或等待 UI 读取结果。
@@ -324,8 +324,12 @@ fn stop_components(
     reason: &str,
     keep_renderer: bool,
 ) -> Result<(), String> {
-    service_supervisor::shutdown_component(&mut services.server, default_pipe_name(), reason)
-        .map_err(|error| format!("无法停止 server：{error}"))?;
+    service_supervisor::shutdown_component(
+        &mut services.server,
+        default_server_control_pipe_name(),
+        reason,
+    )
+    .map_err(|error| format!("无法停止 server：{error}"))?;
     if keep_renderer {
         return Ok(());
     }
@@ -471,7 +475,7 @@ fn start_components(services: &mut OperationServices) -> Result<(), String> {
 
     // 重启拥有两个句柄；部分恢复失败时关闭已经启动的另一方，避免留下半初始化体系。
     for (child, pipe) in [
-        (&mut services.server, default_pipe_name()),
+        (&mut services.server, default_server_control_pipe_name()),
         (&mut services.renderer, default_renderer_pipe_name()),
     ] {
         if let Err(error) = service_supervisor::shutdown_component(child, pipe, "restart rollback")

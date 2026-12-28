@@ -18,7 +18,7 @@ use weasel_common::{
     logging::{ComponentLogger, Level},
     message::{PeerRole, UserDirectory, user_directory::State as DirectoryState},
     process::{RuntimePaths, SingleInstance},
-    rpc::{RpcClient, default_pipe_name, default_renderer_pipe_name},
+    rpc::{RpcClient, default_renderer_pipe_name, default_server_control_pipe_name},
 };
 
 /// broker 是否已经进入不可逆的退出阶段。
@@ -440,7 +440,7 @@ pub(crate) fn shutdown_all() {
         (state.server.take(), state.renderer.take())
     };
     for (name, child, pipe) in [
-        ("server", &mut server, default_pipe_name()),
+        ("server", &mut server, default_server_control_pipe_name()),
         ("renderer", &mut renderer, default_renderer_pipe_name()),
     ] {
         if let Err(error) = shutdown_component(child, pipe, "broker is exiting") {
@@ -455,7 +455,7 @@ pub(crate) fn shutdown_all() {
 pub(crate) fn shutdown_server(services: &mut OperationServices) -> Result<(), String> {
     shutdown_component(
         &mut services.server,
-        default_pipe_name(),
+        default_server_control_pipe_name(),
         "broker is preparing to run a Rime task",
     )
 }
