@@ -86,6 +86,7 @@ cargo test -p <package>
 
 # 全 workspace（耗时较长）
 cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
 
 # 检查生成文件是否同步

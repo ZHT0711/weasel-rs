@@ -158,6 +158,7 @@ impl TextService {
                 .ok_or_else(|| Error::from_hresult(boundary::E_FAIL))?;
             self.remove_context(&idle, owner)?;
         }
+        #[allow(clippy::arc_with_non_send_sync)]
         let state = Arc::new(ContextState {
             identity: context.cast()?,
             context,

@@ -770,10 +770,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         Err(_) => {
             unsafe {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
-                if let Some(window) = ptr.as_ref() {
-                    if let Ok(mut error) = window.error.try_borrow_mut() {
-                        *error = Some("theme_ten native callback panicked".into());
-                    }
+                if let Some(window) = ptr.as_ref()
+                    && let Ok(mut error) = window.error.try_borrow_mut()
+                {
+                    *error = Some("theme_ten native callback panicked".into());
                 }
             }
             LRESULT(0)
@@ -804,10 +804,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let _paint = PaintGuard::begin(hwnd);
                     let can_paint =
                         window.error.borrow().is_none() && !window.recovery.borrow().waiting;
-                    if can_paint {
-                        if let Err(e) = window.paint() {
-                            window.graphics_error(e);
-                        }
+                    if can_paint && let Err(e) = window.paint() {
+                        window.graphics_error(e);
                     }
                     return LRESULT(0);
                 }

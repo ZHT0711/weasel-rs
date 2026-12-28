@@ -74,7 +74,7 @@ pub fn events(
     sender: tokio::sync::mpsc::Sender<(Owner, RendererEvent)>,
 ) -> EventSink {
     let session_id = snapshot.session_id;
-    let token = snapshot.token.clone();
+    let token = snapshot.token;
     let revision = snapshot.revision;
     let enabled: Vec<_> = snapshot.items.iter().map(|item| item.enabled).collect();
     let previous = snapshot.can_page_previous;
@@ -94,7 +94,7 @@ pub fn events(
             owner,
             RendererEvent {
                 session_id,
-                token: token.clone(),
+                token,
                 revision,
                 action: action as i32,
                 item_index,

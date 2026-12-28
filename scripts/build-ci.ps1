@@ -23,9 +23,6 @@ try {
     if ($versions.Count -ne 1) { throw 'Workspace package versions must match.' }
     $version = $versions[0]
 
-    # & cargo test --workspace --locked --no-fail-fast
-    # if ($LASTEXITCODE -ne 0) { Write-Warning 'Workspace tests failed.' }
-
     foreach ($script in @('download_librime.ps1', 'download_vcredist.ps1', 'download_winsparkle.ps1')) {
         & pwsh -NoProfile -File (Join-Path $PSScriptRoot $script)
         if ($LASTEXITCODE -ne 0) { throw "$script failed (exit code $LASTEXITCODE)." }

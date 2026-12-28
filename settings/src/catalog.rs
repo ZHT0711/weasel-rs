@@ -157,10 +157,9 @@ pub fn load(paths: &RuntimePaths, document: &Document) -> Result<Catalog, String
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.file_type().is_ok_and(|t| t.is_file())
                 && entry.path().extension().is_some_and(|e| e == "wasm")
+                && let Some(id) = entry.path().file_stem().and_then(|s| s.to_str())
             {
-                if let Some(id) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                    ids.insert(id.into());
-                }
+                ids.insert(id.into());
             }
         }
     }

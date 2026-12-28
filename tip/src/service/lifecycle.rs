@@ -100,6 +100,7 @@ impl TextService_Impl {
             let manager = self.thread_manager()?;
             if let Some(manager) = manager {
                 match language_bar::LanguageBar::attach(&manager) {
+                    #[allow(clippy::arc_with_non_send_sync)]
                     Ok(bar) => self.registered(generation)?.language_bar = Some(Arc::new(bar)),
                     Err(error) => {
                         crate::rpc_diagnostics::report("language-bar-register", None, error);

@@ -256,7 +256,7 @@ pub(crate) fn render_snapshot(
                 cursor_utf16: response.composition_cursor,
             }
         }),
-        anchor: Some(anchor.clone()),
+        anchor: Some(*anchor),
         items: response
             .candidates
             .iter()
@@ -272,7 +272,7 @@ pub(crate) fn render_snapshot(
         total_item_count: None,
         can_page_previous: response.can_page_previous,
         can_page_next: response.can_page_next,
-        token: response.token.clone(),
+        token: response.token,
         mode_indicator: None,
     }
 }

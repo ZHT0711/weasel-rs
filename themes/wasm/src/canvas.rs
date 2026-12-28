@@ -316,7 +316,9 @@ impl Canvas {
                         else {
                             return Err(Error::from_hresult(E_INVALIDARG));
                         };
-                        if !self.images.contains_key(&resource.id) {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            self.images.entry(resource.id)
+                        {
                             let bitmap = target.CreateBitmap(
                                 D2D_SIZE_U {
                                     width: *width,
@@ -333,8 +335,7 @@ impl Canvas {
                                     dpiY: 96.0,
                                 },
                             )?;
-                            self.images
-                                .insert(resource.id, (std::sync::Arc::downgrade(resource), bitmap));
+                            e.insert((std::sync::Arc::downgrade(resource), bitmap));
                         }
                         let bitmap = &self.images[&resource.id].1;
                         target.DrawBitmap(

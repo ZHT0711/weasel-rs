@@ -141,10 +141,10 @@ impl Drop for SettingsService {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if self.done.recv_timeout(Duration::from_secs(2)).is_ok() {
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
+        if self.done.recv_timeout(Duration::from_secs(2)).is_ok()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
         }
     }
 }

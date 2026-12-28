@@ -453,12 +453,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if added {
                     let model = ui.get_apps();
                     for i in 0..model.row_count() {
-                        if let Some(mut row) = model.row_data(i) {
-                            if row.name.as_str() == name.trim() {
-                                row.expanded = true;
-                                model.set_row_data(i, row);
-                                break;
-                            }
+                        if let Some(mut row) = model.row_data(i)
+                            && row.name.as_str() == name.trim()
+                        {
+                            row.expanded = true;
+                            model.set_row_data(i, row);
+                            break;
                         }
                     }
                 }

@@ -291,6 +291,7 @@ impl CandidateTheme {
     ///
     /// 当宿主 `WindowBackdrop` 可用时，XAML 根面板保持全透明以透出下层亚克力材质；
     /// 否则直接由 XAML 根面板绘制不透明回退背景色。
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
         root: &Border,

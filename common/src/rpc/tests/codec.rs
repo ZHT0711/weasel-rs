@@ -11,7 +11,7 @@ fn visibility_round_trip() {
     };
     let envelope = m::Envelope {
         request_id: protocol::EVENT_REQUEST_ID,
-        payload: Some(P::RendererEvent(report.clone())),
+        payload: Some(P::RendererEvent(report)),
     };
     assert_eq!(unpack(pack(&envelope).unwrap()).unwrap(), envelope);
     assert!(

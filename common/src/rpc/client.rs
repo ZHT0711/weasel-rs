@@ -66,8 +66,7 @@ impl RpcClient {
             loop {
                 match Self::connect_as(pipe_name.as_ref(), role).await {
                     Err(RpcError::Io(error))
-                        if error.raw_os_error()
-                            == Some(crate::bindings::ERROR_PIPE_BUSY as i32) =>
+                        if error.raw_os_error() == Some(crate::bindings::ERROR_PIPE_BUSY) =>
                     {
                         tokio::time::sleep(runtime::CONNECT_RETRY_DELAY).await;
                     }

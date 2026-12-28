@@ -444,6 +444,7 @@ fn set_panel(
 }
 
 /// 校验背景材质开关、模糊半径和总和为 1 的混合权重后更新宿主状态。
+#[allow(clippy::too_many_arguments)]
 fn set_backdrop(
     mut caller: Caller<'_, HostState>,
     enabled: i32,
@@ -1722,6 +1723,18 @@ impl WasmRuntime {
         self.store.data().measure_calls
     }
 }
+impl Drop for WasmRuntime {
+    /// 若主题已进入初始化生命周期，尽力调用一次有界的销毁导出。
+    fn drop(&mut self) {
+        // 清理也受fuel/host配额约束；trap不能阻止host回收实例资源。
+        if self.initialized
+            && let Some(destroy) = self.destroy_fn.take()
+            && self.set_fuel(EVENT_FUEL).is_ok()
+        {
+            let _ = destroy.call(&mut self.store, ());
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1977,8 +1990,10 @@ mod tests {
                 (func (export "theme_event") (param i32 i32 f32 f32 f64) (result i32) i32.const 0))"#)).unwrap()
         };
         let metadata = r#"{"formatVersion":1,"defaults":{"nested":{"a":1,"b":2}},"richschema":{"formatVersion":1,"schema":{"type":"object"}}}"#;
-        let mut state = HostState::default();
-        state.options = serde_json::json!({"nested":{"a":3}});
+        let state = HostState {
+            options: serde_json::json!({"nested":{"a":3}}),
+            ..Default::default()
+        };
         let mut rt = WasmRuntime::with_state(&make(&[metadata], "i32.const 1", ""), state).unwrap();
         assert_eq!(
             rt.store.data().options,
@@ -2084,8 +2099,10 @@ mod tests {
           (func (export "refresh") (param i32)))"#,
         )
         .unwrap();
-        let mut state = HostState::default();
-        state.options = serde_json::json!({"label":"你好😀"});
+        let state = HostState {
+            options: serde_json::json!({"label":"你好😀"}),
+            ..Default::default()
+        };
         let mut rt = WasmRuntime::with_state(&bytes, state).unwrap();
         rt.render(&CandidateView {
             content_id: u64::MAX,
@@ -2106,8 +2123,10 @@ mod tests {
                 .join("theme-weaselui/build/weaselui.wasm"),
         )
         .unwrap();
-        let mut state = HostState::default();
-        state.options = serde_json::json!({"color":{"hilited_candidate_back":"#123456"}});
+        let mut state = HostState {
+            options: serde_json::json!({"color":{"hilited_candidate_back":"#123456"}}),
+            ..Default::default()
+        };
         state.resources.asset_root =
             Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("theme-weaselui/assets"));
         let mut rt = WasmRuntime::with_state(&bytes, state).unwrap();
@@ -2230,8 +2249,10 @@ mod tests {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk-as/build/sdk-test.wasm");
         let bytes = std::fs::read(path).expect("build SDK first");
-        let mut state = HostState::default();
-        state.options = serde_json::json!({"fontSize": 20});
+        let state = HostState {
+            options: serde_json::json!({"fontSize": 20}),
+            ..Default::default()
+        };
         let mut rt = WasmRuntime::with_state(&bytes, state).unwrap();
         rt.init(0, true).unwrap();
         let view = CandidateView {
@@ -2398,8 +2419,10 @@ mod tests {
         rt.render(&view).unwrap();
         assert_eq!(rt.layers().layers.len(), 3);
         // 关闭主题自身动画：仍绘制装饰，但没有时间驱动任务。
-        let mut state = HostState::default();
-        state.options = serde_json::json!({"animations": false, "fontSize": 24});
+        let state = HostState {
+            options: serde_json::json!({"animations": false, "fontSize": 24}),
+            ..Default::default()
+        };
         let mut quiet = WasmRuntime::with_state(&bytes, state).unwrap();
         quiet.configure(true).unwrap();
         quiet.init(0, true).unwrap();
@@ -2475,18 +2498,5 @@ mod tests {
         );
         quiet.render(&view).unwrap();
         assert_eq!(quiet.measure_calls(), 0);
-    }
-}
-impl Drop for WasmRuntime {
-    /// 若主题已进入初始化生命周期，尽力调用一次有界的销毁导出。
-    fn drop(&mut self) {
-        // 清理也受fuel/host配额约束；trap不能阻止host回收实例资源。
-        if self.initialized {
-            if let Some(destroy) = self.destroy_fn.take() {
-                if self.set_fuel(EVENT_FUEL).is_ok() {
-                    let _ = destroy.call(&mut self.store, ());
-                }
-            }
-        }
     }
 }

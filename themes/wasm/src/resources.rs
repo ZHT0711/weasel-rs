@@ -130,15 +130,14 @@ impl Resources {
         self.next = self.next.checked_add(1).ok_or(RESOURCE_LIMIT)?;
         self.budget.0.set(self.budget.0.get() + bytes);
         self.budget.1.set(self.budget.1.get() + 1);
-        self.table.insert(
-            self.next,
-            Arc::new(Resource {
-                id: self.next,
-                kind,
-                bytes,
-                budget: self.budget.clone(),
-            }),
-        );
+        #[allow(clippy::arc_with_non_send_sync)]
+        let resource = Arc::new(Resource {
+            id: self.next,
+            kind,
+            bytes,
+            budget: self.budget.clone(),
+        });
+        self.table.insert(self.next, resource);
         Ok(self.next)
     }
     /// 按句柄取得强引用；句柄已释放或不存在时返回 `INVALID_HANDLE`。

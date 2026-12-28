@@ -253,80 +253,6 @@ fn layout_matches_pending(
     })
 }
 
-#[cfg(test)]
-mod preedit_tests {
-    use super::*;
-
-    #[test]
-    fn new_composition_waits_for_its_own_layout() {
-        let old = KeyEventResponse::default();
-        let next = KeyEventResponse {
-            composing: true,
-            state_updated: true,
-            external_preedit: true,
-            composition: "nihao".into(),
-            ..Default::default()
-        };
-        let mut anchor = RenderRect {
-            left: 10,
-            right: 11,
-            top: 20,
-            bottom: 40,
-            valid: true,
-        };
-        assert!(reset_anchor_for_new_composition(&old, &next, &mut anchor));
-        assert!(!anchor.valid);
-        assert!(!render_snapshot(1, 1, &next, &anchor).visible);
-        anchor.valid = true;
-        assert!(!reset_anchor_for_new_composition(&next, &next, &mut anchor));
-        assert!(anchor.valid);
-        assert!(render_snapshot(1, 1, &next, &anchor).visible);
-    }
-
-    #[test]
-    fn layout_revision_rejects_old_probes_but_accepts_legacy_tip() {
-        assert!(!layout_matches_pending(Some(0), Some(5), Some(3)));
-        assert!(!layout_matches_pending(Some(4), Some(5), Some(3)));
-        assert!(!layout_matches_pending(Some(2), None, Some(3)));
-        assert!(layout_matches_pending(Some(5), Some(5), Some(3)));
-        assert!(layout_matches_pending(None, Some(5), Some(3)));
-    }
-
-    #[test]
-    fn external_preedit_keeps_host_composition_and_commit_but_routes_text_to_renderer() {
-        let response = KeyEventResponse {
-            external_preedit: true,
-            composing: true,
-            state_updated: true,
-            composition: "nihao".into(),
-            composition_cursor: 2,
-            commit_text: "前文".into(),
-            ..Default::default()
-        };
-        let anchor = RenderRect {
-            left: 10,
-            right: 10,
-            top: 20,
-            bottom: 40,
-            valid: true,
-        };
-        let snapshot = render_snapshot(1, 2, &response, &anchor);
-        assert!(snapshot.visible); // Input field remains visible without candidates.
-        assert_eq!(snapshot.preedit.unwrap().text, "nihao");
-        let host = host_response(response.clone());
-        assert!(host.composition.is_empty());
-        assert_eq!(host.composition_cursor, 0);
-        assert!(host.composing && host.state_updated);
-        assert_eq!(host.commit_text, "前文");
-        let inline = KeyEventResponse {
-            external_preedit: false,
-            ..response
-        };
-        assert_eq!(host_response(inline.clone()), inline);
-        assert!(render_snapshot(1, 3, &inline, &anchor).preedit.is_none());
-    }
-}
-
 /// 将按键响应写回客户端，并附带服务端安全输入策略。
 ///
 /// 队列已关闭等发送错误只记调试日志，不回滚已经完成的引擎状态变更。
@@ -605,7 +531,7 @@ impl Engine {
                         session,
                         revision: 0,
                         route: session_route::SessionRoute {
-                            token: open.token.clone(),
+                            token: open.token,
                             focused: false,
                         },
                         anchor: Default::default(),
@@ -618,9 +544,7 @@ impl Engine {
             }
             let _ = connection.enqueue(Envelope {
                 request_id: envelope.request_id,
-                payload: Some(Payload::InputOpened(InputOpened {
-                    token: open.token.clone(),
-                })),
+                payload: Some(Payload::InputOpened(InputOpened { token: open.token })),
             });
             return;
         }
@@ -696,7 +620,7 @@ impl Engine {
                         if response.state_updated {
                             client.revision = client.revision.wrapping_add(1);
                         }
-                        response.token = client.route.token.clone();
+                        response.token = client.route.token;
                         response.revision = client.revision;
                         if anchor_reset {
                             client.waiting_for_layout = Some(response.revision);
@@ -710,7 +634,7 @@ impl Engine {
                         if response.ascii_mode.is_some() {
                             client.last_response.ascii_mode = response.ascii_mode;
                         }
-                        client.last_response.token = client.route.token.clone();
+                        client.last_response.token = client.route.token;
                         if response.composing {
                             client.pending_mode_indicator = None;
                         } else if previous_ascii
@@ -736,7 +660,7 @@ impl Engine {
                                 .then(|| RenderSnapshot {
                                     session_id: client_id,
                                     revision: client.revision,
-                                    token: client.route.token.clone(),
+                                    token: client.route.token,
                                     active: true,
                                     ascii_mode: client.last_response.ascii_mode,
                                     ..Default::default()
@@ -850,7 +774,7 @@ impl Engine {
                             && self.shared.renderer.supports_preedit()
                             && !client.inline_preedit;
                         client.revision = client.revision.wrapping_add(1);
-                        response.token = client.route.token.clone();
+                        response.token = client.route.token;
                         response.revision = client.revision;
                         if matches!(
                             action,
@@ -880,7 +804,7 @@ impl Engine {
                             client.last_response.ascii_mode = response.ascii_mode;
                         }
                         // Focus acknowledgements must not replay the previous commit.
-                        client.last_response.token = client.route.token.clone();
+                        client.last_response.token = client.route.token;
                         let indicator = match action {
                             ContextAction::Focus => response
                                 .ascii_mode
@@ -911,7 +835,7 @@ impl Engine {
                             Some(RenderSnapshot {
                                 session_id: client_id,
                                 revision: client.revision,
-                                token: client.route.token.clone(),
+                                token: client.route.token,
                                 ..Default::default()
                             })
                         } else {
@@ -955,7 +879,7 @@ impl Engine {
         response.external_preedit =
             response.composing && self.shared.renderer.supports_preedit() && !client.inline_preedit;
         client.revision = client.revision.wrapping_add(1);
-        response.token = client.route.token.clone();
+        response.token = client.route.token;
         response.revision = client.revision;
         if !response.composing {
             client.waiting_for_layout = None;
@@ -1113,7 +1037,7 @@ impl Engine {
                 .map(|client| RenderSnapshot {
                     session_id: client_id,
                     revision: client.revision.wrapping_add(1),
-                    token: client.route.token.clone(),
+                    token: client.route.token,
                     ..Default::default()
                 })
         });
@@ -1132,13 +1056,87 @@ impl Engine {
         for (connection, focused, composing) in connections.values() {
             connection.set_input_state(*focused, *composing);
         }
-        if let Some(client_id) = self.active_client {
-            if !self.clients.contains_key(&client_id) {
-                self.active_client = None;
-                if let Some(hide) = hide {
-                    self.shared.renderer.publish(hide);
-                }
+        if let Some(client_id) = self.active_client
+            && !self.clients.contains_key(&client_id)
+        {
+            self.active_client = None;
+            if let Some(hide) = hide {
+                self.shared.renderer.publish(hide);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod preedit_tests {
+    use super::*;
+
+    #[test]
+    fn new_composition_waits_for_its_own_layout() {
+        let old = KeyEventResponse::default();
+        let next = KeyEventResponse {
+            composing: true,
+            state_updated: true,
+            external_preedit: true,
+            composition: "nihao".into(),
+            ..Default::default()
+        };
+        let mut anchor = RenderRect {
+            left: 10,
+            right: 11,
+            top: 20,
+            bottom: 40,
+            valid: true,
+        };
+        assert!(reset_anchor_for_new_composition(&old, &next, &mut anchor));
+        assert!(!anchor.valid);
+        assert!(!render_snapshot(1, 1, &next, &anchor).visible);
+        anchor.valid = true;
+        assert!(!reset_anchor_for_new_composition(&next, &next, &mut anchor));
+        assert!(anchor.valid);
+        assert!(render_snapshot(1, 1, &next, &anchor).visible);
+    }
+
+    #[test]
+    fn layout_revision_rejects_old_probes_but_accepts_legacy_tip() {
+        assert!(!layout_matches_pending(Some(0), Some(5), Some(3)));
+        assert!(!layout_matches_pending(Some(4), Some(5), Some(3)));
+        assert!(!layout_matches_pending(Some(2), None, Some(3)));
+        assert!(layout_matches_pending(Some(5), Some(5), Some(3)));
+        assert!(layout_matches_pending(None, Some(5), Some(3)));
+    }
+
+    #[test]
+    fn external_preedit_keeps_host_composition_and_commit_but_routes_text_to_renderer() {
+        let response = KeyEventResponse {
+            external_preedit: true,
+            composing: true,
+            state_updated: true,
+            composition: "nihao".into(),
+            composition_cursor: 2,
+            commit_text: "前文".into(),
+            ..Default::default()
+        };
+        let anchor = RenderRect {
+            left: 10,
+            right: 10,
+            top: 20,
+            bottom: 40,
+            valid: true,
+        };
+        let snapshot = render_snapshot(1, 2, &response, &anchor);
+        assert!(snapshot.visible); // Input field remains visible without candidates.
+        assert_eq!(snapshot.preedit.unwrap().text, "nihao");
+        let host = host_response(response.clone());
+        assert!(host.composition.is_empty());
+        assert_eq!(host.composition_cursor, 0);
+        assert!(host.composing && host.state_updated);
+        assert_eq!(host.commit_text, "前文");
+        let inline = KeyEventResponse {
+            external_preedit: false,
+            ..response
+        };
+        assert_eq!(host_response(inline.clone()), inline);
+        assert!(render_snapshot(1, 3, &inline, &anchor).preedit.is_none());
     }
 }

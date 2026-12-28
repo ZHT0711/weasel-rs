@@ -1550,10 +1550,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         Err(_) => {
             unsafe {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
-                if let Some(window) = ptr.as_ref() {
-                    if let Ok(mut error) = window.error.try_borrow_mut() {
-                        *error = Some("theme_wasm native callback panicked".into());
-                    }
+                if let Some(window) = ptr.as_ref()
+                    && let Ok(mut error) = window.error.try_borrow_mut()
+                {
+                    *error = Some("theme_wasm native callback panicked".into());
                 }
             }
             LRESULT(0)
@@ -1598,10 +1598,10 @@ unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             match msg as i32 {
                 WM_PAINT => {
                     let _paint = PaintGuard::begin(hwnd);
-                    if !surface.recovery.borrow().waiting {
-                        if let Err(error) = surface.paint() {
-                            surface.graphics_error(error);
-                        }
+                    if !surface.recovery.borrow().waiting
+                        && let Err(error) = surface.paint()
+                    {
+                        surface.graphics_error(error);
                     }
                     return LRESULT(0);
                 }
@@ -1776,10 +1776,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let _paint = PaintGuard::begin(hwnd);
                     let can_paint =
                         window.error.borrow().is_none() && !window.recovery.borrow().waiting;
-                    if can_paint {
-                        if let Err(e) = window.paint() {
-                            window.graphics_error(e);
-                        }
+                    if can_paint && let Err(e) = window.paint() {
+                        window.graphics_error(e);
                     }
                     return LRESULT(0);
                 }
@@ -1835,13 +1833,13 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     window.invalidate();
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == RETRY_TIMER as usize => {
+                WM_TIMER if wp.0 == RETRY_TIMER => {
                     let _ = KillTimer(Some(hwnd), RETRY_TIMER);
                     window.recovery.borrow_mut().waiting = false;
                     window.invalidate();
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == FRAME_TIMER as usize => {
+                WM_TIMER if wp.0 == FRAME_TIMER => {
                     let deadline = window.wake_deadline.get();
                     window.cancel_wakeup();
                     // KillTimer不能撤回已投递消息；忽略取消后残留消息，过早的旧消息重新排队。

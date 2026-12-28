@@ -171,6 +171,7 @@ pub fn describe(factory: &dyn ThemeFactory) -> Buffer {
 ///
 /// 输入无效、工厂创建失败或发生 Rust panic 时，错误写入回复；缓冲区编码失败或
 /// 超限时返回空缓冲区。创建产生的通知即使后端创建失败仍会放入回复。
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn create(
     factory: &dyn ThemeFactory,
     data: *const u8,
@@ -230,6 +231,7 @@ pub unsafe fn create(
 /// 无效输入和后端错误通过回复的 `error` 字段报告。操作 panic 会将实例标记为
 /// 故障；此后调用返回故障错误，直到调用方销毁实例。事件在回复中带有产生它们的
 /// 内容标识。返回缓冲区须由本 DLL 的 [`release`] 释放；编码失败或超限时返回空缓冲区。
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn invoke(handle: *mut c_void, data: *const u8, len: usize) -> Buffer {
     if handle.is_null() {
         return encode(&Reply {
@@ -249,10 +251,10 @@ pub unsafe fn invoke(handle: *mut c_void, data: *const u8, len: usize) -> Buffer
                 let queue = instance.events.clone();
                 let content_id = view.content_id;
                 let events = EventSink::new(move |action| {
-                    if let Ok(mut queue) = queue.lock() {
-                        if queue.len() < 32 {
-                            queue.push_back((content_id, action));
-                        }
+                    if let Ok(mut queue) = queue.lock()
+                        && queue.len() < 32
+                    {
+                        queue.push_back((content_id, action));
                     }
                 });
                 instance.backend.render(&view, &events)
@@ -297,6 +299,7 @@ pub unsafe fn invoke(handle: *mut c_void, data: *const u8, len: usize) -> Buffer
 /// 必须在创建实例的 UI 线程调用，且应早于渲染器 apartment 关闭。空句柄是无操作；
 /// 非空句柄必须是本 DLL 创建且尚未销毁的实例，并且不得再用于其他入口。函数会
 /// 捕获析构期间的 Rust panic。此函数不返回错误，也不释放其他桥接缓冲区。
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn destroy(handle: *mut c_void) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -311,6 +314,7 @@ pub unsafe extern "C" fn destroy(handle: *mut c_void) {
 ///
 /// 非空 `buffer.data` 必须来自同一 DLL 的桥接入口，`buffer.len` 必须与返回时一致，
 /// 且该缓冲区尚未释放。不得传入伪造、改写或重复释放的缓冲区。空指针无需释放。
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn release(buffer: Buffer) {
     if !buffer.data.is_null() {
         unsafe {

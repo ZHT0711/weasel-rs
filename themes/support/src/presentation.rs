@@ -179,8 +179,10 @@ mod tests {
     }
     #[test]
     fn visibility_requires_items_and_an_anchor() {
-        let mut snapshot = CandidateView::default();
-        snapshot.visible = true;
+        let mut snapshot = CandidateView {
+            visible: true,
+            ..Default::default()
+        };
         snapshot.items.push(Default::default());
         assert!(!is_visible(&snapshot));
         snapshot.anchor = Some(RenderRect {
