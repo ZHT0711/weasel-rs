@@ -87,6 +87,7 @@ impl RpcClient {
         let pipe = ClientOptions::new()
             .read(true)
             .write(true)
+            .security_qos_flags(crate::windows_security::PIPE_CLIENT_SQOS_FLAGS)
             .open(pipe_name.as_ref())?;
         use std::os::windows::io::AsRawHandle;
         let mut server_pid = 0;

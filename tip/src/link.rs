@@ -345,7 +345,10 @@ impl Worker {
     }
 
     async fn connect_once(&mut self) -> Result<Ended, Stopped> {
-        let pipe = match ClientOptions::new().open(&self.pipe_name) {
+        let pipe = match ClientOptions::new()
+            .security_qos_flags(weasel_common::windows_security::PIPE_CLIENT_SQOS_FLAGS)
+            .open(&self.pipe_name)
+        {
             Ok(pipe) => pipe,
             Err(error) => {
                 report("pipe-connect", Some(&self.pipe_name), error);

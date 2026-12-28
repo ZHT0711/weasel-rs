@@ -83,14 +83,22 @@ async fn handshake_as(client: &mut NamedPipeClient, peer: PeerRole, local: PeerR
 #[tokio::test]
 async fn strict_listeners_reject_wrong_hello_roles() {
     timeout(DEADLINE, async {
-        for (index, local, peer) in [
-            (0, PeerRole::Renderer, PeerRole::Tip),
-            (1, PeerRole::Renderer, PeerRole::Unspecified),
-            (2, PeerRole::Server, PeerRole::Renderer),
-            (3, PeerRole::Server, PeerRole::Server),
-            (4, PeerRole::Server, PeerRole::Unspecified),
+        for (index, local, peer, control) in [
+            (0, PeerRole::Renderer, PeerRole::Tip, false),
+            (1, PeerRole::Renderer, PeerRole::Unspecified, false),
+            (2, PeerRole::Server, PeerRole::Renderer, false),
+            (3, PeerRole::Server, PeerRole::Server, false),
+            (4, PeerRole::Server, PeerRole::Unspecified, false),
+            (5, PeerRole::Server, PeerRole::Broker, false),
+            (6, PeerRole::Server, PeerRole::Tip, true),
+            (7, PeerRole::Server, PeerRole::Unspecified, true),
         ] {
-            let server = RpcServer::with_role(name(&format!("role-hello-{index}")), local);
+            let pipe = name(&format!("role-hello-{index}"));
+            let server = if control {
+                RpcServer::server_control(pipe)
+            } else {
+                RpcServer::with_role(pipe, local)
+            };
             assert!(timeout(CANCEL, server.accept()).await.is_err());
             let mut client = ClientOptions::new().open(server.pipe_name()).unwrap();
             let connection = server.accept().await.unwrap();
@@ -155,15 +163,25 @@ async fn role_operation_allowlists_and_response_rejection() {
                 result: Some(m::response::Result::Pong(m::Pong::default())),
             }),
         ]);
-        for (role_index, local, peer, allowed) in [
-            (0, PeerRole::Server, PeerRole::Broker, vec![0, 1]),
-            (1, PeerRole::Server, PeerRole::Tip, vec![0, 2, 3, 4, 5, 6]),
-            (2, PeerRole::Renderer, PeerRole::Server, vec![0, 7]),
-            (3, PeerRole::Renderer, PeerRole::Broker, vec![0, 1]),
+        for (role_index, local, peer, control, allowed) in [
+            (0, PeerRole::Server, PeerRole::Broker, true, vec![0, 1]),
+            (
+                1,
+                PeerRole::Server,
+                PeerRole::Tip,
+                false,
+                vec![0, 2, 3, 4, 5, 6],
+            ),
+            (2, PeerRole::Renderer, PeerRole::Server, false, vec![0, 7]),
+            (3, PeerRole::Renderer, PeerRole::Broker, false, vec![0, 1]),
         ] {
             for (index, body) in bodies.iter().enumerate() {
-                let server =
-                    RpcServer::with_role(name(&format!("role-op-{role_index}-{index}")), local);
+                let pipe = name(&format!("role-op-{role_index}-{index}"));
+                let server = if control {
+                    RpcServer::server_control(pipe)
+                } else {
+                    RpcServer::with_role(pipe, local)
+                };
                 assert!(timeout(CANCEL, server.accept()).await.is_err());
                 let mut client = ClientOptions::new().open(server.pipe_name()).unwrap();
                 let connection = server.accept().await.unwrap();
@@ -244,6 +262,10 @@ fn defaults_use_process_user_and_logon_identity() {
         identity.pipe_name("server").unwrap()
     );
     assert_eq!(
+        rpc::default_server_control_pipe_name(),
+        identity.pipe_name("server-control").unwrap()
+    );
+    assert_eq!(
         rpc::default_renderer_pipe_name(),
         identity.pipe_name("renderer").unwrap()
     );
@@ -252,10 +274,18 @@ fn defaults_use_process_user_and_logon_identity() {
         rpc::default_pipe_name()
     );
     assert_eq!(
+        rpc::try_default_server_control_pipe_name().unwrap(),
+        rpc::default_server_control_pipe_name()
+    );
+    assert_eq!(
         rpc::try_default_renderer_pipe_name().unwrap(),
         rpc::default_renderer_pipe_name()
     );
     assert_ne!(rpc::default_pipe_name(), rpc::default_renderer_pipe_name());
+    assert_ne!(
+        rpc::default_pipe_name(),
+        rpc::default_server_control_pipe_name()
+    );
 }
 
 #[tokio::test]
@@ -327,6 +357,26 @@ async fn renderer_pipe_keeps_its_logon_private_acl() {
         let mut client = ClientOptions::new().open(server.pipe_name()).unwrap();
         let _connection = server.accept().await.unwrap();
         handshake_as(&mut client, PeerRole::Server, PeerRole::Renderer).await;
+        assert_eq!(
+            pipe_security(&client, DACL_SECURITY_INFORMATION as u32),
+            format!(
+                "D:P(D;;FA;;;NU)(A;;FA;;;{})",
+                RuntimeIdentity::current().unwrap().logon_sid()
+            )
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn server_control_pipe_keeps_its_logon_private_acl() {
+    timeout(DEADLINE, async {
+        let server = RpcServer::server_control(name("server-control-acl"));
+        assert!(timeout(CANCEL, server.accept()).await.is_err());
+        let mut client = ClientOptions::new().open(server.pipe_name()).unwrap();
+        let _connection = server.accept().await.unwrap();
+        handshake_as(&mut client, PeerRole::Broker, PeerRole::Server).await;
         assert_eq!(
             pipe_security(&client, DACL_SECURITY_INFORMATION as u32),
             format!(

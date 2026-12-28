@@ -8,7 +8,10 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-use crate::message::{Envelope, PeerRole};
+use crate::{
+    message::{Envelope, PeerRole},
+    pipe::PipeAccess,
+};
 
 use super::{
     super::{RpcError, codec, limits::runtime, read_frame, write_frame},
@@ -34,6 +37,7 @@ pub(super) fn spawn(
     pipe: NamedPipeServer,
     instance_id: u64,
     role: PeerRole,
+    access: PipeAccess,
     allow_unspecified_peer: bool,
 ) -> ConnectionParts {
     let client_executable = crate::pipe::client_executable(&pipe);
@@ -47,6 +51,7 @@ pub(super) fn spawn(
     let reader_task = tokio::spawn(run_reader(
         reader,
         role,
+        access,
         allow_unspecified_peer,
         incoming_tx,
         reader_closed,
@@ -77,6 +82,7 @@ pub(super) fn spawn(
 async fn run_reader(
     mut reader: ReadHalf<NamedPipeServer>,
     local_role: PeerRole,
+    access: PipeAccess,
     allow_unspecified_peer: bool,
     incoming: mpsc::Sender<Result<Envelope, RpcError>>,
     mut closed: watch::Receiver<bool>,
@@ -89,7 +95,7 @@ async fn run_reader(
             let peer_role = match codec::read_hello(&mut reader)
                 .await
                 .and_then(|hello| {
-                    validate_peer_role(local_role, hello.role, allow_unspecified_peer)
+                    validate_peer_role(local_role, access, hello.role, allow_unspecified_peer)
                 })
             {
                 Ok(peer_role) => peer_role,
@@ -102,7 +108,9 @@ async fn run_reader(
                 let result = match read_frame(&mut reader).await {
                     Ok(Some(bytes)) => codec::decode(&bytes)
                         .and_then(codec::unpack)
-                        .and_then(|message| validate_business(local_role, peer_role, message)),
+                        .and_then(|message| {
+                            validate_business(local_role, access, peer_role, message)
+                        }),
                     Ok(None) => break,
                     Err(error) => Err(error),
                 };

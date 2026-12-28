@@ -81,6 +81,19 @@ impl RpcServer {
         } else {
             PipeAccess::Logon
         };
+        Self::with_role_and_access(pipe_name, role, access)
+    }
+
+    /// 创建仅限当前登录会话访问的服务端控制面监听器，只接受 Broker 连接。
+    pub fn server_control(pipe_name: impl Into<String>) -> Self {
+        Self::with_role_and_access(pipe_name, PeerRole::Server, PipeAccess::Logon)
+    }
+
+    fn with_role_and_access(
+        pipe_name: impl Into<String>,
+        role: PeerRole,
+        access: PipeAccess,
+    ) -> Self {
         Self {
             role,
             allow_unspecified_peer: false,
@@ -112,6 +125,7 @@ impl RpcServer {
             pipe,
             self.instance_id,
             self.role,
+            self.listener.access(),
             self.allow_unspecified_peer,
         ))
     }
@@ -130,9 +144,10 @@ impl RpcConnection {
         pipe: NamedPipeServer,
         instance_id: u64,
         role: PeerRole,
+        access: PipeAccess,
         allow_unspecified_peer: bool,
     ) -> Self {
-        let connection = connection::spawn(pipe, instance_id, role, allow_unspecified_peer);
+        let connection = connection::spawn(pipe, instance_id, role, access, allow_unspecified_peer);
         Self {
             client_executable: connection.client_executable,
             activity: connection.activity,

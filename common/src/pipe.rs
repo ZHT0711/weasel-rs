@@ -8,18 +8,13 @@ use tokio::{
 };
 
 use crate::{
-    bindings::{
-        CloseHandle, GetNamedPipeClientProcessId, HANDLE, OpenProcess,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    },
+    bindings::{GetNamedPipeClientProcessId, HANDLE},
+    service_owner,
     windows_security::{LocalSecurityDescriptor, RuntimeIdentity, SecurityAttributes},
 };
 
-/// Windows 扩展长度路径支持的最大 UTF-16 code unit 数量。
-const PROCESS_PATH_BUFFER_LEN: usize = 32_768;
-
 /// Named Pipe 的访问控制策略。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipeAccess {
     /// 允许受限宿主（如低完整性或 App Package 进程）中的 TIP 连接。
     Input,
@@ -47,6 +42,10 @@ impl PipeListener {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn access(&self) -> PipeAccess {
+        self.access
     }
 
     /// 预先创建首个管道实例以占用管道名称，但不等待客户端连接；重复调用时为幂等操作。
@@ -95,28 +94,11 @@ impl PipeListener {
 
 /// 查询并返回已连接客户端进程的可执行文件名。
 pub fn client_executable(pipe: &NamedPipeServer) -> Option<String> {
-    unsafe {
-        let mut pid = 0;
-        if !GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).as_bool() {
-            return None;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION as u32, false, pid);
-        if process.0.is_null() {
-            return None;
-        }
-        let mut path = [0u16; PROCESS_PATH_BUFFER_LEN];
-        let mut len = path.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            process,
-            0,
-            windows_strings::PWSTR(path.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(process);
-        if !result.as_bool() {
-            return None;
-        }
-        let path = String::from_utf16(path.get(..len as usize)?).ok()?;
-        Some(path.rsplit(['\\', '/']).next()?.to_owned())
+    let mut pid = 0;
+    if !unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.as_bool() {
+        return None;
     }
+    let process = service_owner::open_process(pid).ok()?;
+    let path = service_owner::process_path(&process).ok()?;
+    path.file_name()?.to_str().map(str::to_owned)
 }

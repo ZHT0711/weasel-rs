@@ -109,6 +109,11 @@ pub fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     }
 }
 
+/// 进程映像路径查询的初始缓冲区长度（UTF-16 code unit）。
+const INITIAL_PROCESS_PATH_LEN: usize = 512;
+/// Windows 扩展长度路径支持的最大 UTF-16 code unit 数量。
+const MAX_PROCESS_PATH_LEN: usize = 32_768;
+
 /// 从进程句柄读取可执行映像的完整路径。
 ///
 /// 调用方须持有仍有效且具备查询权限的进程句柄；返回路径由本函数独立拥有。
@@ -117,22 +122,33 @@ pub fn open_process(pid: u32) -> io::Result<OwnedHandle> {
 ///
 /// 查询失败时返回 Windows I/O 错误。
 pub fn process_path(handle: &OwnedHandle) -> io::Result<std::path::PathBuf> {
-    let mut buffer = vec![0u16; 32768];
-    let mut length = buffer.len() as u32;
-    if !unsafe {
-        QueryFullProcessImageNameW(
-            HANDLE(handle.as_raw_handle()),
-            0,
-            windows_core::PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
+    let mut capacity = INITIAL_PROCESS_PATH_LEN;
+    let mut buffer = vec![0u16; capacity];
+    loop {
+        let mut length = buffer.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(
+                HANDLE(handle.as_raw_handle()),
+                0,
+                windows_core::PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .as_bool()
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let len = (length as usize).min(buffer.len());
+            return Ok(std::ffi::OsString::from_wide(&buffer[..len]).into());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER)
+            || capacity >= MAX_PROCESS_PATH_LEN
+        {
+            return Err(error);
+        }
+        capacity = (capacity * 2).min(MAX_PROCESS_PATH_LEN);
+        buffer.resize(capacity, 0);
     }
-    .as_bool()
-    {
-        return Err(io::Error::last_os_error());
-    }
-    use std::os::windows::ffi::OsStringExt;
-    Ok(std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
 }
 
 /// 代表 Broker 管理的子进程停止事件。
@@ -301,5 +317,20 @@ impl Drop for ParentWatch {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_process_path_matches_current_exe() {
+        let handle = open_process(std::process::id()).unwrap();
+        let path = process_path(&handle).unwrap();
+        assert_eq!(
+            path.canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
     }
 }
