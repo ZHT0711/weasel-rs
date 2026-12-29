@@ -32,6 +32,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use weasel_theme_support::d2d::Recovery;
+use weasel_theme_support::win32::{self, PaintGuard, PopupWindowConfig};
 use windows_strings::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("Weasel.ThemeWasm.D2D");
@@ -42,34 +44,6 @@ const FRAME_INTERVAL_MS: u32 = 16;
 const RETRY_INTERVAL_MS: u32 = 100;
 /// notices 上限：防止主题刷日志导致无界增长（`take_notices` 会排空）。
 const MAX_NOTICES: usize = 64;
-
-/// Direct2D 设备目标恢复预算。
-///
-/// 一轮连续故障最多安排三次重试；任意一次绘制成功都会清零计数。`waiting` 为真时
-/// 暂停处理绘制，直到重试定时器到期或窗口隐藏。
-#[derive(Default)]
-struct Recovery {
-    /// 当前连续设备丢失的次数。
-    failures: u8,
-    /// 是否正在等待重试定时器，等待期间跳过绘制。
-    waiting: bool,
-}
-impl Recovery {
-    /// 记录绘制失败；仅设备丢失且预算未耗尽时返回 `true` 并进入等待态。
-    fn failed(&mut self, device_lost: bool) -> bool {
-        if !device_lost || self.failures >= 3 {
-            return false;
-        }
-        self.failures += 1;
-        self.waiting = true;
-        true
-    }
-    /// 绘制成功后结束当前恢复轮次并恢复完整重试预算。
-    fn succeeded(&mut self) {
-        self.failures = 0;
-        self.waiting = false;
-    }
-}
 
 #[derive(Clone, Copy)]
 struct DragState {
@@ -288,21 +262,10 @@ impl AuxWindow {
     }
 
     fn position(&self) -> windows_core::Result<()> {
-        if self.positioning.replace(true) {
-            return Ok(());
-        }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _reset = Reset(&self.positioning);
-        for _ in 0..3 {
-            let dpi = self.dpi.get();
+        win32::position_topmost(self.hwnd.get(), &self.dpi, &self.positioning, |dpi| {
             let (dip_w, dip_h) = self.size.get();
             if dip_w <= 0.0 || dip_h <= 0.0 {
-                return Ok(());
+                return None;
             }
             let edge = crate::geometry::insets(&self.panel.get());
             let width = pixels(dip_w + edge.left + edge.right, dpi);
@@ -336,27 +299,11 @@ impl AuxWindow {
                         }),
                 }
             };
-            let Some((x, y)) = position else {
-                return Ok(());
-            };
-            let (x, y) = clamp_to_nearest_work_area(x, y, width, height);
-            unsafe {
-                SetWindowPos(
-                    self.hwnd.get(),
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE as u32,
-                )
-                .ok()?;
-            }
-            if dpi == self.dpi.get() {
-                break;
-            }
-        }
-        Ok(())
+            position.map(|(x, y)| {
+                let (x, y) = clamp_to_nearest_work_area(x, y, width, height);
+                (x, y, width, height)
+            })
+        })
     }
 
     fn paint(&self) -> windows_core::Result<()> {
@@ -612,85 +559,49 @@ impl Window {
     /// 同步消息重入；跨屏导致 DPI 改变时最多重算三轮。尺寸尚未声明或锚点无效时
     /// 不调整 HWND，系统定位错误原样返回。
     fn position(&self) -> windows_core::Result<()> {
-        if self.positioning.replace(true) {
-            return Ok(());
-        }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
+        win32::position_topmost(self.hwnd.get(), &self.dpi, &self.positioning, |dpi| {
+            let app = self.app.borrow();
+            let (dip_w, dip_h) = app.size;
+            if dip_w <= 0.0 || dip_h <= 0.0 {
+                return None;
             }
-        }
-        let _reset = Reset(&self.positioning);
-        for _ in 0..3 {
-            let dpi = self.dpi.get();
-            let bounds = {
-                let app = self.app.borrow();
-                let (dip_w, dip_h) = app.size;
-                if dip_w <= 0.0 || dip_h <= 0.0 {
-                    None
-                } else {
-                    let edge = crate::geometry::insets(&app.runtime.panel_style());
-                    let width = pixels(dip_w + edge.left + edge.right, dpi);
-                    let height = pixels(dip_h + edge.top + edge.bottom, dpi);
-                    let position = if let Some((x, y)) = self.manual_position.get() {
-                        Some(clamp_to_nearest_work_area(x, y, width, height))
-                    } else if self.preview {
-                        Some(preview_position(width, height))
-                    } else {
-                        match app.runtime.placement() {
-                            PlacementStyle::Fixed { x, y } => Some(
-                                crate::presentation::fixed_position(x, y, width, height, dpi),
-                            ),
-                            PlacementStyle::Anchored => app
-                                .anchor
-                                .as_ref()
-                                .filter(|anchor| anchor.valid)
-                                .map(|anchor| {
-                                    let anchor_rect = app.runtime.anchor_rect();
-                                    let (x, y) = popup_position(
-                                        anchor,
-                                        pixels(anchor_rect.w, dpi),
-                                        pixels(anchor_rect.h, dpi),
-                                    );
-                                    // Anchor belongs to the content, not the shadow-expanded surface.
-                                    (
-                                        x - ((edge.left + anchor_rect.x) * dpi as f32 / 96.0)
-                                            .round()
-                                            as i32,
-                                        y - ((edge.top + anchor_rect.y) * dpi as f32 / 96.0).round()
-                                            as i32,
-                                    )
-                                }),
-                        }
-                    };
-                    position.map(|(x, y)| {
-                        let (x, y) = clamp_to_nearest_work_area(x, y, width, height);
-                        (x, y, width, height)
-                    })
+            let edge = crate::geometry::insets(&app.runtime.panel_style());
+            let width = pixels(dip_w + edge.left + edge.right, dpi);
+            let height = pixels(dip_h + edge.top + edge.bottom, dpi);
+            let position = if let Some((x, y)) = self.manual_position.get() {
+                Some(clamp_to_nearest_work_area(x, y, width, height))
+            } else if self.preview {
+                Some(preview_position(width, height))
+            } else {
+                match app.runtime.placement() {
+                    PlacementStyle::Fixed { x, y } => Some(crate::presentation::fixed_position(
+                        x, y, width, height, dpi,
+                    )),
+                    PlacementStyle::Anchored => app
+                        .anchor
+                        .as_ref()
+                        .filter(|anchor| anchor.valid)
+                        .map(|anchor| {
+                            let anchor_rect = app.runtime.anchor_rect();
+                            let (x, y) = popup_position(
+                                anchor,
+                                pixels(anchor_rect.w, dpi),
+                                pixels(anchor_rect.h, dpi),
+                            );
+                            // Anchor belongs to the content, not the shadow-expanded surface.
+                            (
+                                x - ((edge.left + anchor_rect.x) * dpi as f32 / 96.0).round()
+                                    as i32,
+                                y - ((edge.top + anchor_rect.y) * dpi as f32 / 96.0).round() as i32,
+                            )
+                        }),
                 }
             };
-            let Some((x, y, width, height)) = bounds else {
-                return Ok(());
-            };
-            unsafe {
-                SetWindowPos(
-                    self.hwnd.get(),
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE as u32,
-                )
-                .ok()?;
-            }
-            // 跨显示器移动可能同步改变 DPI：重算后重试，有限次数封顶。
-            if dpi == self.dpi.get() {
-                break;
-            }
-        }
-        Ok(())
+            position.map(|(x, y)| {
+                let (x, y) = clamp_to_nearest_work_area(x, y, width, height);
+                (x, y, width, height)
+            })
+        })
     }
 
     /// 按当前运行时样式和最近提交的命令流绘制画布。
@@ -1371,114 +1282,68 @@ impl Window {
 /// Direct2D 目标。任一创建或目标初始化失败均返回错误；目标初始化失败时 HWND 已经
 /// 创建并绑定，最终仍由 `Window` 的析构路径销毁。
 pub(crate) fn create_window(window: &Window) -> Result<(), String> {
-    unsafe {
-        let instance = GetModuleHandleW(None);
-        if instance.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        let mut existing = WNDCLASSW::default();
-        if !GetClassInfoW(Some(instance), CLASS, &mut existing).as_bool() {
-            let wc = WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: CLASS,
-                lpfnWndProc: Some(wnd_proc),
-                hCursor: LoadCursorW(None, IDC_ARROW),
-                ..Default::default()
-            };
-            if RegisterClassW(&wc).0 == 0 {
-                return Err(windows_core::Error::from_thread().to_string());
-            }
-        }
-        let (ex_style, title) = if window.preview {
-            (WS_EX_TOPMOST as u32, w!("Weasel-RS WASM 皮肤预览"))
-        } else {
-            (
-                (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
-                w!("Weasel candidates (WASM)"),
-            )
-        };
-        let hwnd = CreateWindowExW(
-            ex_style | WS_EX_NOREDIRECTIONBITMAP as u32,
-            CLASS,
+    let (ex_style, title) = if window.preview {
+        (WS_EX_TOPMOST as u32, w!("Weasel-RS WASM 皮肤预览"))
+    } else {
+        (
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
+            w!("Weasel candidates (WASM)"),
+        )
+    };
+    let (hwnd, dpi) = unsafe {
+        win32::create_popup_window(PopupWindowConfig {
+            class_name: CLASS,
             title,
-            WS_POPUP | if window.preview { WS_SYSMENU as u32 } else { 0 },
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            Some(instance),
-            Some(window as *const Window as *const std::ffi::c_void),
-        );
-        if hwnd.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        window.hwnd.set(hwnd);
-        window.dpi.set(GetDpiForWindow(hwnd).max(1));
-        // 急切创建 render target：失败时工厂可在首次显示前回退。
-        window
-            .app
-            .borrow_mut()
-            .canvas
-            .borrow_mut()
-            .ensure_target(hwnd, window.dpi.get())
-            .map_err(|e| e.to_string())?;
-    }
+            wnd_proc: Some(wnd_proc),
+            ex_style: ex_style | WS_EX_NOREDIRECTIONBITMAP as u32,
+            style: WS_POPUP | if window.preview { WS_SYSMENU as u32 } else { 0 },
+            owner: None,
+            param: (window as *const Window).cast(),
+            with_icon: false,
+            taskbar_icon: false,
+        })?
+    };
+    window.hwnd.set(hwnd);
+    window.dpi.set(dpi);
+    // 急切创建 render target：失败时工厂可在首次显示前回退。
+    window
+        .app
+        .borrow_mut()
+        .canvas
+        .borrow_mut()
+        .ensure_target(hwnd, window.dpi.get())
+        .map_err(|e| e.to_string())?;
     window.sync_auxiliary()?;
     Ok(())
 }
 
 /// 为一个辅助 Surface 创建独立的非激活顶层 HWND。
 fn create_aux_window(surface: &AuxWindow) -> Result<(), String> {
-    unsafe {
-        let instance = GetModuleHandleW(None);
-        if instance.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        let mut existing = WNDCLASSW::default();
-        if !GetClassInfoW(Some(instance), AUX_CLASS, &mut existing).as_bool() {
-            let class = WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: AUX_CLASS,
-                lpfnWndProc: Some(aux_wnd_proc),
-                hCursor: LoadCursorW(None, IDC_ARROW),
-                ..Default::default()
-            };
-            if RegisterClassW(&class).0 == 0 {
-                return Err(windows_core::Error::from_thread().to_string());
-            }
-        }
-        let ex_style = if surface.preview {
-            WS_EX_TOPMOST as u32
-        } else {
-            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32
-        };
-        let hwnd = CreateWindowExW(
-            ex_style | WS_EX_NOREDIRECTIONBITMAP as u32,
-            AUX_CLASS,
-            w!("Weasel auxiliary surface (WASM)"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            Some(instance),
-            Some(surface as *const AuxWindow as *const std::ffi::c_void),
-        );
-        if hwnd.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        surface.hwnd.set(hwnd);
-        surface.dpi.set(GetDpiForWindow(hwnd).max(1));
-        surface
-            .canvas
-            .borrow_mut()
-            .ensure_target(hwnd, surface.dpi.get())
-            .map_err(|error| error.to_string())?;
-    }
+    let ex_style = if surface.preview {
+        WS_EX_TOPMOST as u32
+    } else {
+        (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32
+    };
+    let (hwnd, dpi) = unsafe {
+        win32::create_popup_window(PopupWindowConfig {
+            class_name: AUX_CLASS,
+            title: w!("Weasel auxiliary surface (WASM)"),
+            wnd_proc: Some(aux_wnd_proc),
+            ex_style: ex_style | WS_EX_NOREDIRECTIONBITMAP as u32,
+            style: WS_POPUP,
+            owner: None,
+            param: (surface as *const AuxWindow).cast(),
+            with_icon: false,
+            taskbar_icon: false,
+        })?
+    };
+    surface.hwnd.set(hwnd);
+    surface.dpi.set(dpi);
+    surface
+        .canvas
+        .borrow_mut()
+        .ensure_target(hwnd, surface.dpi.get())
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1487,55 +1352,18 @@ impl Drop for Window {
     fn drop(&mut self) {
         // 辅助窗口持有回指主 Window 的非拥有指针，必须先全部销毁。
         self.auxiliary.get_mut().clear();
-        let hwnd = self.hwnd.get();
-        if !hwnd.0.is_null() {
-            unsafe {
-                // 先摘钩再销毁：销毁期间不会有回调触碰正在释放的 App。
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                self.cancel();
-                let _ = KillTimer(Some(hwnd), RETRY_TIMER);
-                let _ = KillTimer(Some(hwnd), FRAME_TIMER);
-                let _ = DestroyWindow(hwnd);
-            }
+        unsafe {
+            win32::destroy_window(self.hwnd.get(), &[RETRY_TIMER, FRAME_TIMER], || {
+                self.cancel()
+            });
         }
     }
 }
 
 impl Drop for AuxWindow {
     fn drop(&mut self) {
-        let hwnd = self.hwnd.get();
-        if !hwnd.0.is_null() {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                self.cancel();
-                let _ = KillTimer(Some(hwnd), RETRY_TIMER);
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-}
-
-struct PaintGuard {
-    /// 本次 BeginPaint/EndPaint 配对所针对的窗口句柄。
-    hwnd: HWND,
-    /// BeginPaint 填充的绘制上下文，供析构时 EndPaint 使用。
-    ps: PAINTSTRUCT,
-}
-impl PaintGuard {
-    /// 开始一次原生绘制区间；必须在对应 UI 线程调用。
-    unsafe fn begin(hwnd: HWND) -> Self {
-        let mut ps = PAINTSTRUCT::default();
         unsafe {
-            let _ = BeginPaint(hwnd, &mut ps);
-        }
-        Self { hwnd, ps }
-    }
-}
-impl Drop for PaintGuard {
-    /// 无论绘制路径如何退出，都结束对应的原生绘制区间。
-    fn drop(&mut self) {
-        unsafe {
-            let _ = EndPaint(self.hwnd, &self.ps);
+            win32::destroy_window(self.hwnd.get(), &[RETRY_TIMER], || self.cancel());
         }
     }
 }
@@ -1584,14 +1412,9 @@ unsafe extern "system" fn aux_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE as u32 {
-            let create = &*(lp.0 as *const CREATESTRUCTW);
-            let ptr = create.lpCreateParams as *const AuxWindow;
-            if ptr.is_null() {
-                return LRESULT(0);
-            }
-            (*ptr).hwnd.set(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            return LRESULT(1);
+            return win32::attach_create_param::<AuxWindow>(hwnd, lp, |surface, h| {
+                surface.hwnd.set(h);
+            });
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AuxWindow;
         if let Some(surface) = ptr.as_ref() {
@@ -1712,13 +1535,7 @@ unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     ) {
                         surface.owner().fail(error);
                     }
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE as u32,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut track);
+                    win32::track_mouse_leave(hwnd);
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE if surface.drag.get().is_some() => return LRESULT(0),
@@ -1743,8 +1560,7 @@ unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     return LRESULT(0);
                 }
                 WM_NCDESTROY => {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    surface.hwnd.set(HWND::default());
+                    win32::detach_window(hwnd, &surface.hwnd);
                 }
                 _ => {}
             }
@@ -1760,14 +1576,9 @@ unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE as u32 {
-            let create = &*(lp.0 as *const CREATESTRUCTW);
-            let ptr = create.lpCreateParams as *const Window;
-            if ptr.is_null() {
-                return LRESULT(0);
-            }
-            (*ptr).hwnd.set(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            return LRESULT(1);
+            return win32::attach_create_param::<Window>(hwnd, lp, |window, h| {
+                window.hwnd.set(h);
+            });
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
         if let Some(window) = ptr.as_ref() {
@@ -1894,13 +1705,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     if let Err(e) = window.mouse(MOUSE_MOVE, lp) {
                         window.fail(e);
                     }
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE as u32,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut track);
+                    win32::track_mouse_leave(hwnd);
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE if window.drag.get().is_some() => {
@@ -1923,8 +1728,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 WM_NCDESTROY => {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    window.hwnd.set(HWND::default());
+                    win32::detach_window(hwnd, &window.hwnd);
                 }
                 _ => {}
             }

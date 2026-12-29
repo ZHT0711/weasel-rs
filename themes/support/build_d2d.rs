@@ -110,6 +110,7 @@ pub fn generate() {
             "Windows.Win32.IDWriteTextFormat::{SetTextAlignment,SetParagraphAlignment,SetWordWrapping}",
             "Windows.Win32.IDWriteTextLayout::GetMetrics",
             "Windows.Win32.IDWriteTextLayout::GetLineMetrics",
+            "Windows.Win32.IDWriteTextLayout::SetMaxWidth",
             "Windows.Win32.ID2D1RenderTarget::{CreateBitmap,DrawBitmap}",
             "Windows.Win32.ID2D1RenderTarget::GetTransform",
             "Windows.Win32.DXGI_FORMAT_B8G8R8A8_UNORM",

@@ -6,8 +6,11 @@ pub use weasel_theme_api as theme_api;
 pub use windows_numerics;
 pub mod appearance;
 pub mod bindings;
+pub mod d2d;
 pub mod d2d_bindings;
+pub mod effect;
 pub mod presentation;
+pub mod win32;
 pub mod diagnostics {
     pub fn record(message: std::fmt::Arguments<'_>) {
         eprintln!("weasel-renderer: {message}");
