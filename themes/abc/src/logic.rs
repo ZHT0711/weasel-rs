@@ -186,12 +186,14 @@ impl Gesture {
     pub fn press(&mut self, hit: Option<Hit>, view: &CandidateView) {
         self.pressed = hit.filter(|h| enabled(view, *h));
     }
-    /// 更新悬停位置；指针离开原按压控件时立即取消按压。
-    pub fn motion(&mut self, hit: Option<Hit>) {
+    /// 更新悬停位置；指针离开原按压控件时立即取消按压。返回按压状态是否发生变化。
+    pub fn motion(&mut self, hit: Option<Hit>) -> bool {
+        let prev_pressed = self.pressed;
         self.hovered = hit;
         if self.pressed != hit {
             self.pressed = None;
         }
+        self.pressed != prev_pressed
     }
     /// 完成手势并映射为主题操作；释放位置不匹配或控件已禁用时返回 `None`。
     pub fn release(&mut self, hit: Option<Hit>, view: &CandidateView) -> Option<UiAction> {
@@ -210,33 +212,6 @@ impl Gesture {
 /// 将 DIP 尺寸按 DPI 四舍五入换算为像素，并保证结果至少为 1。
 pub fn pixels(dip: f32, dpi: u32) -> i32 {
     (dip * dpi.max(1) as f32 / 96.0).round().max(1.0) as i32
-}
-/// Direct2D 设备丢失后的有界重试状态。
-///
-/// 连续失败最多允许三次重建尝试；非设备丢失错误不消耗重试额度。一次成功绘制
-/// 会清零失败计数，`waiting` 表示正在等待重试定时器。
-#[derive(Default)]
-pub struct Recovery {
-    /// 连续设备丢失次数，最多递增到三。
-    failures: u8,
-    /// 是否等待定时器触发后重绘。
-    pub waiting: bool,
-}
-impl Recovery {
-    /// 登记一次绘图失败；仅可恢复的设备丢失且额度未耗尽时返回 `true` 并进入等待态。
-    pub fn failed(&mut self, device_lost: bool) -> bool {
-        if !device_lost || self.failures >= 3 {
-            return false;
-        }
-        self.failures += 1;
-        self.waiting = true;
-        true
-    }
-    /// 绘制成功后清空失败次数与等待标志。
-    pub fn succeeded(&mut self) {
-        self.failures = 0;
-        self.waiting = false;
-    }
 }
 
 #[cfg(test)]
@@ -328,5 +303,31 @@ mod tests {
             gesture.release(Some(Hit::Next), &view),
             Some(UiAction::NavigateNext)
         );
+    }
+
+    #[test]
+    fn motion_invalidates_only_when_pressed_control_cancels() {
+        let view = CandidateView {
+            visible: true,
+            can_page_previous: true,
+            can_page_next: true,
+            ..Default::default()
+        };
+        let mut gesture = Gesture::default();
+        // 非按压悬停移动不应触发重绘。
+        assert!(!gesture.motion(None));
+        assert!(!gesture.motion(Some(Hit::Next)));
+        assert!(!gesture.motion(Some(Hit::Previous)));
+        assert!(!gesture.motion(None));
+
+        // 按下后在同控件内移动不应触发重绘，离开按压控件时取消按压并触发重绘。
+        gesture.press(Some(Hit::Next), &view);
+        assert!(!gesture.motion(Some(Hit::Next)));
+        assert_eq!(gesture.pressed, Some(Hit::Next));
+        assert!(gesture.motion(Some(Hit::Previous)));
+        assert_eq!(gesture.pressed, None);
+        // 取消后的后续移动不再触发重绘。
+        assert!(!gesture.motion(Some(Hit::Next)));
+        assert!(!gesture.motion(None));
     }
 }

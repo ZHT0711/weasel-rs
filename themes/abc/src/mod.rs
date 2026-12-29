@@ -10,12 +10,14 @@ use crate::{
     theme_api::EventSink,
     theme_api::{ThemeBackend, UiMode},
 };
-use logic::{Gesture, Hit, Layout, PAD, Recovery, Role, enabled, pixels};
+use logic::{Gesture, Hit, Layout, MODE_INDICATOR_SIZE, PAD, Role, enabled, pixels};
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
 };
+use weasel_theme_support::d2d::{self, DrawGuard, Recovery, color, rect};
+use weasel_theme_support::win32::{self, PaintGuard, PopupWindowConfig};
 use windows_strings::w;
 
 const CLASS: windows_strings::PCWSTR = w!("Weasel.ThemeAbc.D2D");
@@ -23,25 +25,27 @@ const RETRY_TIMER: usize = 1;
 
 /// 一组绑定到当前 UI 线程的 Direct2D/DirectWrite 资源。
 ///
-/// 工厂和文本格式随窗口存活；HWND 渲染目标可在设备丢失后丢弃，并由
-/// [`Graphics::ensure_target`] 按需重建。
+/// 工厂、文本格式与静态文本布局随窗口存活；HWND 渲染目标及其缓存画刷可在设备丢失后
+/// 一并丢弃，并由 [`Graphics::ensure_target`] 按需重建。
 struct Graphics {
     /// 创建 HWND 渲染目标的单线程 Direct2D 工厂。
     factory: ID2D1Factory,
     /// 创建文本布局的 DirectWrite 工厂。
     write: IDWriteFactory,
-    /// 预编辑文本格式。
+    /// 预编辑及候选项文本格式。
     text: IDWriteTextFormat,
-    /// 候选窗底部标签格式。
-    label: IDWriteTextFormat,
-    /// 独立中英文模式提示窗使用的居中文字格式。
-    mode_indicator: IDWriteTextFormat,
-    /// 与当前 HWND 关联的渲染目标；设备失效时设为 `None`。
-    target: Option<ID2D1HwndRenderTarget>,
+    /// 候选窗底部“数字”标签静态文本布局。
+    label_digits: IDWriteTextLayout,
+    /// 模式提示窗“英”静态文本布局。
+    mode_ascii: IDWriteTextLayout,
+    /// 模式提示窗“中”静态文本布局。
+    mode_zh: IDWriteTextLayout,
+    /// 与当前 HWND 关联的渲染目标及缓存画刷；设备失效时设为 `None`。
+    target: Option<d2d::Target>,
 }
 
 impl Graphics {
-    /// 在调用线程创建工厂与固定文本格式；底层 API 失败时原样返回错误。
+    /// 在调用线程创建工厂、固定文本格式与静态文本布局；底层 API 失败时原样返回错误。
     fn new() -> windows_core::Result<Self> {
         unsafe {
             let factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -62,51 +66,43 @@ impl Graphics {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
                 Ok(f)
             };
+            let text = format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let label = format(w!("SimSun"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let mode_indicator = format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let mode_box = MODE_INDICATOR_SIZE - 2.0 * PAD;
+            let label_digits = d2d::create_text_layout(&write, "数字", &label, 32.0, 14.0)?;
+            let mode_ascii =
+                d2d::create_text_layout(&write, "英", &mode_indicator, mode_box, mode_box)?;
+            let mode_zh =
+                d2d::create_text_layout(&write, "中", &mode_indicator, mode_box, mode_box)?;
             Ok(Self {
                 factory,
-                text: format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-                label: format(w!("SimSun"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-                mode_indicator: format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                text,
+                label_digits,
+                mode_ascii,
+                mode_zh,
                 write,
                 target: None,
             })
         }
     }
-    /// 首次使用或目标已丢弃时创建渲染目标，已有目标保持不变。
+    /// 首次使用或目标已丢弃时创建渲染目标与缓存画刷，已有目标保持不变。
     ///
     /// 尺寸取 HWND 当前客户区且每边至少为一个像素；创建失败时不留下半成品。
     fn ensure_target(&mut self, hwnd: HWND, dpi: u32) -> windows_core::Result<()> {
-        if self.target.is_none() {
-            unsafe {
-                let mut rc = RECT::default();
-                GetClientRect(hwnd, &mut rc).ok()?;
-                let properties = D2D1_RENDER_TARGET_PROPERTIES {
-                    dpiX: dpi as f32,
-                    dpiY: dpi as f32,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                self.target = Some(self.factory.CreateHwndRenderTarget(
-                    &properties,
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd,
-                        pixelSize: D2D_SIZE_U {
-                            width: (rc.right - rc.left).max(1) as u32,
-                            height: (rc.bottom - rc.top).max(1) as u32,
-                        },
-                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                    },
-                )?);
-            }
-        }
-        Ok(())
+        d2d::ensure_target(&self.factory, &mut self.target, hwnd, dpi)
     }
 }
 
-/// 某一可见窗口当前呈现的数据快照、事件接收端和命中区域。
+/// 预编辑输入窗缓存的 DirectWrite 文本布局及插入点横向位置（DIP）。
+struct PreeditLayout {
+    /// 预编辑文本布局。
+    layout: IDWriteTextLayout,
+    /// 通过 `HitTestTextPosition` 预计算的光标横向 DIP 偏移。
+    caret_x: f32,
+}
+
+/// 某一可见窗口当前呈现的数据快照、事件接收端、命中区域及缓存文本布局。
 struct Content {
     /// 用于绘制和判断控件是否仍可操作的最新快照。
     snapshot: CandidateView,
@@ -114,6 +110,10 @@ struct Content {
     events: EventSink,
     /// 按当前窗口角色和候选数量计算的 DIP 布局。
     layout: Layout,
+    /// 仅 `Role::Input` 持有的预编辑文本与光标测量缓存。
+    preedit: Option<PreeditLayout>,
+    /// 仅 `Role::Candidates` 持有的候选项预整形文本布局（`"{i+1}:{primary_text}"`）。
+    candidates: Vec<IDWriteTextLayout>,
 }
 /// 窗口独占的可变 UI 状态；借用期间不得调用可能同步重入窗口过程的原生 API。
 struct App {
@@ -197,95 +197,41 @@ fn create_window(
         preview,
         role,
     });
-    unsafe {
-        let instance = GetModuleHandleW(None);
-        if instance.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        // The class icon is the task-bar button icon for the preview window. The
-        // live tool window has no task-bar presence, so it is harmless there too.
-        let icon = LoadIconW(Some(instance), w!("WEASEL_ICON"));
-        let mut existing = WNDCLASSW::default();
-        if !GetClassInfoW(Some(instance), CLASS, &mut existing).as_bool() {
-            let wc = WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: CLASS,
-                lpfnWndProc: Some(wnd_proc),
-                hCursor: LoadCursorW(None, IDC_ARROW),
-                // Class icon also acts as the preview task-bar icon fallback.
-                hIcon: icon,
-                ..Default::default()
-            };
-            if wc.hCursor.0.is_null() || RegisterClassW(&wc).0 == 0 {
-                return Err(windows_core::Error::from_thread().to_string());
-            }
-        }
-        // The preview keeps the borderless strip identical to input but must be
-        // findable and closable: no WS_EX_TOOLWINDOW (task-bar button) and no
-        // WS_EX_NOACTIVATE (activatable, so it can be closed).
-        let (ex_style, title) = if preview && role == Role::Candidates {
-            ((WS_EX_TOPMOST) as u32, w!("Weasel-RS 皮肤预览"))
-        } else {
-            (
-                (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
-                w!("Weasel candidates"),
-            )
-        };
-        let hwnd = CreateWindowExW(
-            ex_style,
-            CLASS,
+    // The preview keeps the borderless strip identical to input but must be
+    // findable and closable: no WS_EX_TOOLWINDOW (task-bar button) and no
+    // WS_EX_NOACTIVATE (activatable, so it can be closed).
+    let (ex_style, title) = if preview && role == Role::Candidates {
+        (WS_EX_TOPMOST as u32, w!("Weasel-RS 皮肤预览"))
+    } else {
+        (
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
+            w!("Weasel candidates"),
+        )
+    };
+    let (hwnd, dpi) = unsafe {
+        win32::create_popup_window(PopupWindowConfig {
+            class_name: CLASS,
             title,
-            WS_POPUP | if preview { WS_SYSMENU as u32 } else { 0 },
-            0,
-            0,
-            1,
-            1,
+            wnd_proc: Some(wnd_proc),
+            ex_style,
+            style: WS_POPUP | if preview { WS_SYSMENU as u32 } else { 0 },
             owner,
-            None,
-            Some(instance),
-            Some(Rc::as_ptr(&window).cast()),
-        );
-        if hwnd.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        window.hwnd.set(hwnd);
-        window.dpi.set(GetDpiForWindow(hwnd).max(1));
-        if preview {
-            apply_taskbar_icon(hwnd, icon);
-        }
-        // Eager initialization means the factory can fail over before first show.
-        window
-            .app
-            .borrow_mut()
-            .graphics
-            .ensure_target(hwnd, window.dpi.get())
-            .map_err(|e| e.to_string())?;
-    }
+            param: Rc::as_ptr(&window).cast(),
+            with_icon: true,
+            taskbar_icon: preview,
+        })?
+    };
+    window.hwnd.set(hwnd);
+    window.dpi.set(dpi);
+    // Eager initialization means the factory can fail over before first show.
+    window
+        .app
+        .borrow_mut()
+        .graphics
+        .ensure_target(hwnd, window.dpi.get())
+        .map_err(|e| e.to_string())?;
     window.health()?;
     Ok(window)
-}
-
-/// 设置预览窗口的小图标和大图标，使任务栏按钮显示 Weasel 图标。
-///
-/// 空图标不执行任何操作；`WM_SETICON` 的发送结果不作为创建失败处理。
-unsafe fn apply_taskbar_icon(hwnd: HWND, icon: HICON) {
-    if icon.0.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON as u32,
-            WPARAM(ICON_SMALL as usize),
-            LPARAM(icon.0 as isize),
-        );
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON as u32,
-            WPARAM(ICON_BIG as usize),
-            LPARAM(icon.0 as isize),
-        );
-    }
 }
 
 impl Window {
@@ -316,144 +262,100 @@ impl Window {
     /// 无可定位内容时成功返回；重入请求直接忽略。移动可能同步触发 DPI 变化，
     /// 因而最多重新计算三次，原生定位错误向调用方传播。
     fn position(&self) -> windows_core::Result<()> {
-        if self.positioning.replace(true) {
-            return Ok(());
-        }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _reset = Reset(&self.positioning);
-        // Moving between monitors may synchronously change DPI. Recompute once
-        // that call returns, with a finite bound for pathological monitor layouts.
-        for _ in 0..3 {
-            let dpi = self.dpi.get();
-            let bounds = {
-                let app = self.app.borrow();
-                app.content.as_ref().and_then(|c| {
-                    let candidate = Layout::new(c.snapshot.items.len(), Role::Candidates);
-                    if self.role == Role::ModeIndicator {
-                        let width = pixels(c.layout.width, dpi);
-                        let height = pixels(c.layout.height, dpi);
-                        let (x, y) = if self.preview {
-                            crate::presentation::preview_position(width, height)
+        win32::position_topmost(self.hwnd.get(), &self.dpi, &self.positioning, |dpi| {
+            let app = self.app.borrow();
+            app.content.as_ref().and_then(|c| {
+                let candidate = Layout::new(c.snapshot.items.len(), Role::Candidates);
+                if self.role == Role::ModeIndicator {
+                    let width = pixels(c.layout.width, dpi);
+                    let height = pixels(c.layout.height, dpi);
+                    let (x, y) = if self.preview {
+                        crate::presentation::preview_position(width, height)
+                    } else {
+                        let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
+                        crate::presentation::popup_position(anchor, width, height)
+                    };
+                    return Some((x, y, width, height));
+                }
+                let input = c.snapshot.preedit.is_some();
+                let candidates = !c.snapshot.items.is_empty();
+                let candidate_offset = if input && candidates {
+                    logic::INPUT_WIDTH + logic::GAP
+                } else {
+                    0.0
+                };
+                let group_width = if candidates {
+                    candidate_offset + candidate.width
+                } else {
+                    logic::INPUT_WIDTH
+                };
+                let group_height = if candidates {
+                    candidate.height
+                } else {
+                    logic::INPUT_HEIGHT
+                };
+                if self.preview {
+                    let (x, y) = crate::presentation::preview_position(
+                        pixels(group_width, dpi),
+                        pixels(group_height, dpi),
+                    );
+                    return Some((
+                        x + if self.role == Role::Candidates && input {
+                            pixels(candidate_offset, dpi)
                         } else {
-                            let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
-                            crate::presentation::popup_position(anchor, width, height)
-                        };
-                        return Some((x, y, width, height));
-                    }
-                    let input = c.snapshot.preedit.is_some();
-                    let candidates = !c.snapshot.items.is_empty();
-                    let candidate_offset = if input && candidates {
-                        logic::INPUT_WIDTH + logic::GAP
-                    } else {
-                        0.0
-                    };
-                    let group_width = if candidates {
-                        candidate_offset + candidate.width
-                    } else {
-                        logic::INPUT_WIDTH
-                    };
-                    let group_height = if candidates {
-                        candidate.height
-                    } else {
-                        logic::INPUT_HEIGHT
-                    };
-                    if self.preview {
-                        let (x, y) = crate::presentation::preview_position(
-                            pixels(group_width, dpi),
-                            pixels(group_height, dpi),
-                        );
-                        return Some((
-                            x + if self.role == Role::Candidates && input {
-                                pixels(candidate_offset, dpi)
-                            } else {
-                                0
-                            },
-                            y,
-                            pixels(c.layout.width, dpi),
-                            pixels(c.layout.height, dpi),
-                        ));
-                    }
-                    let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
-                    let (x, y) = if input {
-                        let input_position = crate::presentation::popup_position(
-                            anchor,
-                            pixels(logic::INPUT_WIDTH, dpi),
-                            pixels(logic::INPUT_HEIGHT, dpi),
-                        );
-                        if self.role == Role::Candidates {
-                            if let Some(work) = crate::presentation::work_area(anchor) {
-                                logic::candidate_position(
-                                    input_position,
-                                    pixels(logic::INPUT_WIDTH, dpi),
-                                    (pixels(candidate.width, dpi), pixels(candidate.height, dpi)),
-                                    pixels(logic::GAP, dpi),
-                                    &work,
-                                )
-                            } else {
-                                (
-                                    input_position.0 + pixels(candidate_offset, dpi),
-                                    input_position.1,
-                                )
-                            }
-                        } else {
-                            input_position
-                        }
-                    } else {
-                        crate::presentation::popup_position(
-                            anchor,
-                            pixels(candidate.width, dpi),
-                            pixels(candidate.height, dpi),
-                        )
-                    };
-                    Some((
-                        x,
+                            0
+                        },
                         y,
                         pixels(c.layout.width, dpi),
                         pixels(c.layout.height, dpi),
-                    ))
-                })
-            };
-            let Some((x, y, width, height)) = bounds else {
-                return Ok(());
-            };
-            unsafe {
-                SetWindowPos(
-                    self.hwnd.get(),
-                    Some(HWND_TOPMOST),
+                    ));
+                }
+                let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
+                let (x, y) = if input {
+                    let input_position = crate::presentation::popup_position(
+                        anchor,
+                        pixels(logic::INPUT_WIDTH, dpi),
+                        pixels(logic::INPUT_HEIGHT, dpi),
+                    );
+                    if self.role == Role::Candidates {
+                        if let Some(work) = crate::presentation::work_area(anchor) {
+                            logic::candidate_position(
+                                input_position,
+                                pixels(logic::INPUT_WIDTH, dpi),
+                                (pixels(candidate.width, dpi), pixels(candidate.height, dpi)),
+                                pixels(logic::GAP, dpi),
+                                &work,
+                            )
+                        } else {
+                            (
+                                input_position.0 + pixels(candidate_offset, dpi),
+                                input_position.1,
+                            )
+                        }
+                    } else {
+                        input_position
+                    }
+                } else {
+                    crate::presentation::popup_position(
+                        anchor,
+                        pixels(candidate.width, dpi),
+                        pixels(candidate.height, dpi),
+                    )
+                };
+                Some((
                     x,
                     y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE as u32,
-                )
-                .ok()?;
-            }
-            if dpi == self.dpi.get() {
-                break;
-            }
-        }
-        Ok(())
+                    pixels(c.layout.width, dpi),
+                    pixels(c.layout.height, dpi),
+                ))
+            })
+        })
     }
     /// 将当前客户区尺寸和 DPI 同步到已创建的渲染目标。
     fn resize(&self) -> windows_core::Result<()> {
         let app = self.app.borrow();
         if let Some(target) = &app.graphics.target {
-            unsafe {
-                let mut rc = RECT::default();
-                GetClientRect(self.hwnd.get(), &mut rc).ok()?;
-                target.SetDpi(self.dpi.get() as f32, self.dpi.get() as f32);
-                target
-                    .Resize(&D2D_SIZE_U {
-                        width: (rc.right - rc.left).max(1) as u32,
-                        height: (rc.bottom - rc.top).max(1) as u32,
-                    })
-                    .ok()?;
-            }
+            d2d::resize_target(&target.target, self.hwnd.get(), self.dpi.get())?;
         }
         Ok(())
     }
@@ -484,61 +386,42 @@ impl Window {
         let mut app = self.app.borrow_mut();
         app.graphics
             .ensure_target(self.hwnd.get(), self.dpi.get())?;
-        let target = app
+        let d2d::Target { target, brush } = app
             .graphics
             .target
             .as_ref()
             .ok_or_else(|| windows_core::Error::from_hresult(E_UNEXPECTED))?;
         unsafe {
-            let brush = target.CreateSolidColorBrush(&color(0x000000), None)?;
             target.SetTextAntialiasMode(if self.antialiasing {
                 D2D1_TEXT_ANTIALIAS_MODE_DEFAULT
             } else {
                 D2D1_TEXT_ANTIALIAS_MODE_ALIASED
             });
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            target.BeginDraw();
-            let draw = DrawGuard {
-                target,
-                ended: false,
-            };
+            let draw = DrawGuard::begin(target);
             target.Clear(Some(&color(0xC0C0C0)));
             if let Some(c) = &app.content {
                 let width = c.layout.width;
                 let height = c.layout.height;
-                draw_frame(target, &brush, width, height);
+                draw_frame(target, brush, width, height);
                 if self.role == Role::Input
-                    && let Some(preedit) = &c.snapshot.preedit
+                    && let Some(preedit) = &c.preedit
                 {
                     let area = rect(PAD, PAD, width - 6.0, height - PAD);
-                    let chars: Vec<u16> = preedit.text.encode_utf16().collect();
-                    let layout = app.graphics.write.CreateTextLayout(
-                        &chars,
-                        &app.graphics.text,
-                        1_000_000.0,
-                        height - 2.0 * PAD,
-                    )?;
-                    let mut x = 0.0;
-                    let mut y = 0.0;
-                    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-                    layout
-                        .HitTestTextPosition(preedit.cursor, false, &mut x, &mut y, &mut metrics)
-                        .ok()?;
-                    let scroll = (x - (area.right - area.left - 3.0)).max(0.0);
+                    let scroll = (preedit.caret_x - (area.right - area.left - 3.0)).max(0.0);
                     target.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-                    brush.SetColor(&color(0x000000));
-                    target.DrawTextLayout(
-                        windows_numerics::Vector2 {
-                            x: area.left - scroll,
-                            y: area.top,
-                        },
-                        &layout,
-                        &brush,
+                    d2d::draw_text_layout(
+                        target,
+                        brush,
+                        &preedit.layout,
+                        area.left - scroll,
+                        area.top,
+                        0x000000,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                     brush.SetColor(&color(0x3FC0C0));
                     let scale = self.dpi.get() as f32 / 96.0;
-                    let caret_x = ((area.left + x - scroll) * scale).round() / scale;
+                    let caret_x = ((area.left + preedit.caret_x - scroll) * scale).round() / scale;
                     let caret_width = (2.0 * scale).round().max(1.0) / scale;
                     target.FillRectangle(
                         &rect(
@@ -547,53 +430,57 @@ impl Window {
                             caret_x + caret_width,
                             ((area.bottom - 1.0) * scale).round() / scale,
                         ),
-                        &brush,
+                        brush,
                     );
                     target.PopAxisAlignedClip();
                 }
                 if self.role == Role::Candidates {
-                    text(
+                    d2d::draw_text_layout(
                         target,
-                        &brush,
-                        &app.graphics.label,
-                        "数字",
-                        rect(
-                            (width - 32.0) / 2.0,
-                            height - 18.0,
-                            (width + 32.0) / 2.0,
-                            height - 4.0,
-                        ),
+                        brush,
+                        &app.graphics.label_digits,
+                        (width - 32.0) / 2.0,
+                        height - 18.0,
                         0x000080,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
                 if self.role == Role::ModeIndicator
                     && let Some(indicator) = &c.snapshot.mode_indicator
                 {
-                    text(
+                    d2d::draw_text_layout(
                         target,
-                        &brush,
-                        &app.graphics.mode_indicator,
-                        if indicator.ascii_mode { "英" } else { "中" },
-                        rect(PAD, PAD, width - PAD, height - PAD),
+                        brush,
+                        if indicator.ascii_mode {
+                            &app.graphics.mode_ascii
+                        } else {
+                            &app.graphics.mode_zh
+                        },
+                        PAD,
+                        PAD,
                         0x800080,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
                 for cell in &c.layout.cells {
                     let usable = enabled(&c.snapshot, cell.hit);
-
                     let pressed = app.gesture.pressed == Some(cell.hit);
                     let bounds = rect(cell.left, cell.top, cell.right, cell.bottom);
                     if pressed {
                         brush.SetColor(&color(0xA0A0A0));
-                        target.FillRectangle(&bounds, &brush);
+                        target.FillRectangle(&bounds, brush);
                     }
-                    let (label, rgb) = match cell.hit {
+                    match cell.hit {
                         Hit::Candidate(i) => {
-                            let item = &c.snapshot.items[i];
-                            (
-                                format!("{}:{}", i + 1, item.primary_text),
+                            d2d::draw_text_layout(
+                                target,
+                                brush,
+                                &c.candidates[i],
+                                cell.left,
+                                cell.top,
                                 if !usable { 0x808080 } else { 0x800080 },
-                            )
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
                         }
                         Hit::Previous
                         | Hit::Next
@@ -601,7 +488,7 @@ impl Window {
                         | Hit::NextDecorative => {
                             draw_arrow(
                                 target,
-                                &brush,
+                                brush,
                                 cell.left,
                                 cell.top,
                                 matches!(cell.hit, Hit::Previous | Hit::PreviousDecorative),
@@ -624,20 +511,11 @@ impl Window {
                                         cell.left + 10.0 + offset,
                                         y + 1.0 + offset,
                                     ),
-                                    &brush,
+                                    brush,
                                 );
                             }
-                            continue;
                         }
-                    };
-                    text(
-                        target,
-                        &brush,
-                        &app.graphics.text,
-                        &label,
-                        rect(cell.left, cell.top, cell.right, cell.bottom),
-                        rgb,
-                    );
+                    }
                 }
             }
             draw.finish()?;
@@ -744,10 +622,66 @@ impl Window {
         let was_hidden = self.app.borrow().content.is_none();
         {
             let mut app = self.app.borrow_mut();
+            let layout = Layout::new(snapshot.items.len(), self.role);
+            let preedit = if self.role == Role::Input
+                && let Some(preedit) = &snapshot.preedit
+            {
+                let text_layout = d2d::create_text_layout(
+                    &app.graphics.write,
+                    &preedit.text,
+                    &app.graphics.text,
+                    1_000_000.0,
+                    layout.height - 2.0 * PAD,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut caret_x = 0.0;
+                let mut caret_y = 0.0;
+                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                unsafe {
+                    text_layout
+                        .HitTestTextPosition(
+                            preedit.cursor,
+                            false,
+                            &mut caret_x,
+                            &mut caret_y,
+                            &mut metrics,
+                        )
+                        .ok()
+                        .map_err(|e| e.to_string())?;
+                }
+                Some(PreeditLayout {
+                    layout: text_layout,
+                    caret_x,
+                })
+            } else {
+                None
+            };
+            let candidates = if self.role == Role::Candidates {
+                let mut layouts = Vec::with_capacity(snapshot.items.len());
+                for (i, item) in snapshot.items.iter().enumerate() {
+                    let cell = &layout.cells[i];
+                    let label = format!("{}:{}", i + 1, item.primary_text);
+                    layouts.push(
+                        d2d::create_text_layout(
+                            &app.graphics.write,
+                            &label,
+                            &app.graphics.text,
+                            cell.right - cell.left,
+                            cell.bottom - cell.top,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                }
+                layouts
+            } else {
+                Vec::new()
+            };
             app.content = Some(Content {
                 snapshot: snapshot.clone(),
                 events: events.clone(),
-                layout: Layout::new(snapshot.items.len(), self.role),
+                layout,
+                preedit,
+                candidates,
             });
         }
         self.position().map_err(|e| e.to_string())?;
@@ -806,63 +740,8 @@ impl Window {
 impl Drop for Window {
     /// 在释放状态前解除回调指针，再停止定时器并销毁 HWND。
     fn drop(&mut self) {
-        let hwnd = self.hwnd.get();
-        if !hwnd.0.is_null() {
-            unsafe {
-                // Detach before destruction: no callback can access a dropping App.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                self.cancel();
-                let _ = KillTimer(Some(hwnd), RETRY_TIMER);
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-}
-
-/// Win32 绘制周期的 RAII 守卫，确保每次成功开始的绘制都会结束。
-struct PaintGuard {
-    /// 本次绘制所属窗口。
-    hwnd: HWND,
-    /// `BeginPaint` 填充并由 `EndPaint` 配对使用的状态。
-    ps: PAINTSTRUCT,
-}
-impl PaintGuard {
-    /// 开始一次 Win32 绘制周期；析构时配对调用 `EndPaint`。
-    unsafe fn begin(hwnd: HWND) -> Self {
-        let mut ps = PAINTSTRUCT::default();
         unsafe {
-            let _ = BeginPaint(hwnd, &mut ps);
-        }
-        Self { hwnd, ps }
-    }
-}
-impl Drop for PaintGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = EndPaint(self.hwnd, &self.ps);
-        }
-    }
-}
-/// Direct2D 绘制周期的 RAII 守卫；提前返回时尽力结束绘制。
-struct DrawGuard<'a> {
-    /// 此守卫借用的渲染目标，保证其存活至绘制周期结束。
-    target: &'a ID2D1HwndRenderTarget,
-    /// 显式 `finish` 后置位，避免析构时重复调用 `EndDraw`。
-    ended: bool,
-}
-impl DrawGuard<'_> {
-    /// 显式结束 Direct2D 绘制并返回其设备错误。
-    fn finish(mut self) -> windows_core::Result<()> {
-        self.ended = true;
-        unsafe { self.target.EndDraw(None, None).ok() }
-    }
-}
-impl Drop for DrawGuard<'_> {
-    fn drop(&mut self) {
-        if !self.ended {
-            unsafe {
-                let _ = self.target.EndDraw(None, None);
-            }
+            win32::destroy_window(self.hwnd.get(), &[RETRY_TIMER], || self.cancel());
         }
     }
 }
@@ -892,14 +771,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE as u32 {
-            let create = &*(lp.0 as *const CREATESTRUCTW);
-            let ptr = create.lpCreateParams as *const Window;
-            if ptr.is_null() {
-                return LRESULT(0);
-            }
-            (*ptr).hwnd.set(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            return LRESULT(1);
+            return win32::attach_create_param::<Window>(hwnd, lp, |window, h| {
+                window.hwnd.set(h);
+            });
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
         if let Some(window) = ptr.as_ref() {
@@ -997,15 +871,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 WM_MOUSEMOVE => {
                     let hit = window.hit(lp);
-                    window.app.borrow_mut().gesture.motion(hit);
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE as u32,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut track);
-                    window.invalidate();
+                    let changed = window.app.borrow_mut().gesture.motion(hit);
+                    win32::track_mouse_leave(hwnd);
+                    if changed {
+                        window.invalidate();
+                    }
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -1014,53 +884,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 WM_NCDESTROY => {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    window.hwnd.set(HWND::default());
+                    win32::detach_window(hwnd, &window.hwnd);
                 }
                 _ => {}
             }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
-    }
-}
-
-fn color(rgb: u32) -> D2D_COLOR_F {
-    D2D_COLOR_F {
-        r: ((rgb >> 16) & 255) as f32 / 255.0,
-        g: ((rgb >> 8) & 255) as f32 / 255.0,
-        b: (rgb & 255) as f32 / 255.0,
-        a: 1.0,
-    }
-}
-/// 构造指定边界的 Direct2D 矩形（坐标单位为 DIP）。
-fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
-/// 绘制单行 UTF-16 文本；临时编码缓冲区只在本次 Direct2D 调用期间存在。
-unsafe fn text(
-    target: &ID2D1HwndRenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    format: &IDWriteTextFormat,
-    value: &str,
-    rect: D2D_RECT_F,
-    rgb: u32,
-) {
-    let value: Vec<u16> = value.encode_utf16().collect();
-    unsafe {
-        brush.SetColor(&color(rgb));
-        target.DrawText(
-            &value,
-            format,
-            &rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
     }
 }
 

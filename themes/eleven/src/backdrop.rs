@@ -7,14 +7,11 @@
 
 use crate::d2d_bindings::{Windows, *};
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
+use weasel_theme_support::effect::{Effect, Property};
 use weasel_theme_support::windows_numerics::Vector2;
-use windows_core::{GUID, HSTRING, Interface, PCWSTR, Result, implement};
+use windows_core::{HSTRING, Interface, Result};
 
-use Windows::Foundation::{IPropertyValue, PropertyValue};
-use Windows::Graphics::Effects::{
-    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
-};
+use Windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffectSource};
 use Windows::UI::Composition::{
     CompositionBrush, CompositionEffectSourceParameter, Compositor, Desktop::DesktopWindowTarget,
     SpriteVisual,
@@ -177,94 +174,6 @@ fn d2d_color(color: crate::bindings::Color) -> Windows::UI::Color {
         R: color.R,
         G: color.G,
         B: color.B,
-    }
-}
-
-enum Property {
-    Float(f32),
-    Floats(Vec<f32>),
-    Uint(u32),
-    Bool(bool),
-}
-
-#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
-struct Effect {
-    id: GUID,
-    name: Mutex<HSTRING>,
-    properties: Vec<Property>,
-    sources: Vec<IGraphicsEffectSource>,
-}
-
-impl Effect {
-    fn source(
-        id: GUID,
-        properties: Vec<Property>,
-        sources: Vec<IGraphicsEffectSource>,
-    ) -> IGraphicsEffectSource {
-        Self {
-            id,
-            name: Mutex::new(HSTRING::new()),
-            properties,
-            sources,
-        }
-        .into()
-    }
-}
-
-impl IGraphicsEffectSource_Impl for Effect_Impl {}
-
-impl IGraphicsEffect_Impl for Effect_Impl {
-    fn Name(&self) -> Result<HSTRING> {
-        Ok(self
-            .name
-            .lock()
-            .map_err(|_| windows_core::Error::from_hresult(E_UNEXPECTED))?
-            .clone())
-    }
-
-    fn SetName(&self, value: &HSTRING) -> Result<()> {
-        *self
-            .name
-            .lock()
-            .map_err(|_| windows_core::Error::from_hresult(E_UNEXPECTED))? = value.clone();
-        Ok(())
-    }
-}
-
-impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
-    fn GetEffectId(&self) -> Result<GUID> {
-        Ok(self.id)
-    }
-
-    fn GetNamedPropertyMapping(&self, _: &PCWSTR, _: *mut u32, _: *mut i32) -> Result<()> {
-        // 属性均按 D2D 原生索引提供，无需命名属性映射。
-        Err(windows_core::Error::from_hresult(E_INVALIDARG))
-    }
-
-    fn GetPropertyCount(&self) -> Result<u32> {
-        Ok(self.properties.len() as u32)
-    }
-
-    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
-        let value = match self.properties.get(index as usize) {
-            Some(Property::Float(v)) => PropertyValue::CreateSingle(*v)?,
-            Some(Property::Floats(v)) => PropertyValue::CreateSingleArray(v)?,
-            Some(Property::Uint(v)) => PropertyValue::CreateUInt32(*v)?,
-            Some(Property::Bool(v)) => PropertyValue::CreateBoolean(*v)?,
-            None => return Err(windows_core::Error::from_hresult(E_INVALIDARG)),
-        };
-        value.cast()
-    }
-
-    fn GetSourceCount(&self) -> Result<u32> {
-        Ok(self.sources.len() as u32)
-    }
-
-    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
-        self.sources
-            .get(index as usize)
-            .cloned()
-            .ok_or_else(|| windows_core::Error::from_hresult(E_INVALIDARG))
     }
 }
 

@@ -13,31 +13,17 @@ pub const NUMBER: f32 = 40.0 * SCALE;
 /// 候选项右侧留白，单位为 DIP。
 pub const PAD: f32 = 18.0 * SCALE;
 
-/// Direct2D 设备丢失后的有限重试状态。
+/// 判断两份快照是否具有相同的布局文本输入（模式提示存在性与各候选项主/次文本）。
 ///
-/// 每次失败最多安排一次延迟重绘；成功绘制会清零连续失败计数。
-#[derive(Default)]
-pub struct Recovery {
-    /// 当前连续设备丢失次数；预算上限为三次。
-    failures: u8,
-    /// 定时重试尚未触发时为真，窗口过程据此暂缓绘制。
-    pub waiting: bool,
-}
-impl Recovery {
-    /// 记录失败；仅设备丢失且尚有预算时返回 `true` 并进入等待状态。
-    pub fn failed(&mut self, device_lost: bool) -> bool {
-        if !device_lost || self.failures >= 3 {
-            return false;
-        }
-        self.failures += 1;
-        self.waiting = true;
-        true
-    }
-    /// 记录一次成功绘制并重置失败预算与等待状态。
-    pub fn succeeded(&mut self) {
-        self.failures = 0;
-        self.waiting = false;
-    }
+/// 仅选中索引、翻页可用性或内容标识变化时返回 `true`，调用方可复用既有文本测量
+/// 与缓存的 DirectWrite 文本布局，无需重新测量。
+pub fn same_layout_content(a: &CandidateView, b: &CandidateView) -> bool {
+    a.mode_indicator.is_some() == b.mode_indicator.is_some()
+        && a.items.len() == b.items.len()
+        && a.items
+            .iter()
+            .zip(&b.items)
+            .all(|(x, y)| x.primary_text == y.primary_text && x.secondary_text == y.secondary_text)
 }
 
 /// 将 DIP 长度转换为物理像素，DPI 至少按 1 处理，结果至少为 1 像素。
@@ -167,13 +153,15 @@ impl Gesture {
     pub fn press(&mut self, hit: Option<Hit>, snapshot: &CandidateView) {
         self.pressed = hit.filter(|h| enabled(snapshot, *h));
     }
-    /// 更新悬停目标；离开按下目标后永久取消本次点击。
-    pub fn motion(&mut self, hit: Option<Hit>) {
+    /// 更新悬停目标；离开按下目标后永久取消本次点击。返回悬停状态是否发生变化。
+    pub fn motion(&mut self, hit: Option<Hit>) -> bool {
+        let changed = self.hovered != hit;
         self.hovered = hit;
         // Once the pointer leaves its pressed target, returning cannot invoke it.
         if self.pressed != hit {
             self.pressed = None;
         }
+        changed
     }
     /// 完成手势；仅同一仍启用的目标返回对应 UI 动作。
     ///
@@ -245,7 +233,8 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme_api::CandidateItem as RenderItem;
+    use crate::theme_api::{CandidateItem as RenderItem, ModeIndicator, ModeIndicatorReason};
+    use weasel_theme_support::d2d::Recovery;
     fn snapshot() -> CandidateView {
         CandidateView {
             visible: true,
@@ -371,5 +360,62 @@ mod tests {
             assert_ne!(p.disabled, p.text);
             assert_ne!(p.secondary, p.text);
         }
+    }
+
+    #[test]
+    fn motion_reports_only_hover_transitions() {
+        let s = snapshot();
+        let mut g = Gesture::default();
+        assert!(!g.motion(None));
+        assert!(g.motion(Some(Hit::Candidate(0))));
+        assert!(!g.motion(Some(Hit::Candidate(0))));
+        g.press(Some(Hit::Candidate(0)), &s);
+        assert!(!g.motion(Some(Hit::Candidate(0))));
+        assert_eq!(g.pressed, Some(Hit::Candidate(0)));
+        assert!(g.motion(Some(Hit::Next)));
+        assert_eq!(g.pressed, None);
+        assert!(!g.motion(Some(Hit::Next)));
+        assert!(g.motion(None));
+        assert!(!g.motion(None));
+    }
+
+    #[test]
+    fn same_layout_content_ignores_selection_only_changes() {
+        let mut a = snapshot();
+        a.items = vec![
+            RenderItem {
+                primary_text: "你好".into(),
+                secondary_text: "ni hao".into(),
+                enabled: true,
+            },
+            RenderItem {
+                primary_text: "世界".into(),
+                secondary_text: String::new(),
+                enabled: true,
+            },
+        ];
+        a.selected_index = 0;
+
+        let mut selection_only = a.clone();
+        selection_only.selected_index = 1;
+        selection_only.content_id = a.content_id + 1;
+        selection_only.can_page_next = !a.can_page_next;
+        assert!(same_layout_content(&a, &selection_only));
+
+        let mut primary_changed = a.clone();
+        primary_changed.items[0].primary_text = "您好".into();
+        assert!(!same_layout_content(&a, &primary_changed));
+
+        let mut secondary_changed = a.clone();
+        secondary_changed.items[1].secondary_text = "shi jie".into();
+        assert!(!same_layout_content(&a, &secondary_changed));
+
+        let mut mode_changed = a.clone();
+        mode_changed.mode_indicator = Some(ModeIndicator {
+            id: 1,
+            ascii_mode: true,
+            reason: ModeIndicatorReason::UserSwitch,
+        });
+        assert!(!same_layout_content(&a, &mode_changed));
     }
 }

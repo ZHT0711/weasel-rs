@@ -487,7 +487,10 @@ unsafe fn create_window(mode: UiMode) -> Result<HWND, String> {
         return Err("could not create renderer window".to_owned());
     }
     if mode != UiMode::Live {
-        apply_taskbar_icon(window, icon);
+        weasel_theme_support::win32::apply_taskbar_icon(
+            crate::d2d_bindings::HWND(window.0),
+            crate::d2d_bindings::HICON(icon.0),
+        );
     }
     Ok(window)
 }
@@ -501,27 +504,6 @@ unsafe fn load_weasel_icon() -> HICON {
         return HICON::default();
     }
     LoadIconW(Some(instance), w!("WEASEL_ICON"))
-}
-
-/// 同时设置预览窗口的小图标和大图标，使任务栏按钮显示 Weasel 图标。
-///
-/// 空图标是无操作；`WM_SETICON` 是任务栏图像的权威设置入口。
-unsafe fn apply_taskbar_icon(window: HWND, icon: HICON) {
-    if icon.0.is_null() {
-        return;
-    }
-    let _ = SendMessageW(
-        window,
-        WM_SETICON as u32,
-        WPARAM(ICON_SMALL as usize),
-        LPARAM(icon.0 as isize),
-    );
-    let _ = SendMessageW(
-        window,
-        WM_SETICON as u32,
-        WPARAM(ICON_BIG as usize),
-        LPARAM(icon.0 as isize),
-    );
 }
 
 /// 处理预览关闭、宿主尺寸变化和 DPI 变化，并将其余消息交给默认窗口过程。

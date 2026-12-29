@@ -10,20 +10,24 @@ use crate::{
     theme_api::EventSink,
     theme_api::{ThemeBackend, UiMode},
 };
-use logic::{Gesture, HEIGHT, Hit, Layout, NUMBER, Palette, Recovery, SCALE, enabled, pixels};
+use logic::{
+    Gesture, HEIGHT, Hit, INDICATOR_SIZE, Layout, NUMBER, Palette, SCALE, enabled, pixels,
+};
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
 };
+use weasel_theme_support::d2d::{self, DrawGuard, Recovery, color, rect};
+use weasel_theme_support::win32::{self, PaintGuard, PopupWindowConfig};
 use windows_strings::w;
 
 const CLASS: windows_strings::PCWSTR = w!("Weasel.ThemeTen.D2D");
 const RETRY_TIMER: usize = 1;
 
-/// 持有 Direct2D 工厂、DirectWrite 格式及按需创建的 HWND 绘制目标。
+/// 持有 Direct2D 工厂、DirectWrite 格式、静态文本布局及按需创建的 HWND 绘制目标。
 ///
-/// 工厂和绘制目标随窗口在 UI 线程使用；目标失效后清空并在后续绘制时重建。
+/// 工厂和绘制目标随窗口在 UI 线程使用；目标失效后连同其缓存画刷一并清空并在后续绘制时重建。
 struct Graphics {
     /// 创建 HWND 绘制目标的单线程 Direct2D 工厂。
     factory: ID2D1Factory,
@@ -35,18 +39,24 @@ struct Graphics {
     text: IDWriteTextFormat,
     /// 候选次要文本格式。
     comment: IDWriteTextFormat,
-    /// 中英文模式提示格式。
-    mode: IDWriteTextFormat,
-    /// 翻页和表情操作的图标格式。
-    icon: IDWriteTextFormat,
-    /// 与此 HWND 关联、可在设备丢失后丢弃并重建的绘制目标。
-    target: Option<ID2D1HwndRenderTarget>,
+    /// 静态“英”模式提示文本布局。
+    mode_ascii: IDWriteTextLayout,
+    /// 静态“中”模式提示文本布局。
+    mode_zh: IDWriteTextLayout,
+    /// 静态上一页图标文本布局。
+    icon_previous: IDWriteTextLayout,
+    /// 静态下一页图标文本布局。
+    icon_next: IDWriteTextLayout,
+    /// 静态表情图标文本布局。
+    icon_emoji: IDWriteTextLayout,
+    /// 与此 HWND 关联、可在设备丢失后连同画刷一并丢弃并重建的绘制目标。
+    target: Option<d2d::Target>,
 }
 
 impl Graphics {
-    /// 创建共享的 DirectWrite 工厂和本主题所需的字体格式。
+    /// 创建共享的 DirectWrite 工厂、字体格式与静态文本布局。
     ///
-    /// 字体格式创建失败会向上传播，使主题工厂能在窗口显示前回退。
+    /// 字体格式或静态布局创建失败会向上传播，使主题工厂能在窗口显示前回退。
     fn new() -> windows_core::Result<Self> {
         unsafe {
             let factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -67,77 +77,78 @@ impl Graphics {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
                 Ok(f)
             };
+            let number = format(w!("Segoe UI"), 27.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            let text = format(
+                w!("Microsoft YaHei UI"),
+                27.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let comment = format(
+                w!("Microsoft YaHei UI"),
+                20.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let mode = format(w!("Microsoft YaHei UI"), 25.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let icon = format(w!("Segoe MDL2 Assets"), 20.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let mode_ascii =
+                d2d::create_text_layout(&write, "英", &mode, INDICATOR_SIZE, INDICATOR_SIZE)?;
+            let mode_zh =
+                d2d::create_text_layout(&write, "中", &mode, INDICATOR_SIZE, INDICATOR_SIZE)?;
+            let icon_previous =
+                d2d::create_text_layout(&write, "\u{E76B}", &icon, 49.0 * SCALE, HEIGHT)?;
+            let icon_next =
+                d2d::create_text_layout(&write, "\u{E76C}", &icon, 49.0 * SCALE, HEIGHT)?;
+            let icon_emoji =
+                d2d::create_text_layout(&write, "\u{E76E}", &icon, 74.0 * SCALE, HEIGHT)?;
             Ok(Self {
                 factory,
-                number: format(w!("Segoe UI"), 27.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
-                text: format(
-                    w!("Microsoft YaHei UI"),
-                    27.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )?,
-                comment: format(
-                    w!("Microsoft YaHei UI"),
-                    20.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )?,
-                mode: format(w!("Microsoft YaHei UI"), 25.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-                icon: format(w!("Segoe MDL2 Assets"), 20.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                number,
+                text,
+                comment,
+                mode_ascii,
+                mode_zh,
+                icon_previous,
+                icon_next,
+                icon_emoji,
                 write,
                 target: None,
             })
         }
     }
-    /// 按给定格式测量文本宽度，结果以 DIP 表示并包含尾随空白。
-    ///
-    /// 调用方在内容布局阶段逐项测量，因此这里不缓存临时文本布局。
-    fn measure(&self, text: &str, format: &IDWriteTextFormat) -> windows_core::Result<f32> {
+    /// 为文本构造设备无关的 DirectWrite 布局并测量其 DIP 宽度（包含尾随空白）。
+    fn measure_layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+    ) -> windows_core::Result<(IDWriteTextLayout, f32)> {
+        let layout = d2d::create_text_layout(&self.write, text, format, 1_000_000.0, HEIGHT)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
-            let text: Vec<u16> = text.encode_utf16().collect();
-            let layout = self
-                .write
-                .CreateTextLayout(&text, format, 1_000_000.0, HEIGHT)?;
-            let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics).ok()?;
-            Ok(metrics.widthIncludingTrailingWhitespace)
         }
+        Ok((layout, metrics.widthIncludingTrailingWhitespace))
     }
-    /// 为窗口惰性创建绘制目标；已有目标由窗口的 resize/DPI 消息调整。
+    /// 为窗口惰性创建绘制目标与缓存画刷；已有目标由窗口的 resize/DPI 消息调整。
     ///
     /// 创建失败由调用方转换为主题错误或进入设备丢失恢复流程。
     fn ensure_target(&mut self, hwnd: HWND, dpi: u32) -> windows_core::Result<()> {
-        if self.target.is_none() {
-            unsafe {
-                let mut rc = RECT::default();
-                GetClientRect(hwnd, &mut rc).ok()?;
-                let properties = D2D1_RENDER_TARGET_PROPERTIES {
-                    dpiX: dpi as f32,
-                    dpiY: dpi as f32,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                self.target = Some(self.factory.CreateHwndRenderTarget(
-                    &properties,
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd,
-                        pixelSize: D2D_SIZE_U {
-                            width: (rc.right - rc.left).max(1) as u32,
-                            height: (rc.bottom - rc.top).max(1) as u32,
-                        },
-                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                    },
-                )?);
-            }
-        }
-        Ok(())
+        d2d::ensure_target(&self.factory, &mut self.target, hwnd, dpi)
     }
 }
 
-/// 一次呈现所需的不可变快照、事件发送端和预计算布局。
+/// 单个候选项预整形后的 DirectWrite 文本布局集合。
+struct CandidateLayouts {
+    /// 候选序号布局（`"1"`..`"N"`）。
+    number: IDWriteTextLayout,
+    /// 主文本布局。
+    primary: IDWriteTextLayout,
+    /// 次要注释文本布局（无注释时为 `None`）。
+    secondary: Option<IDWriteTextLayout>,
+}
+
+/// 一次呈现所需的不可变快照、事件发送端、预计算布局及缓存文本布局。
 ///
-/// `primary_widths` 与候选项按相同索引对应，用于绘制时定位次要文本。
+/// `primary_widths` 与 `candidates` 按候选项索引对应，用于在绘制时复用预整形文本。
 struct Content {
     /// 当前呈现的数据快照；索引与 `layout` 中的候选区域一致。
     snapshot: CandidateView,
@@ -146,6 +157,7 @@ struct Content {
     /// 根据文本测量宽度构造的命中与绘制几何。
     layout: Layout,
     primary_widths: Vec<f32>,
+    candidates: Vec<CandidateLayouts>,
 }
 /// 窗口 UI 状态；由 [`Window::app`] 的动态借用保护，避免回调重入时别名可变访问。
 struct App {
@@ -207,95 +219,41 @@ fn create(mode: UiMode) -> Result<Box<dyn ThemeBackend>, String> {
         positioning: Cell::new(false),
         preview,
     });
-    unsafe {
-        let instance = GetModuleHandleW(None);
-        if instance.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        // The class icon is the task-bar button icon for the preview window. The
-        // live tool window has no task-bar presence, so it is harmless there too.
-        let icon = LoadIconW(Some(instance), w!("WEASEL_ICON"));
-        let mut existing = WNDCLASSW::default();
-        if !GetClassInfoW(Some(instance), CLASS, &mut existing).as_bool() {
-            let wc = WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: CLASS,
-                lpfnWndProc: Some(wnd_proc),
-                hCursor: LoadCursorW(None, IDC_ARROW),
-                // Class icon also acts as the preview task-bar icon fallback.
-                hIcon: icon,
-                ..Default::default()
-            };
-            if wc.hCursor.0.is_null() || RegisterClassW(&wc).0 == 0 {
-                return Err(windows_core::Error::from_thread().to_string());
-            }
-        }
-        // The preview keeps the borderless strip identical to input but must be
-        // findable and closable: no WS_EX_TOOLWINDOW (task-bar button) and no
-        // WS_EX_NOACTIVATE (activatable, so it can be closed).
-        let (ex_style, title) = if preview {
-            ((WS_EX_TOPMOST) as u32, w!("Weasel-RS 皮肤预览"))
-        } else {
-            (
-                (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
-                w!("Weasel candidates"),
-            )
-        };
-        let hwnd = CreateWindowExW(
-            ex_style,
-            CLASS,
+    // The preview keeps the borderless strip identical to input but must be
+    // findable and closable: no WS_EX_TOOLWINDOW (task-bar button) and no
+    // WS_EX_NOACTIVATE (activatable, so it can be closed).
+    let (ex_style, title) = if preview {
+        (WS_EX_TOPMOST as u32, w!("Weasel-RS 皮肤预览"))
+    } else {
+        (
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
+            w!("Weasel candidates"),
+        )
+    };
+    let (hwnd, dpi) = unsafe {
+        win32::create_popup_window(PopupWindowConfig {
+            class_name: CLASS,
             title,
-            WS_POPUP | if preview { WS_SYSMENU as u32 } else { 0 },
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            Some(instance),
-            Some(Rc::as_ptr(&window).cast()),
-        );
-        if hwnd.0.is_null() {
-            return Err(windows_core::Error::from_thread().to_string());
-        }
-        window.hwnd.set(hwnd);
-        window.dpi.set(GetDpiForWindow(hwnd).max(1));
-        if preview {
-            apply_taskbar_icon(hwnd, icon);
-        }
-        // Eager initialization means the factory can fail over before first show.
-        window
-            .app
-            .borrow_mut()
-            .graphics
-            .ensure_target(hwnd, window.dpi.get())
-            .map_err(|e| e.to_string())?;
-    }
+            wnd_proc: Some(wnd_proc),
+            ex_style,
+            style: WS_POPUP | if preview { WS_SYSMENU as u32 } else { 0 },
+            owner: None,
+            param: Rc::as_ptr(&window).cast(),
+            with_icon: true,
+            taskbar_icon: preview,
+        })?
+    };
+    window.hwnd.set(hwnd);
+    window.dpi.set(dpi);
+    // Eager initialization means the factory can fail over before first show.
+    window
+        .app
+        .borrow_mut()
+        .graphics
+        .ensure_target(hwnd, window.dpi.get())
+        .map_err(|e| e.to_string())?;
     window.health()?;
     Ok(Box::new(Ten { window }))
-}
-
-/// 设置预览窗口的小图标和大图标，使任务栏按钮显示 Weasel 图标。
-///
-/// 空图标句柄不做处理；窗口类图标仍作为任务栏图标的后备值。
-unsafe fn apply_taskbar_icon(hwnd: HWND, icon: HICON) {
-    if icon.0.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON as u32,
-            WPARAM(ICON_SMALL as usize),
-            LPARAM(icon.0 as isize),
-        );
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON as u32,
-            WPARAM(ICON_BIG as usize),
-            LPARAM(icon.0 as isize),
-        );
-    }
 }
 
 impl Window {
@@ -326,83 +284,38 @@ impl Window {
     /// `SetWindowPos` 可能同步触发 DPI 消息；重入时直接返回，外层最多重算三次以
     /// 收敛显示器切换导致的 DPI 变化。无可定位内容时不移动窗口。
     fn position(&self) -> windows_core::Result<()> {
-        if self.positioning.replace(true) {
-            return Ok(());
-        }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
+        win32::position_topmost(self.hwnd.get(), &self.dpi, &self.positioning, |dpi| {
+            let app = self.app.borrow();
+            if self.preview {
+                // The preview has no caret; center the strip on the primary
+                // monitor instead of anchoring to a rect.
+                app.content.as_ref().map(|c| {
+                    let width = pixels(c.layout.width, dpi);
+                    let height = pixels(c.layout.height, dpi);
+                    let (x, y) = crate::presentation::preview_position(width, height);
+                    (x, y, width, height)
+                })
+            } else {
+                app.content.as_ref().and_then(|c| {
+                    c.snapshot
+                        .anchor
+                        .as_ref()
+                        .filter(|a| a.valid)
+                        .map(|anchor| {
+                            let width = pixels(c.layout.width, dpi);
+                            let height = pixels(c.layout.height, dpi);
+                            let (x, y) = crate::presentation::popup_position(anchor, width, height);
+                            (x, y, width, height)
+                        })
+                })
             }
-        }
-        let _reset = Reset(&self.positioning);
-        // Moving between monitors may synchronously change DPI. Recompute once
-        // that call returns, with a finite bound for pathological monitor layouts.
-        for _ in 0..3 {
-            let dpi = self.dpi.get();
-            let bounds = {
-                let app = self.app.borrow();
-                if self.preview {
-                    // The preview has no caret; center the strip on the primary
-                    // monitor instead of anchoring to a rect.
-                    app.content.as_ref().map(|c| {
-                        let width = pixels(c.layout.width, dpi);
-                        let height = pixels(c.layout.height, dpi);
-                        let (x, y) = crate::presentation::preview_position(width, height);
-                        (x, y, width, height)
-                    })
-                } else {
-                    app.content.as_ref().and_then(|c| {
-                        c.snapshot
-                            .anchor
-                            .as_ref()
-                            .filter(|a| a.valid)
-                            .map(|anchor| {
-                                let width = pixels(c.layout.width, dpi);
-                                let height = pixels(c.layout.height, dpi);
-                                let (x, y) =
-                                    crate::presentation::popup_position(anchor, width, height);
-                                (x, y, width, height)
-                            })
-                    })
-                }
-            };
-            let Some((x, y, width, height)) = bounds else {
-                return Ok(());
-            };
-            unsafe {
-                SetWindowPos(
-                    self.hwnd.get(),
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE as u32,
-                )
-                .ok()?;
-            }
-            if dpi == self.dpi.get() {
-                break;
-            }
-        }
-        Ok(())
+        })
     }
     /// 将 Direct2D 目标的 DPI 和像素尺寸同步到当前客户区。
     fn resize(&self) -> windows_core::Result<()> {
         let app = self.app.borrow();
         if let Some(target) = &app.graphics.target {
-            unsafe {
-                let mut rc = RECT::default();
-                GetClientRect(self.hwnd.get(), &mut rc).ok()?;
-                target.SetDpi(self.dpi.get() as f32, self.dpi.get() as f32);
-                target
-                    .Resize(&D2D_SIZE_U {
-                        width: (rc.right - rc.left).max(1) as u32,
-                        height: (rc.bottom - rc.top).max(1) as u32,
-                    })
-                    .ok()?;
-            }
+            d2d::resize_target(&target.target, self.hwnd.get(), self.dpi.get())?;
         }
         Ok(())
     }
@@ -433,49 +346,48 @@ impl Window {
         let mut app = self.app.borrow_mut();
         app.graphics
             .ensure_target(self.hwnd.get(), self.dpi.get())?;
-        let target = app
+        let d2d::Target { target, brush } = app
             .graphics
             .target
             .as_ref()
             .ok_or_else(|| windows_core::Error::from_hresult(E_UNEXPECTED))?;
         let p = app.palette;
         unsafe {
-            // Allocate fallible resources before BeginDraw; EndDraw is RAII too.
-            let brush = target.CreateSolidColorBrush(&color(p.text), None)?;
-            target.BeginDraw();
-            let draw = DrawGuard {
-                target,
-                ended: false,
-            };
+            let draw = DrawGuard::begin(target);
             target.Clear(Some(&color(p.background)));
             if let Some(c) = &app.content {
                 if let Some(indicator) = &c.snapshot.mode_indicator {
-                    text(
+                    d2d::draw_text_layout(
                         target,
-                        &brush,
-                        &app.graphics.mode,
-                        if indicator.ascii_mode { "英" } else { "中" },
-                        rect(0.0, 0.0, c.layout.width, c.layout.height),
+                        brush,
+                        if indicator.ascii_mode {
+                            &app.graphics.mode_ascii
+                        } else {
+                            &app.graphics.mode_zh
+                        },
+                        0.0,
+                        0.0,
                         p.text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
                 for cell in &c.layout.cells {
                     let selected = matches!(cell.hit, Hit::Candidate(i) if i == c.snapshot.selected_index as usize);
                     let usable = enabled(&c.snapshot, cell.hit);
-                    let rect = rect(cell.left, 0.0, cell.right, c.layout.height);
+                    let bounds = rect(cell.left, 0.0, cell.right, c.layout.height);
                     if selected || (usable && app.gesture.hovered == Some(cell.hit)) {
                         brush.SetColor(&color(if selected { p.active } else { p.hover }));
-                        target.FillRectangle(&rect, &brush);
+                        target.FillRectangle(&bounds, brush);
                     }
                     match cell.hit {
                         Hit::Candidate(i) => {
-                            let item = &c.snapshot.items[i];
-                            text(
+                            let layouts = &c.candidates[i];
+                            d2d::draw_text_layout(
                                 target,
-                                &brush,
-                                &app.graphics.number,
-                                &(i + 1).to_string(),
-                                rect_with(rect, cell.left, cell.left + NUMBER - 8.0 * SCALE),
+                                brush,
+                                &layouts.number,
+                                cell.left,
+                                0.0,
                                 if !usable {
                                     p.disabled
                                 } else if selected {
@@ -483,46 +395,43 @@ impl Window {
                                 } else {
                                     p.secondary
                                 },
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             );
-                            text(
+                            d2d::draw_text_layout(
                                 target,
-                                &brush,
-                                &app.graphics.text,
-                                &item.primary_text,
-                                rect_with(rect, cell.left + NUMBER, cell.right - logic::PAD),
+                                brush,
+                                &layouts.primary,
+                                cell.left + NUMBER,
+                                0.0,
                                 if usable { p.text } else { p.disabled },
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             );
-                            if !item.secondary_text.is_empty() {
-                                text(
+                            if let Some(secondary) = &layouts.secondary {
+                                d2d::draw_text_layout(
                                     target,
-                                    &brush,
-                                    &app.graphics.comment,
-                                    &item.secondary_text,
-                                    rect_with(
-                                        rect,
-                                        cell.left + NUMBER + c.primary_widths[i] + 8.0 * SCALE,
-                                        cell.right - logic::PAD,
-                                    ),
+                                    brush,
+                                    secondary,
+                                    cell.left + NUMBER + c.primary_widths[i] + 8.0 * SCALE,
+                                    0.0,
                                     if usable { p.secondary } else { p.disabled },
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                 );
                             }
                         }
                         hit => {
-                            let glyph = match hit {
-                                Hit::Previous => "\u{E76B}",
-                                Hit::Next => "\u{E76C}",
-                                _ => "\u{E76E}",
+                            let icon = match hit {
+                                Hit::Previous => &app.graphics.icon_previous,
+                                Hit::Next => &app.graphics.icon_next,
+                                _ => &app.graphics.icon_emoji,
                             };
-                            let mut icon_rect = rect;
-                            icon_rect.top -= 2.0 * SCALE;
-                            icon_rect.bottom -= 2.0 * SCALE;
-                            text(
+                            d2d::draw_text_layout(
                                 target,
-                                &brush,
-                                &app.graphics.icon,
-                                glyph,
-                                icon_rect,
+                                brush,
+                                icon,
+                                cell.left,
+                                -2.0 * SCALE,
                                 if usable { p.text } else { p.disabled },
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             );
                         }
                     }
@@ -532,7 +441,7 @@ impl Window {
                     if matches!(cell.hit, Hit::Previous | Hit::Emoji) {
                         target.FillRectangle(
                             &rect(cell.left, 0.0, cell.left + SCALE, c.layout.height),
-                            &brush,
+                            brush,
                         );
                     }
                 }
@@ -547,7 +456,7 @@ impl Window {
                     rect(0.0, 0.0, SCALE, c.layout.height),
                     rect(c.layout.width - SCALE, 0.0, c.layout.width, c.layout.height),
                 ] {
-                    target.FillRectangle(&edge, &brush);
+                    target.FillRectangle(&edge, brush);
                 }
             }
             draw.finish()?;
@@ -626,38 +535,91 @@ impl Window {
             self.hide();
             return Ok(());
         }
+        let reused = {
+            let mut app = self.app.borrow_mut();
+            if let Some(content) = app.content.as_mut()
+                && logic::same_layout_content(&content.snapshot, snapshot)
+            {
+                content.snapshot = snapshot.clone();
+                content.events = events.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if reused {
+            self.position().map_err(|e| e.to_string())?;
+            self.invalidate();
+            return self.health();
+        }
         let was_hidden = self.app.borrow().content.is_none();
         {
             let mut app = self.app.borrow_mut();
-            let mut primary_widths = Vec::with_capacity(snapshot.items.len());
-            let mut widths = Vec::with_capacity(snapshot.items.len());
-            for item in &snapshot.items {
-                let primary = app
-                    .graphics
-                    .measure(&item.primary_text, &app.graphics.text)
-                    .map_err(|e| e.to_string())?;
-                let secondary = if item.secondary_text.is_empty() {
-                    0.0
-                } else {
-                    8.0 * SCALE
-                        + app
-                            .graphics
-                            .measure(&item.secondary_text, &app.graphics.comment)
-                            .map_err(|e| e.to_string())?
-                };
-                primary_widths.push(primary);
-                widths.push(primary + secondary);
-            }
-            let layout = if snapshot.mode_indicator.is_some() {
-                Layout::mode_indicator()
+            let (layout, primary_widths, candidates) = if snapshot.mode_indicator.is_some() {
+                (Layout::mode_indicator(), Vec::new(), Vec::new())
             } else {
-                Layout::new(widths)
+                let mut primary_widths = Vec::with_capacity(snapshot.items.len());
+                let mut widths = Vec::with_capacity(snapshot.items.len());
+                let mut candidates = Vec::with_capacity(snapshot.items.len());
+                for (index, item) in snapshot.items.iter().enumerate() {
+                    let number = d2d::create_text_layout(
+                        &app.graphics.write,
+                        &(index + 1).to_string(),
+                        &app.graphics.number,
+                        NUMBER - 8.0 * SCALE,
+                        HEIGHT,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let (primary_layout, primary) = app
+                        .graphics
+                        .measure_layout(&item.primary_text, &app.graphics.text)
+                        .map_err(|e| e.to_string())?;
+                    let (secondary_layout, secondary) = if item.secondary_text.is_empty() {
+                        (None, 0.0)
+                    } else {
+                        let (layout, width) = app
+                            .graphics
+                            .measure_layout(&item.secondary_text, &app.graphics.comment)
+                            .map_err(|e| e.to_string())?;
+                        (Some(layout), 8.0 * SCALE + width)
+                    };
+                    primary_widths.push(primary);
+                    widths.push(primary + secondary);
+                    candidates.push(CandidateLayouts {
+                        number,
+                        primary: primary_layout,
+                        secondary: secondary_layout,
+                    });
+                }
+                let layout = Layout::new(widths);
+                for (index, cand) in candidates.iter().enumerate() {
+                    let cell = &layout.cells[index];
+                    let primary_box = ((cell.right - logic::PAD) - (cell.left + NUMBER)).max(0.0);
+                    unsafe {
+                        cand.primary
+                            .SetMaxWidth(primary_box)
+                            .ok()
+                            .map_err(|e| e.to_string())?;
+                        if let Some(secondary) = &cand.secondary {
+                            let secondary_left =
+                                cell.left + NUMBER + primary_widths[index] + 8.0 * SCALE;
+                            let secondary_box =
+                                ((cell.right - logic::PAD) - secondary_left).max(0.0);
+                            secondary
+                                .SetMaxWidth(secondary_box)
+                                .ok()
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                (layout, primary_widths, candidates)
             };
             app.content = Some(Content {
                 snapshot: snapshot.clone(),
                 events: events.clone(),
                 layout,
                 primary_widths,
+                candidates,
             });
         }
         self.position().map_err(|e| e.to_string())?;
@@ -705,59 +667,8 @@ impl Window {
 impl Drop for Window {
     /// 先清除回调指针，再释放捕获、定时器和 HWND，避免回调访问正在析构的状态。
     fn drop(&mut self) {
-        let hwnd = self.hwnd.get();
-        if !hwnd.0.is_null() {
-            unsafe {
-                // Detach before destruction: no callback can access a dropping App.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                self.cancel();
-                let _ = KillTimer(Some(hwnd), RETRY_TIMER);
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-}
-
-struct PaintGuard {
-    hwnd: HWND,
-    ps: PAINTSTRUCT,
-}
-impl PaintGuard {
-    /// 开始一次 WM_PAINT 区域处理；析构时与之配对调用 `EndPaint`。
-    unsafe fn begin(hwnd: HWND) -> Self {
-        let mut ps = PAINTSTRUCT::default();
         unsafe {
-            let _ = BeginPaint(hwnd, &mut ps);
-        }
-        Self { hwnd, ps }
-    }
-}
-impl Drop for PaintGuard {
-    /// 即使绘制提前返回，也结束 Windows 的绘制事务。
-    fn drop(&mut self) {
-        unsafe {
-            let _ = EndPaint(self.hwnd, &self.ps);
-        }
-    }
-}
-struct DrawGuard<'a> {
-    target: &'a ID2D1HwndRenderTarget,
-    ended: bool,
-}
-impl DrawGuard<'_> {
-    /// 显式结束 Direct2D 绘制，并将设备错误交给调用方。
-    fn finish(mut self) -> windows_core::Result<()> {
-        self.ended = true;
-        unsafe { self.target.EndDraw(None, None).ok() }
-    }
-}
-impl Drop for DrawGuard<'_> {
-    /// 尚未显式结束时尽力配对 `EndDraw`，避免遗留未完成的绘制事务。
-    fn drop(&mut self) {
-        if !self.ended {
-            unsafe {
-                let _ = self.target.EndDraw(None, None);
-            }
+            win32::destroy_window(self.hwnd.get(), &[RETRY_TIMER], || self.cancel());
         }
     }
 }
@@ -788,14 +699,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE as u32 {
-            let create = &*(lp.0 as *const CREATESTRUCTW);
-            let ptr = create.lpCreateParams as *const Window;
-            if ptr.is_null() {
-                return LRESULT(0);
-            }
-            (*ptr).hwnd.set(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            return LRESULT(1);
+            return win32::attach_create_param::<Window>(hwnd, lp, |window, h| {
+                window.hwnd.set(h);
+            });
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
         if let Some(window) = ptr.as_ref() {
@@ -892,15 +798,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 WM_MOUSEMOVE => {
                     let hit = window.hit(lp);
-                    window.app.borrow_mut().gesture.motion(hit);
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE as u32,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut track);
-                    window.invalidate();
+                    let changed = window.app.borrow_mut().gesture.motion(hit);
+                    win32::track_mouse_leave(hwnd);
+                    if changed {
+                        window.invalidate();
+                    }
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -909,60 +811,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 WM_NCDESTROY => {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    window.hwnd.set(HWND::default());
+                    win32::detach_window(hwnd, &window.hwnd);
                 }
                 _ => {}
             }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
-    }
-}
-
-/// 将 `0xRRGGBB` 转为不透明的 Direct2D 浮点颜色。
-fn color(rgb: u32) -> D2D_COLOR_F {
-    D2D_COLOR_F {
-        r: ((rgb >> 16) & 255) as f32 / 255.0,
-        g: ((rgb >> 8) & 255) as f32 / 255.0,
-        b: (rgb & 255) as f32 / 255.0,
-        a: 1.0,
-    }
-}
-/// 按 DIP 坐标构造 Direct2D 矩形。
-fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
-/// 保留矩形的垂直范围，仅替换水平边界。
-fn rect_with(mut rect: D2D_RECT_F, left: f32, right: f32) -> D2D_RECT_F {
-    rect.left = left;
-    rect.right = right;
-    rect
-}
-/// 设置画刷颜色并在给定裁剪矩形内绘制单行 UTF-16 文本。
-unsafe fn text(
-    target: &ID2D1HwndRenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    format: &IDWriteTextFormat,
-    value: &str,
-    rect: D2D_RECT_F,
-    rgb: u32,
-) {
-    let value: Vec<u16> = value.encode_utf16().collect();
-    unsafe {
-        brush.SetColor(&color(rgb));
-        target.DrawText(
-            &value,
-            format,
-            &rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
     }
 }
 
