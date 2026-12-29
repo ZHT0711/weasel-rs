@@ -33,6 +33,7 @@ impl State {
         &mut self,
         ui: &SettingsWindow,
         update_directory: &Path,
+        broker: &broker::Handle,
         apply: bool,
         mut warnings: Vec<String>,
     ) {
@@ -66,20 +67,23 @@ impl State {
                     dir.unwrap_or(Path::new(default.as_str())) != Path::new(active.as_str())
                 })
         };
+        const UPDATE_RESTART_NOTICE: &str =
+            "自动检查更新设置已保存，从菜单中退出小狼毫并重新启动后生效。";
         if apply && (config_changed || !update_changed || pending_directory()) {
             let snapshot = weasel_common::settings::ConfigSnapshot::new(self.document.effective());
-            messages.push(match broker::request_restart(snapshot.apply_stamp()) {
+            let stamp = snapshot.apply_stamp();
+            let suffix = update_changed.then(|| UPDATE_RESTART_NOTICE.to_owned());
+            messages.push(match broker::request_restart(stamp) {
                 Ok(()) => {
                     ui.set_active_directory(Default::default());
                     ui.set_directory_status("正在确认应用结果…".into());
-                    let weak = ui.as_weak();
-                    const FIRST_STATUS_CHECK: Duration = Duration::from_millis(100);
-                    slint::Timer::single_shot(FIRST_STATUS_CHECK, move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.invoke_refresh_directory();
-                        }
-                    });
-                    "已发送应用请求。请在“用户方案文件夹”查看当前使用的路径。".to_owned()
+                    if broker.track_apply(stamp, suffix) {
+                        ui.set_applying(true);
+                        "正在应用设置…".to_owned()
+                    } else {
+                        ui.set_applying(false);
+                        "已发送应用请求，但无法跟踪应用状态。请检查服务状态。".to_owned()
+                    }
                 }
                 Err(error) => format!("未能请求应用普通配置：{error}"),
             });
@@ -88,8 +92,7 @@ impl State {
             messages.push("已保存。点击“保存并应用”或重新启动小狼毫后生效。".to_owned());
         }
         if update_changed {
-            messages
-                .push("自动检查更新设置已保存，从菜单中退出小狼毫并重新启动后生效。".to_owned());
+            messages.push(UPDATE_RESTART_NOTICE.to_owned());
         }
         if messages.is_empty() {
             messages.push("没有需要保存的修改。".to_owned());
@@ -112,6 +115,7 @@ pub fn install(
     window: &SettingsWindow,
     state: Rc<RefCell<Option<State>>>,
     update_directory: std::path::PathBuf,
+    broker: broker::Handle,
 ) {
     const SAVE_LIMIT: Duration = Duration::from_secs(8);
     let weak = window.as_weak();
@@ -124,6 +128,7 @@ pub fn install(
         };
         if !ui.get_editable()
             || ui.get_picking_directory()
+            || (apply && ui.get_applying())
             || !current.invalid.is_empty()
             || !current.module_errors.is_empty()
         {
@@ -137,7 +142,7 @@ pub fn install(
             }
         };
         if current.changed.is_empty() {
-            current.finish_save(&ui, &update_directory, apply, warnings);
+            current.finish_save(&ui, &update_directory, &broker, apply, warnings);
             return;
         }
         // 离线设备的系统调用可能超过超时上限，同一时间只保留一个探测任务。
@@ -171,6 +176,7 @@ pub fn install(
         let weak = ui.as_weak();
         let state = state.clone();
         let update_directory = update_directory.clone();
+        let broker = broker.clone();
         if let Err(error) = slint::spawn_local(async move {
             let prepared = rx.recv().await.unwrap_or_else(|_| {
                 Err("磁盘操作超时或中断，未替换配置。请检查目录后重试。".into())
@@ -182,7 +188,7 @@ pub fn install(
                 return;
             };
             match prepared.and_then(|save| current.document.commit(save)) {
-                Ok(()) => current.finish_save(&ui, &update_directory, apply, warnings),
+                Ok(()) => current.finish_save(&ui, &update_directory, &broker, apply, warnings),
                 Err(error) => ui.set_status(format!("保存失败：{error}").into()),
             }
         }) {

@@ -26,12 +26,11 @@ use connection::Outgoing;
 /// 每个已接入客户端占用一个独立管道实例。`accept` 返回连接前会先创建下一个实例，
 /// 以便监听端点持续可用。取消正在等待的 `accept` 不会丢弃缓存实例或其上正在连接的客户端。
 ///
-/// 监听器本身不提供身份认证；使用 [`RpcServer::with_role`] 可严格限制协议角色，
-/// 而 [`RpcServer::new`] 为兼容现有调用方还允许未指定角色。
+/// 监听器本身不提供身份认证；使用 [`RpcServer::with_role`] 或 [`RpcServer::server_control`]
+/// 可严格限制协议角色。
 pub struct RpcServer {
     instance_id: u64,
     role: PeerRole,
-    allow_unspecified_peer: bool,
     listener: PipeListener,
 }
 
@@ -58,17 +57,6 @@ impl Drop for RpcConnection {
 }
 
 impl RpcServer {
-    /// 创建服务端角色的监听器，并允许未指定角色的现有调用方。
-    ///
-    /// 管道名由调用方提供；实例 ID 在本监听器生命周期内保持不变。若需拒绝未声明角色的
-    /// 客户端或使用其他协议角色，请改用 [`Self::with_role`]。
-    pub fn new(pipe_name: impl Into<String>) -> Self {
-        let mut server = Self::with_role(pipe_name, PeerRole::Server);
-        // Compatibility for existing raw/test clients using RpcClient::connect.
-        server.allow_unspecified_peer = true;
-        server
-    }
-
     /// 创建指定协议角色的严格监听器。
     ///
     /// 角色决定可接受的对端角色和消息种类，但角色由对端在握手中自报，不能用于认证。
@@ -96,7 +84,6 @@ impl RpcServer {
     ) -> Self {
         Self {
             role,
-            allow_unspecified_peer: false,
             instance_id: (std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -126,7 +113,6 @@ impl RpcServer {
             self.instance_id,
             self.role,
             self.listener.access(),
-            self.allow_unspecified_peer,
         ))
     }
 
@@ -145,9 +131,8 @@ impl RpcConnection {
         instance_id: u64,
         role: PeerRole,
         access: PipeAccess,
-        allow_unspecified_peer: bool,
     ) -> Self {
-        let connection = connection::spawn(pipe, instance_id, role, access, allow_unspecified_peer);
+        let connection = connection::spawn(pipe, instance_id, role, access);
         Self {
             client_executable: connection.client_executable,
             activity: connection.activity,

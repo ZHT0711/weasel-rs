@@ -1,15 +1,18 @@
 use std::time::Duration;
 mod support;
 use support::{ClientProtocol as _, ConnectionProtocol as _};
-use weasel_common::rpc::{RpcClient, RpcServer};
+use weasel_common::{
+    message::PeerRole,
+    rpc::{RpcClient, RpcServer},
+};
 
 #[tokio::test]
 async fn stale_eviction_waits_for_request_and_reply_then_notifies_disconnect() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let pipe = format!(r"\\.\pipe\weasel-eviction-{}", std::process::id());
-        let server = RpcServer::new(&pipe);
+        let server = RpcServer::with_role(&pipe, PeerRole::Server);
         server.bind().await.unwrap();
-        let client = RpcClient::connect(&pipe).await.unwrap();
+        let client = RpcClient::connect_as(&pipe, PeerRole::Tip).await.unwrap();
         let connection = server.accept().await.unwrap();
         let ping = tokio::spawn({
             let client = client.clone();

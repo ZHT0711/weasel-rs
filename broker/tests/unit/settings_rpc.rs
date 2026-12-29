@@ -181,8 +181,15 @@ fn concurrent_queries_and_role_restrictions() {
             assert!(
                 matches!(result.payload, Some(Payload::UserDirectory(dir)) if dir.path.is_empty())
             );
+            let apply_query = Payload::QueryApplyStatus(Default::default());
+            let apply_result = settings.0.request(apply_query.clone()).await.unwrap();
+            assert!(matches!(
+                apply_result.payload,
+                Some(Payload::ApplyStatus(_))
+            ));
             assert!(settings.query_config(".", true).await.is_err());
             assert!(engine.0.request(query).await.is_err());
+            assert!(engine.0.request(apply_query).await.is_err());
             assert_eq!(
                 b.query_config(".", false).await.unwrap().unwrap()["theme"],
                 "eleven"

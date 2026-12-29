@@ -306,12 +306,16 @@ fn handle_command(window: HWND, command: u32, stamp: isize) {
         command_menu::SYNC => begin_operation(window, Operation::RimeTask(RimeTask::Sync)),
         command_menu::RESTART => {
             if operations::is_busy() {
-                show_dialog(
-                    window,
-                    "暂时无法应用设置",
-                    "服务正在执行其他操作。请稍后再点“保存并应用”。",
-                    TaskDialogIcon::Warning,
-                );
+                if stamp != 0 {
+                    operations::record_rejected_busy(stamp);
+                } else {
+                    show_dialog(
+                        window,
+                        "暂时无法应用设置",
+                        "服务正在执行其他操作。请稍后再点“保存并应用”。",
+                        TaskDialogIcon::Warning,
+                    );
+                }
             } else {
                 begin_operation_for(window, Operation::Restart, stamp);
             }

@@ -5,13 +5,15 @@ use std::time::Duration;
 async fn cancelled_requests_remove_pending_and_last_clone_drop_closes_pipe() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let name = format!(r"\\.\pipe\weasel-cancel-pending-{}", std::process::id());
-        let server = super::super::RpcServer::new(&name);
+        let server = super::super::RpcServer::with_role(&name, crate::message::PeerRole::Server);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), server.accept())
                 .await
                 .is_err()
         );
-        let client = RpcClient::connect(&name).await.unwrap();
+        let client = RpcClient::connect_as(&name, crate::message::PeerRole::Tip)
+            .await
+            .unwrap();
         let connection = server.accept().await.unwrap();
         let drain = tokio::spawn(async move {
             let mut received = 0;

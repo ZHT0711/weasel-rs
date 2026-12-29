@@ -149,3 +149,24 @@ fn rejects_request_event_confusion_and_missing_key_token() {
         .is_err()
     );
 }
+
+#[test]
+fn apply_status_round_trip() {
+    let query = m::Envelope {
+        request_id: 7,
+        payload: Some(P::QueryApplyStatus(m::QueryApplyStatus {})),
+    };
+    let bytes = pack(&query).unwrap().encode_to_vec();
+    assert_eq!(unpack(decode(&bytes).unwrap()).unwrap(), query);
+
+    let response = m::Envelope {
+        request_id: 7,
+        payload: Some(P::ApplyStatus(m::ApplyStatus {
+            stamp: 42,
+            state: m::apply_status::State::Failed as i32,
+            message: "apply failed".into(),
+        })),
+    };
+    let bytes = pack(&response).unwrap().encode_to_vec();
+    assert_eq!(unpack(decode(&bytes).unwrap()).unwrap(), response);
+}

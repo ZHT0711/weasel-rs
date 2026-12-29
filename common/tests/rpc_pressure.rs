@@ -2,7 +2,7 @@ use std::time::Duration;
 mod support;
 use support::{ClientProtocol as _, ConnectionProtocol as _};
 use weasel_common::{
-    message::{Envelope, LogEvent, envelope::Payload},
+    message::{Envelope, LogEvent, PeerRole, envelope::Payload},
     rpc::{RpcClient, RpcError, RpcServer},
 };
 
@@ -10,13 +10,13 @@ use weasel_common::{
 async fn full_writer_queue_fails_one_peer_without_blocking_control_connection() {
     tokio::time::timeout(Duration::from_secs(4), async {
         let name = format!(r"\\.\pipe\weasel-pressure-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), server.accept())
                 .await
                 .is_err()
         );
-        let slow = RpcClient::connect(&name).await.unwrap();
+        let slow = RpcClient::connect_as(&name, PeerRole::Tip).await.unwrap();
         let connection = server.accept().await.unwrap();
         let mut overloaded = false;
         // No yielding: model the producer outpacing a blocked pipe writer.
@@ -37,7 +37,7 @@ async fn full_writer_queue_fails_one_peer_without_blocking_control_connection() 
             }
         }
         assert!(overloaded);
-        let control = RpcClient::connect(&name).await.unwrap();
+        let control = RpcClient::connect_as(&name, PeerRole::Tip).await.unwrap();
         let connection = server.accept().await.unwrap();
         let service = tokio::spawn(async move {
             let request = connection.recv().await.unwrap().unwrap();

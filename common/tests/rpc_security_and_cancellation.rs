@@ -217,7 +217,7 @@ async fn role_operation_allowlists_and_response_rejection() {
 #[tokio::test]
 async fn hello_instance_is_stable_across_connections() {
     timeout(DEADLINE, async {
-        let server = RpcServer::new(name("hello-instance"));
+        let server = RpcServer::with_role(name("hello-instance"), PeerRole::Server);
         assert!(timeout(CANCEL, server.accept()).await.is_err());
         let mut first = ClientOptions::new().open(server.pipe_name()).unwrap();
         let _first_connection = server.accept().await.unwrap();
@@ -233,7 +233,7 @@ async fn hello_instance_is_stable_across_connections() {
 #[tokio::test]
 async fn business_before_hello_is_rejected_and_closes_connection() {
     timeout(DEADLINE, async {
-        let server = RpcServer::new(name("missing-hello"));
+        let server = RpcServer::with_role(name("missing-hello"), PeerRole::Server);
         assert!(timeout(CANCEL, server.accept()).await.is_err());
         let mut client = ClientOptions::new().open(server.pipe_name()).unwrap();
         let connection = server.accept().await.unwrap();
@@ -293,11 +293,11 @@ async fn refuses_preexisting_listener_and_competing_rpc_listener() {
     timeout(DEADLINE, async {
         let name = name("first-instance");
         let occupied = ServerOptions::new().create(&name).unwrap();
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         assert!(matches!(server.accept().await, Err(RpcError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied));
         drop(occupied);
         let (_client, _connection) = pair(&server).await;
-        let competitor = RpcServer::new(&name);
+        let competitor = RpcServer::with_role(&name, PeerRole::Server);
         assert!(matches!(competitor.accept().await, Err(RpcError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied));
         // First-instance protection does not prevent our own additional clients.
         let _second = ClientOptions::new().open(&name).unwrap();
@@ -392,7 +392,7 @@ async fn server_control_pipe_keeps_its_logon_private_acl() {
 #[tokio::test]
 async fn cancelling_recv_preserves_partial_header_body_and_following_frame() {
     timeout(DEADLINE, async {
-        let server = RpcServer::new(name("cancel-recv"));
+        let server = RpcServer::with_role(name("cancel-recv"), PeerRole::Server);
         let (mut client, connection) = pair(&server).await;
         for (id, split) in [(1, 1), (2, 3), (3, 5)] {
             let bytes = frame(id);
@@ -422,7 +422,7 @@ async fn cancelling_recv_preserves_partial_header_body_and_following_frame() {
 async fn truncated_frame_fails_only_its_connection() {
     timeout(DEADLINE, async {
         for (index, split) in [(0, 2), (1, 5)] {
-            let server = RpcServer::new(name(&format!("truncated-{index}")));
+            let server = RpcServer::with_role(name(&format!("truncated-{index}")), PeerRole::Server);
             let (mut broken, broken_connection) = pair(&server).await;
             let mut healthy = ClientOptions::new().open(server.pipe_name()).unwrap();
             let healthy_connection = server.accept().await.unwrap();
@@ -441,7 +441,7 @@ async fn truncated_frame_fails_only_its_connection() {
 #[tokio::test]
 async fn simultaneous_connections_keep_frames_and_disconnects_isolated() {
     timeout(DEADLINE, async {
-        let server = RpcServer::new(name("isolation"));
+        let server = RpcServer::with_role(name("isolation"), PeerRole::Server);
         let (mut first, first_connection) = pair(&server).await;
         let mut second = ClientOptions::new().open(server.pipe_name()).unwrap();
         let second_connection = server.accept().await.unwrap();

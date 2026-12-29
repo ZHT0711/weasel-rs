@@ -22,6 +22,7 @@ export component SettingsWindow inherits Window {
     in property <bool> picking-directory;
     in property <string> status;
     in property <bool> editable;
+    in property <bool> applying: false;
     in property <bool> dirty;
     in property <[SettingField]> fields;
     in property <[SettingField]> visible-fields;
@@ -300,7 +301,7 @@ export component SettingsWindow inherits Window {
         Text { text: root.status; wrap: word-wrap; }
         HorizontalBox {
             Button { text: "仅保存"; enabled: root.editable && root.dirty && !root.invalid && !root.picking-directory; clicked => { root.save(false); } }
-            Button { text: "保存并应用"; enabled: root.editable && !root.invalid && !root.picking-directory; clicked => { root.save(true); } }
+            Button { text: root.applying ? "正在应用…" : "保存并应用"; enabled: root.editable && !root.invalid && !root.picking-directory && !root.applying; clicked => { root.save(true); } }
             Button { text: "关闭"; clicked => { root.request-close(); } }
         }
     }

@@ -4,7 +4,7 @@ mod support;
 use support::{ClientProtocol as _, ConnectionProtocol as _};
 
 use weasel_common::{
-    message::envelope::Payload,
+    message::{PeerRole, envelope::Payload},
     rpc::{RpcClient, RpcError, RpcServer},
 };
 
@@ -15,9 +15,9 @@ async fn key_replies_push_commits_and_context_commands_share_wire_order() {
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         let name = format!(r"\\.\pipe\weaselrs-ordered-context-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         let accept = tokio::spawn(async move { (server.accept().await.unwrap(), server) });
-        let client = connect_with_retry(&name).await.unwrap();
+        let client = connect_with_retry(&name, PeerRole::Tip).await.unwrap();
         let (connection, _server) = accept.await.unwrap();
         let token = ContextToken {
             context_id: 8,
@@ -117,9 +117,9 @@ async fn key_replies_push_commits_and_context_commands_share_wire_order() {
 async fn disconnected_client_rejects_new_requests_and_reconnects() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let name = format!(r"\\.\pipe\weaselrs-disconnect-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         let accept = tokio::spawn(async move { (server.accept().await.unwrap(), server) });
-        let client = connect_with_retry(&name).await.unwrap();
+        let client = connect_with_retry(&name, PeerRole::Tip).await.unwrap();
         let (connection, server) = accept.await.unwrap();
         drop(connection);
         while client.is_connected() {
@@ -142,7 +142,7 @@ async fn disconnected_client_rejects_new_requests_and_reconnects() {
             client.shutdown("after EOF").await,
             Err(RpcError::Disconnected)
         ));
-        let fresh = RpcClient::connect(&name).await.unwrap();
+        let fresh = RpcClient::connect_as(&name, PeerRole::Tip).await.unwrap();
         let connection = server.accept().await.unwrap();
         let reply = tokio::spawn(async move {
             let request = connection.recv().await.unwrap().unwrap();
@@ -166,9 +166,9 @@ async fn disconnected_client_rejects_new_requests_and_reconnects() {
 async fn closing_connection_wakes_pending_request() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let name = format!(r"\\.\pipe\weaselrs-pending-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         let accept = tokio::spawn(async move { (server.accept().await.unwrap(), server) });
-        let client = connect_with_retry(&name).await.unwrap();
+        let client = connect_with_retry(&name, PeerRole::Tip).await.unwrap();
         let (connection, _server) = accept.await.unwrap();
         let caller = client.clone();
         let pending = tokio::spawn(async move { caller.ping("no reply").await });
@@ -191,16 +191,20 @@ async fn closing_connection_wakes_pending_request() {
 async fn cancelled_accept_retains_instance_and_shutdown_can_connect_alongside_tip() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let name = format!(r"\\.\pipe\weaselrs-concurrent-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::server_control(&name);
         // Emulate another branch winning select! while the listener is idle.
         assert!(
             tokio::time::timeout(Duration::from_millis(5), server.accept())
                 .await
                 .is_err()
         );
-        let tip = RpcClient::connect(&name).await.unwrap();
-        let tip_connection = server.accept().await.unwrap();
-        let broker = RpcClient::connect(&name).await.unwrap();
+        let first = RpcClient::connect_as(&name, PeerRole::Broker)
+            .await
+            .unwrap();
+        let first_connection = server.accept().await.unwrap();
+        let broker = RpcClient::connect_as(&name, PeerRole::Broker)
+            .await
+            .unwrap();
         let broker_connection = server.accept().await.unwrap();
         let broker_task = tokio::spawn(async move {
             let request = broker_connection.recv().await.unwrap().unwrap();
@@ -220,21 +224,21 @@ async fn cancelled_accept_retains_instance_and_shutdown_can_connect_alongside_ti
         });
         assert!(
             broker
-                .shutdown("deploy with live TIP")
+                .shutdown("deploy with live peer")
                 .await
                 .unwrap()
                 .accepted
         );
         let retained = broker_task.await.unwrap();
-        drop((retained, tip_connection, tip));
+        drop((retained, first_connection, first));
     })
     .await
     .expect("concurrent shutdown timed out");
 }
 
-async fn connect_with_retry(pipe_name: &str) -> Result<RpcClient, RpcError> {
+async fn connect_with_retry(pipe_name: &str, role: PeerRole) -> Result<RpcClient, RpcError> {
     for _ in 0..100 {
-        match RpcClient::connect(pipe_name).await {
+        match RpcClient::connect_as(pipe_name, role).await {
             Ok(client) => return Ok(client),
             Err(_) => tokio::task::yield_now().await,
         }
@@ -247,9 +251,9 @@ async fn connect_with_retry(pipe_name: &str) -> Result<RpcClient, RpcError> {
 async fn unsolicited_candidate_result_is_delivered_without_a_key_request() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let name = format!(r"\\.\pipe\weaselrs-push-{}", std::process::id());
-        let server = RpcServer::new(&name);
+        let server = RpcServer::with_role(&name, PeerRole::Server);
         let accept = tokio::spawn(async move { (server.accept().await.unwrap(), server) });
-        let client = connect_with_retry(&name).await.unwrap();
+        let client = connect_with_retry(&name, PeerRole::Tip).await.unwrap();
         let mut updates = client.subscribe();
         let (connection, _server) = accept.await.unwrap();
         connection
@@ -286,7 +290,9 @@ async fn unsolicited_candidate_result_is_delivered_without_a_key_request() {
 #[tokio::test(flavor = "current_thread")]
 async fn named_pipe_ping_round_trip_and_events() {
     let pipe_name = format!(r"\\.\pipe\weaselrs-test-{}", std::process::id());
-    let server = RpcServer::new(pipe_name.clone());
+    let control_pipe_name = format!(r"\\.\pipe\weaselrs-test-control-{}", std::process::id());
+    let server = RpcServer::with_role(pipe_name.clone(), PeerRole::Server);
+    let control_server = RpcServer::server_control(control_pipe_name.clone());
 
     let server_task = tokio::spawn(async move {
         let connection = server.accept().await?;
@@ -330,11 +336,12 @@ async fn named_pipe_ping_round_trip_and_events() {
             payload => panic!("unexpected payload: {payload:?}"),
         }
 
-        let envelope = connection.recv().await?.ok_or(RpcError::Disconnected)?;
+        let control = control_server.accept().await?;
+        let envelope = control.recv().await?.ok_or(RpcError::Disconnected)?;
         match envelope.payload {
             Some(Payload::Shutdown(request)) => {
                 assert_eq!(request.reason, "test shutdown");
-                connection
+                control
                     .send_shutdown_response(
                         envelope.request_id,
                         weasel_common::message::ShutdownResponse {
@@ -350,10 +357,13 @@ async fn named_pipe_ping_round_trip_and_events() {
         Ok::<(), RpcError>(())
     });
 
-    let client = tokio::time::timeout(Duration::from_secs(2), connect_with_retry(&pipe_name))
-        .await
-        .expect("connecting to the test Named Pipe timed out")
-        .expect("the test Named Pipe client failed to connect");
+    let client = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_with_retry(&pipe_name, PeerRole::Tip),
+    )
+    .await
+    .expect("connecting to the test Named Pipe timed out")
+    .expect("the test Named Pipe client failed to connect");
     let mut events = client.subscribe();
 
     let response = tokio::time::timeout(Duration::from_secs(2), client.ping("integration ping"))
@@ -389,14 +399,24 @@ async fn named_pipe_ping_round_trip_and_events() {
     assert_eq!(event.level, "info");
     assert_eq!(event.text, "test server connected");
 
-    let response = tokio::time::timeout(Duration::from_secs(2), client.shutdown("test shutdown"))
-        .await
-        .expect("waiting for the shutdown response timed out")
-        .expect("the shutdown request failed");
+    let control_client = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_with_retry(&control_pipe_name, PeerRole::Broker),
+    )
+    .await
+    .expect("connecting to the test control Named Pipe timed out")
+    .expect("the test control Named Pipe client failed to connect");
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        control_client.shutdown("test shutdown"),
+    )
+    .await
+    .expect("waiting for the shutdown response timed out")
+    .expect("the shutdown request failed");
     assert!(response.accepted);
     assert_eq!(response.message, "bye");
 
-    drop(client);
+    drop((client, control_client));
     server_task
         .await
         .expect("the test server task panicked")

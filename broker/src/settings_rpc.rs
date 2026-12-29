@@ -172,6 +172,15 @@ async fn serve(
                 .await?;
             continue;
         }
+        if let Some(Payload::QueryApplyStatus(_)) = &request.payload {
+            connection
+                .send(&Envelope {
+                    request_id: request.request_id,
+                    payload: Some(Payload::ApplyStatus(crate::operations::apply_status())),
+                })
+                .await?;
+            continue;
+        }
         if let Some(Payload::UserNotification(notice)) = &request.payload {
             let center = notifications.clone();
             let notice = notice.clone();

@@ -38,7 +38,6 @@ pub(super) fn spawn(
     instance_id: u64,
     role: PeerRole,
     access: PipeAccess,
-    allow_unspecified_peer: bool,
 ) -> ConnectionParts {
     let client_executable = crate::pipe::client_executable(&pipe);
     let (reader, writer) = tokio::io::split(pipe);
@@ -52,7 +51,6 @@ pub(super) fn spawn(
         reader,
         role,
         access,
-        allow_unspecified_peer,
         incoming_tx,
         reader_closed,
         activity.clone(),
@@ -78,12 +76,10 @@ pub(super) fn spawn(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_reader(
     mut reader: ReadHalf<NamedPipeServer>,
     local_role: PeerRole,
     access: PipeAccess,
-    allow_unspecified_peer: bool,
     incoming: mpsc::Sender<Result<Envelope, RpcError>>,
     mut closed: watch::Receiver<bool>,
     activity: Arc<Activity>,
@@ -94,9 +90,7 @@ async fn run_reader(
         _ = async {
             let peer_role = match codec::read_hello(&mut reader)
                 .await
-                .and_then(|hello| {
-                    validate_peer_role(local_role, access, hello.role, allow_unspecified_peer)
-                })
+                .and_then(|hello| validate_peer_role(local_role, access, hello.role))
             {
                 Ok(peer_role) => peer_role,
                 Err(error) => {

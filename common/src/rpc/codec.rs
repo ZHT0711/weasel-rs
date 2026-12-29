@@ -41,6 +41,7 @@ pub(super) fn validate_request(payload: &P) -> Result<(), RpcError> {
         P::IdentifyService(_)
         | P::QueryConfig(_)
         | P::QueryUserDirectory(_)
+        | P::QueryApplyStatus(_)
         | P::Ping(_)
         | P::Shutdown(_) => Ok(()),
         P::UserNotification(value) => notification(value),
@@ -96,6 +97,14 @@ pub fn pack(envelope: &m::Envelope) -> Result<m::RpcFrame, RpcError> {
         P::UserDirectory(v) if id != protocol::EVENT_REQUEST_ID => B::Response(m::Response {
             id,
             result: Some(R::UserDirectory(v)),
+        }),
+        P::QueryApplyStatus(v) if id != protocol::EVENT_REQUEST_ID => B::Request(m::Request {
+            id,
+            operation: Some(Q::QueryApplyStatus(v)),
+        }),
+        P::ApplyStatus(v) if id != protocol::EVENT_REQUEST_ID => B::Response(m::Response {
+            id,
+            result: Some(R::ApplyStatus(v)),
         }),
         P::Ping(v) if id != protocol::EVENT_REQUEST_ID => B::Request(m::Request {
             id,
@@ -207,6 +216,7 @@ pub fn unpack(frame: m::RpcFrame) -> Result<m::Envelope, RpcError> {
                     }
                     Q::QueryConfig(v) => P::QueryConfig(v),
                     Q::QueryUserDirectory(v) => P::QueryUserDirectory(v),
+                    Q::QueryApplyStatus(v) => P::QueryApplyStatus(v),
                     Q::Shutdown(v) => P::Shutdown(v),
                     Q::OpenInput(v) => {
                         token(&v.token)?;
@@ -234,6 +244,7 @@ pub fn unpack(frame: m::RpcFrame) -> Result<m::Envelope, RpcError> {
                     R::ServiceIdentity(v) => P::ServiceIdentity(v),
                     R::ConfigValue(v) => P::ConfigValue(v),
                     R::UserDirectory(v) => P::UserDirectory(v),
+                    R::ApplyStatus(v) => P::ApplyStatus(v),
                     R::Shutdown(v) => P::ShutdownResponse(v),
                     R::InputOpened(v) => {
                         token(&v.token)?;

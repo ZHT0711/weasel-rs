@@ -378,7 +378,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    save::install(&window, state.clone(), paths.executable_directory.clone());
+    let (broker_handle, broker_receiver) = broker::channel();
+    save::install(
+        &window,
+        state.clone(),
+        paths.executable_directory.clone(),
+        broker_handle.clone(),
+    );
     window.set_status("正在读取配置描述…".into());
     {
         let state = state.clone();
@@ -561,7 +567,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::quit_event_loop();
     });
     window.show()?;
-    broker::install(&window);
+    broker::install(&window, broker_handle, broker_receiver);
     backdrop::apply(&window);
     slint::run_event_loop()?;
     Ok(())

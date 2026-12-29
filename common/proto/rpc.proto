@@ -50,6 +50,7 @@ message Request {
     UserNotification user_notification = 16;
     IdentifyService identify_service = 17;
     QueryUserDirectory query_user_directory = 18;
+    QueryApplyStatus query_apply_status = 19;
   }
 }
 
@@ -66,6 +67,7 @@ message Response {
     ConfigValue config_value = 15;
     ServiceIdentity service_identity = 17;
     UserDirectory user_directory = 18;
+    ApplyStatus apply_status = 19;
   }
 }
 
