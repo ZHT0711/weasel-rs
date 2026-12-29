@@ -15,14 +15,11 @@ pub(super) fn validate_peer_role(
     local: PeerRole,
     access: PipeAccess,
     peer: i32,
-    allow_unspecified: bool,
 ) -> Result<PeerRole, RpcError> {
     let peer =
         PeerRole::try_from(peer).map_err(|_| RpcError::Protocol("unknown peer role".into()))?;
     let allowed = match (local, access) {
-        (PeerRole::Server, PipeAccess::Input) => {
-            peer == PeerRole::Tip || (allow_unspecified && peer == PeerRole::Unspecified)
-        }
+        (PeerRole::Server, PipeAccess::Input) => peer == PeerRole::Tip,
         (PeerRole::Server, PipeAccess::Logon) => peer == PeerRole::Broker,
         (PeerRole::Renderer, PipeAccess::Logon) => {
             matches!(peer, PeerRole::Server | PeerRole::Broker)
@@ -49,61 +46,42 @@ pub(super) fn validate_business(
     peer: PeerRole,
     message: Envelope,
 ) -> Result<Envelope, RpcError> {
-    let allowed = match (local, access, peer, message.payload.as_ref()) {
+    let allowed = matches!(
+        (local, access, peer, message.payload.as_ref()),
         (
             PeerRole::Broker,
             PipeAccess::Logon,
             PeerRole::Settings,
-            Some(Payload::QueryUserDirectory(_)),
-        ) => true,
-        (
+            Some(Payload::QueryUserDirectory(_) | Payload::QueryApplyStatus(_)),
+        ) | (
             PeerRole::Broker,
             PipeAccess::Logon,
             PeerRole::Renderer | PeerRole::Server,
             Some(Payload::UserNotification(_) | Payload::QueryConfig(_)),
-        ) => true,
-        (
+        ) | (
             PeerRole::Server | PeerRole::Renderer,
             PipeAccess::Logon,
             PeerRole::Broker,
             Some(Payload::Ping(_) | Payload::Shutdown(_) | Payload::IdentifyService(_)),
-        ) => true,
-        (
+        ) | (
             PeerRole::Server,
             PipeAccess::Input,
             PeerRole::Tip,
             Some(
                 Payload::Ping(_)
-                | Payload::OpenInput(_)
-                | Payload::KeyEvent(_)
-                | Payload::ContextCommand(_)
-                | Payload::LayoutUpdate(_)
-                | Payload::LogEvent(_),
+                    | Payload::OpenInput(_)
+                    | Payload::KeyEvent(_)
+                    | Payload::ContextCommand(_)
+                    | Payload::LayoutUpdate(_)
+                    | Payload::LogEvent(_),
             ),
-        ) => true,
-        // 旧测试角色允许发送输入与控制请求，但永远不能发送响应。
-        (
-            PeerRole::Server,
-            PipeAccess::Input,
-            PeerRole::Unspecified,
-            Some(
-                Payload::Ping(_)
-                | Payload::Shutdown(_)
-                | Payload::OpenInput(_)
-                | Payload::KeyEvent(_)
-                | Payload::ContextCommand(_)
-                | Payload::LayoutUpdate(_)
-                | Payload::LogEvent(_),
-            ),
-        ) => true,
-        (
+        ) | (
             PeerRole::Renderer,
             PipeAccess::Logon,
             PeerRole::Server,
             Some(Payload::Ping(_) | Payload::RenderSnapshot(_) | Payload::QueryConfig(_)),
-        ) => true,
-        _ => false,
-    };
+        )
+    );
     if allowed {
         Ok(message)
     } else {
@@ -127,69 +105,38 @@ mod tests {
 
     #[test]
     fn input_pipe_rejects_broker_and_control_commands() {
-        assert!(
-            validate_peer_role(
-                PeerRole::Server,
-                PipeAccess::Input,
-                PeerRole::Broker as i32,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_peer_role(
-                PeerRole::Server,
-                PipeAccess::Input,
-                PeerRole::Broker as i32,
-                true,
-            )
-            .is_err()
-        );
+        for rejected in [PeerRole::Broker, PeerRole::Unspecified] {
+            assert!(
+                validate_peer_role(PeerRole::Server, PipeAccess::Input, rejected as i32).is_err()
+            );
+        }
         assert_eq!(
-            validate_peer_role(
-                PeerRole::Server,
-                PipeAccess::Input,
-                PeerRole::Tip as i32,
-                false,
-            )
-            .unwrap(),
+            validate_peer_role(PeerRole::Server, PipeAccess::Input, PeerRole::Tip as i32).unwrap(),
             PeerRole::Tip
         );
         for payload in [
             Payload::Shutdown(Shutdown::default()),
             Payload::IdentifyService(IdentifyService::default()),
         ] {
-            assert!(
-                validate_business(
-                    PeerRole::Server,
-                    PipeAccess::Input,
-                    PeerRole::Broker,
-                    envelope(payload.clone()),
-                )
-                .is_err()
-            );
-            assert!(
-                validate_business(
-                    PeerRole::Server,
-                    PipeAccess::Input,
-                    PeerRole::Tip,
-                    envelope(payload),
-                )
-                .is_err()
-            );
+            for peer in [PeerRole::Broker, PeerRole::Tip, PeerRole::Unspecified] {
+                assert!(
+                    validate_business(
+                        PeerRole::Server,
+                        PipeAccess::Input,
+                        peer,
+                        envelope(payload.clone()),
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 
     #[test]
     fn logon_server_pipe_accepts_only_broker_control_commands() {
         assert_eq!(
-            validate_peer_role(
-                PeerRole::Server,
-                PipeAccess::Logon,
-                PeerRole::Broker as i32,
-                false,
-            )
-            .unwrap(),
+            validate_peer_role(PeerRole::Server, PipeAccess::Logon, PeerRole::Broker as i32)
+                .unwrap(),
             PeerRole::Broker
         );
         for rejected in [
@@ -199,8 +146,7 @@ mod tests {
             PeerRole::Renderer,
         ] {
             assert!(
-                validate_peer_role(PeerRole::Server, PipeAccess::Logon, rejected as i32, false)
-                    .is_err()
+                validate_peer_role(PeerRole::Server, PipeAccess::Logon, rejected as i32).is_err()
             );
         }
         for payload in [
@@ -227,5 +173,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn broker_pipe_allows_settings_read_only_status_queries_only() {
+        assert_eq!(
+            validate_peer_role(
+                PeerRole::Broker,
+                PipeAccess::Logon,
+                PeerRole::Settings as i32
+            )
+            .unwrap(),
+            PeerRole::Settings
+        );
+        for payload in [
+            Payload::QueryUserDirectory(Default::default()),
+            Payload::QueryApplyStatus(Default::default()),
+        ] {
+            assert!(
+                validate_business(
+                    PeerRole::Broker,
+                    PipeAccess::Logon,
+                    PeerRole::Settings,
+                    envelope(payload.clone()),
+                )
+                .is_ok()
+            );
+            for other in [PeerRole::Server, PeerRole::Renderer, PeerRole::Tip] {
+                assert!(
+                    validate_business(
+                        PeerRole::Broker,
+                        PipeAccess::Logon,
+                        other,
+                        envelope(payload.clone()),
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 }

@@ -21,6 +21,7 @@ use weasel_common::{
     data_lock::DataLock,
     deploy_protocol::wait_for_completion,
     logging::ComponentLogger,
+    message::{ApplyStatus, apply_status::State as ApplyState},
     process::SingleInstance,
     rime_task::RimeTask,
     rpc::{default_renderer_pipe_name, default_server_control_pipe_name},
@@ -30,6 +31,12 @@ use weasel_common::{
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// 后台操作尚未被托盘线程读取的结果。
 static RESULT: Mutex<Option<OperationOutcome>> = Mutex::new(None);
+/// 最近一次设置应用请求的状态，供设置程序轮询关联结果。
+static APPLY_STATUS: Mutex<ApplyStatus> = Mutex::new(ApplyStatus {
+    stamp: 0,
+    state: ApplyState::Idle as i32,
+    message: String::new(),
+});
 /// 当前后台工作线程；broker 退出时必须等待其归还服务句柄。
 static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
@@ -72,12 +79,58 @@ pub(crate) fn take_result() -> Option<OperationOutcome> {
     result
 }
 
+/// 返回最近一次设置应用请求的状态快照。
+pub(crate) fn apply_status() -> ApplyStatus {
+    APPLY_STATUS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// 记录因已有其他操作占用锁而被拒绝的设置应用请求。
+pub(crate) fn record_rejected_busy(stamp: isize) {
+    if stamp != 0 {
+        set_apply_status(
+            stamp,
+            ApplyState::RejectedBusy,
+            "服务正在执行其他操作，请稍后再试。",
+        );
+    }
+}
+
+fn set_apply_status(stamp: isize, state: ApplyState, message: impl Into<String>) {
+    *APPLY_STATUS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = ApplyStatus {
+        stamp: stamp as i64,
+        state: state as i32,
+        message: message.into(),
+    };
+}
+
+fn record_apply_outcome(stamp: isize, outcome: &OperationOutcome) {
+    match outcome {
+        OperationOutcome::Success => set_apply_status(stamp, ApplyState::Succeeded, ""),
+        OperationOutcome::OfferDeploy(_) => set_apply_status(stamp, ApplyState::OfferDeploy, ""),
+        OperationOutcome::Error(message) => {
+            set_apply_status(stamp, ApplyState::Failed, message.as_str())
+        }
+    }
+}
+
 /// 启动串行的后台工作线程。
 ///
 /// `notify` 仅表示“结果可读取”，可安全地把通知转发到任意 UI 消息循环。并发请求会被忽略。
 pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send + Sync + 'static) {
+    let tracked_apply = operation == Operation::Restart && stamp != 0;
     if BUSY.swap(true, Ordering::AcqRel) {
+        if tracked_apply {
+            record_rejected_busy(stamp);
+        }
         return;
+    }
+    if tracked_apply {
+        set_apply_status(stamp, ApplyState::InProgress, "");
     }
     if let Some(previous) = WORKER.lock().unwrap().take()
         && previous.join().is_err()
@@ -90,9 +143,11 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
         .name("weasel-operation".to_owned())
         .spawn(move || {
             let Some(mut services) = service_supervisor::acquire_for_operation(operation) else {
-                *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(
-                    OperationOutcome::error("Broker service state is unavailable"),
-                );
+                let outcome = OperationOutcome::error("Broker service state is unavailable");
+                if tracked_apply {
+                    record_apply_outcome(stamp, &outcome);
+                }
+                *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
                 worker_notify();
                 return;
             };
@@ -116,15 +171,20 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
             }
             let failed = matches!(result, OperationOutcome::Error(_));
             service_supervisor::restore_after_operation(operation, services, failed);
+            if tracked_apply {
+                record_apply_outcome(stamp, &result);
+            }
             *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(result);
             worker_notify();
         });
     match started {
         Ok(worker) => *WORKER.lock().unwrap() = Some(worker),
         Err(error) => {
-            *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(
-                OperationOutcome::error(format!("无法启动后台操作：{error}")),
-            );
+            let outcome = OperationOutcome::error(format!("无法启动后台操作：{error}"));
+            if tracked_apply {
+                record_apply_outcome(stamp, &outcome);
+            }
+            *RESULT.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
             notify();
         }
     }

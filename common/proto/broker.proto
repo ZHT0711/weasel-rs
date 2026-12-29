@@ -33,6 +33,23 @@ message UserDirectory {
   string path = 2;
 }
 
+// 只读查询最近一次配置应用请求的状态。
+message QueryApplyStatus {}
+
+message ApplyStatus {
+  enum State {
+    IDLE = 0;
+    IN_PROGRESS = 1;
+    SUCCEEDED = 2;
+    OFFER_DEPLOY = 3;
+    FAILED = 4;
+    REJECTED_BUSY = 5;
+  }
+  int64 stamp = 1;
+  State state = 2;
+  string message = 3;
+}
+
 enum UserNotificationSeverity {
   USER_NOTIFICATION_SEVERITY_UNSPECIFIED = 0;
   USER_NOTIFICATION_SEVERITY_INFO = 1;

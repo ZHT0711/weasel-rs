@@ -47,12 +47,6 @@ impl RpcClient {
     pub fn server_pid(&self) -> u32 {
         self.server_pid
     }
-    /// 连接指定的 Named Pipe，并启动后台读写任务。
-    ///
-    /// 以未指定的本端角色完成握手；需要声明角色时使用 [`Self::connect_as`]。
-    pub async fn connect(pipe_name: impl AsRef<str>) -> Result<Self, RpcError> {
-        Self::connect_as(pipe_name, crate::message::PeerRole::Unspecified).await
-    }
 
     /// 在总超时期限内连接，并仅对管道实例暂时繁忙的错误重试。
     ///

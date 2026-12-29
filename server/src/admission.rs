@@ -169,7 +169,10 @@ fn retire_stale(connections: &HashMap<u64, Arc<ClientConnection>>, age: Duration
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weasel_common::rpc::{RpcClient, RpcServer};
+    use weasel_common::{
+        message::PeerRole,
+        rpc::{RpcClient, RpcServer},
+    };
     #[test]
     fn pending_area_is_bounded_and_drop_releases_capacity() {
         let gate = Gate::new(128);
@@ -184,11 +187,11 @@ mod tests {
     async fn pending_input_reclaims_composition_and_waits_for_reader_slot_release() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let pipe = format!(r"\\.\pipe\weasel-reclaim-{}", std::process::id());
-            let listener = RpcServer::new(&pipe);
+            let listener = RpcServer::with_role(&pipe, PeerRole::Server);
             listener.bind().await.unwrap();
-            let old_client = RpcClient::connect(&pipe).await.unwrap();
+            let old_client = RpcClient::connect_as(&pipe, PeerRole::Tip).await.unwrap();
             let old = Arc::new(ClientConnection::new(listener.accept().await.unwrap()));
-            let new_client = RpcClient::connect(&pipe).await.unwrap();
+            let new_client = RpcClient::connect_as(&pipe, PeerRole::Tip).await.unwrap();
             let new = Arc::new(ClientConnection::new(listener.accept().await.unwrap()));
             let gate = Gate::new(1);
             gate.peers
@@ -217,11 +220,11 @@ mod tests {
     async fn oldest_idle_connection_is_retired_but_active_peer_is_kept() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let pipe = format!(r"\\.\pipe\weasel-admission-{}", std::process::id());
-            let listener = RpcServer::new(&pipe);
+            let listener = RpcServer::with_role(&pipe, PeerRole::Server);
             listener.bind().await.unwrap();
-            let first = RpcClient::connect(&pipe).await.unwrap();
+            let first = RpcClient::connect_as(&pipe, PeerRole::Tip).await.unwrap();
             let a = Arc::new(ClientConnection::new(listener.accept().await.unwrap()));
-            let second = RpcClient::connect(&pipe).await.unwrap();
+            let second = RpcClient::connect_as(&pipe, PeerRole::Tip).await.unwrap();
             let b = Arc::new(ClientConnection::new(listener.accept().await.unwrap()));
             a.set_idle(true);
             b.set_idle(true);

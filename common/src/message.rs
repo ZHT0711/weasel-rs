@@ -75,6 +75,10 @@ pub mod envelope {
         QueryUserDirectory(QueryUserDirectory),
         /// 目录和服务状态。
         UserDirectory(UserDirectory),
+        /// 查询最近一次配置应用请求的状态。
+        QueryApplyStatus(QueryApplyStatus),
+        /// 配置应用状态。
+        ApplyStatus(ApplyStatus),
         /// 保活请求。
         Ping(Ping),
         /// 保活响应。
