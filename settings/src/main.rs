@@ -18,9 +18,13 @@ mod save;
 mod updater;
 mod wasm_modules;
 use form::{Entry, Field};
-use slint::{ComponentHandle, Model, VecModel};
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
-use weasel_common::process::RuntimePaths;
+use slint::{CloseRequestResponse, ComponentHandle, Model, VecModel};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+use weasel_common::{process::RuntimePaths, user_error::UserError};
 slint::include_modules!();
 
 /// 设置窗口的运行时模型；仅在 Slint 事件循环线程内访问。
@@ -38,8 +42,8 @@ struct State {
     owners: Vec<usize>,
     /// 自上次成功保存以来发生改动的分区索引。
     changed: HashSet<usize>,
-    /// 当前无效的字段索引；存在时禁止保存。
-    invalid: HashSet<usize>,
+    /// 当前无效字段索引到错误消息的映射；非空时禁止保存。
+    invalid: HashMap<usize, String>,
     /// 以“模块 ID/键”标识的无效模块编辑。
     module_errors: HashSet<String>,
     /// 最近成功读取的自动更新设置；读取失败时为 `None`，此项不可编辑。
@@ -50,6 +54,7 @@ struct State {
 impl SettingField {
     /// 从文档同步控件。仅在初次显示、恢复继承或其他控件修改文档时调用，保留输入中的原文。
     fn sync(&mut self, entry: &Entry, patch: &serde_json::Value) {
+        self.error = "".into();
         let current = form::at(patch, &entry.path);
         self.overridden = current.is_some();
         let value = current.unwrap_or(&entry.inherited);
@@ -257,6 +262,34 @@ impl State {
         wasm_modules::show(self, ui)?;
         Ok(())
     }
+    /// 若仍存在无效字段或模块错误，返回包含总数的状态提示。
+    fn validation_summary(&self) -> Option<String> {
+        let total = self.invalid.len() + self.module_errors.len();
+        if total == 0 {
+            return None;
+        }
+        let effective = self.document.effective();
+        let hidden = self
+            .invalid
+            .keys()
+            .filter(|&&index| {
+                self.owners
+                    .get(index)
+                    .is_some_and(|&owner| !self.visible(owner, &effective))
+            })
+            .count();
+        format_validation_summary(total, hidden)
+    }
+
+    /// 优先显示当前仍存在的校验错误计数，否则显示常规状态消息。
+    fn set_status_or_validation(&self, ui: &SettingsWindow, message: &str) {
+        if let Some(summary) = self.validation_summary() {
+            ui.set_status(summary.into());
+        } else {
+            ui.set_status(message.into());
+        }
+    }
+
     /// 原位更新字段行的可见标志，不重建模型或改变编辑索引。
     fn update_visibility(&self, ui: &SettingsWindow) {
         let model = ui.get_fields();
@@ -356,12 +389,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(entry) = state.fields.get(index as usize) else {
                 return;
             };
+            let owner = state.owners[index as usize];
             let directory = entry.path == ["user_data_dir"];
             let result = entry
                 .field
                 .value(selected, text.as_str())
-                .and_then(|value| form::assign(&mut state.document.patch, &entry.path, value));
-            state.changed.insert(state.owners[index as usize]);
+                .and_then(|value| {
+                    if let Some(ref candidate) = value {
+                        let section = &state.catalog.sections[owner];
+                        let local_path = entry
+                            .path
+                            .strip_prefix(section.mount.as_slice())
+                            .unwrap_or(&entry.path);
+                        section.metadata.validate_field(local_path, candidate)?;
+                    }
+                    form::assign(&mut state.document.patch, &entry.path, value)
+                });
+            state.changed.insert(owner);
+            let error_text = result.as_ref().err().cloned();
             let model = ui.get_fields();
             if let Some(mut row) = model.row_data(index as usize) {
                 if selected == 0 {
@@ -372,16 +417,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     row.overridden = true;
                     row.text = text;
                 }
+                row.error = error_text.as_deref().unwrap_or("").into();
                 model.set_row_data(index as usize, row);
             }
             ui.set_dirty(true);
             match result {
                 Ok(()) => {
                     state.invalid.remove(&(index as usize));
-                    ui.set_status("有未保存的修改。".into());
+                    state.set_status_or_validation(&ui, "有未保存的修改。");
                     // 方案路径不影响主题挂载和应用选项，逐字输入时只更新这一行。
                     if !directory {
                         state.update_visibility(&ui);
+                        if let Some(summary) = state.validation_summary() {
+                            ui.set_status(summary.into());
+                        }
                         if let Err(error) = state.show_apps(&ui) {
                             ui.set_status(error.into());
                         }
@@ -396,8 +445,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(error) => {
-                    state.invalid.insert(index as usize);
-                    ui.set_status(format!("字段无效：{error}").into());
+                    state.invalid.insert(index as usize, error.clone());
+                    let summary = state
+                        .validation_summary()
+                        .unwrap_or_else(|| "配置存在错误，请修正后再保存。".into());
+                    ui.set_status(format!("{summary} 当前错误：{error}").into());
                 }
             }
             ui.set_invalid(!state.invalid.is_empty() || !state.module_errors.is_empty());
@@ -418,11 +470,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.auto_update_pending = checked;
                 let dirty = !state.changed.is_empty() || checked != saved;
                 ui.set_dirty(dirty);
-                ui.set_status(if dirty {
-                    "有未保存修改；可仅保存或保存并应用。".into()
-                } else {
-                    "自动检查更新设置未更改。".into()
-                });
+                state.set_status_or_validation(
+                    &ui,
+                    if dirty {
+                        "有未保存修改；可仅保存或保存并应用。"
+                    } else {
+                        "自动检查更新设置未更改。"
+                    },
+                );
             }
         });
     }
@@ -451,6 +506,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if kind == "set" {
                     state.module_errors.insert(error_key);
                     ui.set_invalid(true);
+                    if let Some(summary) = state.validation_summary() {
+                        ui.set_status(format!("{summary} 当前错误：{error}").into());
+                    }
                 }
                 return error.into();
             }
@@ -490,7 +548,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .borrow_mut()
                     .schedule_sync(state.document.effective());
             }
-            ui.set_status("有未保存修改；新增模块或变更路径后需重新打开设置加载描述。".into());
+            state.set_status_or_validation(
+                &ui,
+                "有未保存修改；新增模块或变更路径后需重新打开设置加载描述。",
+            );
             "".into()
         });
     }
@@ -646,8 +707,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .borrow_mut()
                     .schedule_sync(state.document.effective());
             }
-            ui.set_status(
-                "已将官方小狼毫配置导入草稿；请核对后点击“仅保存”或“保存并应用”。".into(),
+            state.set_status_or_validation(
+                &ui,
+                "已将官方小狼毫配置导入草稿；请核对后点击“仅保存”或“保存并应用”。",
             );
             clear_import_ui(&ui);
         });
@@ -718,7 +780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let weak = window.as_weak();
     let (tx, rx) = std::sync::mpsc::sync_channel::<
-        Result<(config::Document, catalog::Catalog, Result<bool, String>), String>,
+        Result<(config::Document, catalog::Catalog, Result<bool, UserError>), String>,
     >(1);
     window.on_loaded(move || {
         let Some(ui) = weak.upgrade() else {
@@ -731,7 +793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((document, catalog, auto_update)) => {
                 let (auto_update_saved, update_status) = match auto_update {
                     Ok(enabled) => (Some(enabled), String::new()),
-                    Err(error) => (None, format!("更新组件不可用：{error}")),
+                    Err(error) => (None, error.content()),
                 };
                 let mut next = State {
                     document,
@@ -739,7 +801,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fields: vec![],
                     owners: vec![],
                     changed: HashSet::new(),
-                    invalid: HashSet::new(),
+                    invalid: HashMap::new(),
                     module_errors: HashSet::new(),
                     auto_update_saved,
                     auto_update_pending: auto_update_saved.unwrap_or(false),
@@ -776,19 +838,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window.set_status(format!("无法启动读取任务：{error}").into());
     }
     {
-        let preview_session = preview_session.clone();
-        window.on_request_close(move || {
-            preview_session.borrow_mut().shutdown();
-            let _ = slint::quit_event_loop();
+        let weak = window.as_weak();
+        window.window().on_close_requested(move || {
+            let Some(ui) = weak.upgrade() else {
+                return CloseRequestResponse::HideWindow;
+            };
+            request_window_close(&ui)
         });
     }
     {
-        let preview_session = preview_session.clone();
-        window.window().on_close_requested(move || {
-            preview_session.borrow_mut().shutdown();
-            slint::CloseRequestResponse::HideWindow
+        let weak = window.as_weak();
+        window.on_request_close(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = request_window_close(&ui);
+            }
         });
     }
+    window.on_confirm_discard_close(|| {
+        let _ = slint::quit_event_loop();
+    });
     window.show()?;
     broker::install(&window, broker_handle, broker_receiver);
     backdrop::apply(&window);
@@ -834,6 +902,33 @@ fn load_import_preview(
     }
 }
 
+/// 根据当前无效配置总数及隐藏分区中的错误数生成底部状态提示。
+fn format_validation_summary(total: usize, hidden: usize) -> Option<String> {
+    if total == 0 {
+        return None;
+    }
+    if hidden > 0 {
+        Some(format!(
+            "还有 {total} 项配置存在错误（其中 {hidden} 项位于未显示主题分区中），请修正后再保存。"
+        ))
+    } else {
+        Some(format!("还有 {total} 项配置存在错误，请修正后再保存。"))
+    }
+}
+
+/// 统一处理所有窗口关闭请求：保存进行中提示等待，存在未保存修改时弹出确认框。
+fn request_window_close(ui: &SettingsWindow) -> CloseRequestResponse {
+    if ui.get_saving() {
+        ui.set_status("正在保存设置，请等待保存完成后再关闭。".into());
+        return CloseRequestResponse::KeepWindowShown;
+    }
+    if ui.get_dirty() {
+        ui.invoke_show_close_confirm();
+        return CloseRequestResponse::KeepWindowShown;
+    }
+    let _ = slint::quit_event_loop();
+    CloseRequestResponse::HideWindow
+}
 /// 收尾应用选项编辑：成功时标记配置已修改并刷新行，失败时展示原始错误。
 fn finish_app_edit(state: &mut State, ui: &SettingsWindow, result: Result<(), String>) {
     match result {
@@ -841,8 +936,9 @@ fn finish_app_edit(state: &mut State, ui: &SettingsWindow, result: Result<(), St
             state.changed.insert(0);
             ui.set_dirty(true);
             match state.show_apps(ui) {
-                Ok(()) => ui.set_status(
-                    "有未保存修改。清除应用覆盖后，安装配置中的应用项仍会保留。".into(),
+                Ok(()) => state.set_status_or_validation(
+                    ui,
+                    "有未保存修改。清除应用覆盖后，安装配置中的应用项仍会保留。",
                 ),
                 Err(error) => ui.set_status(error.into()),
             }
@@ -881,4 +977,38 @@ fn resetting_custom_number_restores_preset_and_default_input() {
     assert!(!row.overridden);
     assert_eq!(row.selected, 0);
     assert_eq!(row.text, "14");
+}
+
+#[test]
+fn sync_clears_inline_error_and_validation_summary_counts_invalid_items() {
+    use serde_json::json;
+    let entry = Entry {
+        path: vec!["size".into()],
+        key: "size".into(),
+        title: "字号".into(),
+        description: String::new(),
+        inherited: json!(12),
+        field: Field::Text,
+    };
+    let mut row = SettingField {
+        error: "字号：数值不能小于 1".into(),
+        ..Default::default()
+    };
+    row.sync(&entry, &json!({}));
+    assert!(row.error.is_empty());
+
+    assert_eq!(format_validation_summary(0, 0), None);
+    let visible = format_validation_summary(1, 0).unwrap();
+    assert!(visible.contains("1 项配置存在错误"), "got: {visible}");
+    assert!(!visible.contains("未显示主题分区"));
+
+    let with_hidden = format_validation_summary(3, 1).unwrap();
+    assert!(
+        with_hidden.contains("3 项配置存在错误"),
+        "got: {with_hidden}"
+    );
+    assert!(
+        with_hidden.contains("1 项位于未显示主题分区"),
+        "got: {with_hidden}"
+    );
 }

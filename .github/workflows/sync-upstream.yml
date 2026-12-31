@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-upstream-master
@@ -17,17 +17,91 @@ jobs:
     if: github.repository == 'ZHT0711/weasel-rs' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
     steps:
       - name: Sync master from ksqsf/weasel-rs
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          set -euo pipefail
+
           upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')
           if [[ "$upstream" != "ksqsf/weasel-rs" ]]; then
             echo "::error::Expected ksqsf/weasel-rs as the fork parent."
             exit 1
           fi
 
-          gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" \
-            -f branch=master --jq '.message' | tee -a "$GITHUB_STEP_SUMMARY"
+          issue_title="Upstream sync conflict on master"
+          response_file=$(mktemp)
+          trap 'rm -f "$response_file"' EXIT
+
+          http_status=$(curl -sS -o "$response_file" -w '%{http_code}' \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/merge-upstream" \
+            -d '{"branch":"master"}')
+
+          message=$(jq -r '.message // empty' "$response_file" 2>/dev/null || true)
+
+          if [[ "$http_status" == 2* ]]; then
+            if [[ -n "$message" ]]; then
+              printf '%s\n' "$message" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Upstream sync succeeded (HTTP $http_status)." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+
+            open_issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+              --search "\"$issue_title\" in:title" \
+              --json number,title \
+              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number')
+
+            while IFS= read -r num; do
+              [[ -z "$num" ]] && continue
+              gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved automatically: \`master\` synced cleanly with \`ksqsf/weasel-rs\`."
+            done <<< "$open_issues"
+            exit 0
+          fi
+
+          if [[ "$http_status" == "409" ]]; then
+            conflict_msg="${message:-There are merge conflicts.}"
+            existing_url=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+              --search "\"$issue_title\" in:title" \
+              --json title,url \
+              | jq -r --arg title "$issue_title" '[.[] | select(.title == $title) | .url] | first // empty')
+
+            if [[ -n "$existing_url" ]]; then
+              issue_url="$existing_url"
+            else
+              issue_body=$(cat <<EOF
+          Automated upstream sync from \`ksqsf/weasel-rs\` into \`master\` encountered merge conflicts (HTTP 409).
+
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - API message: ${conflict_msg}
+
+          Please resolve the merge conflicts locally and push to \`master\`. This issue will be closed automatically on the next clean sync.
+          EOF
+              )
+              issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+                --title "$issue_title" \
+                --body "$issue_body")
+            fi
+
+            {
+              echo "### Upstream sync conflict on \`master\` (HTTP 409)"
+              echo ""
+              echo "- Message: ${conflict_msg}"
+              echo "- Tracking issue: ${issue_url}"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            echo "::warning::Upstream sync conflict on master (HTTP 409). Tracking issue: ${issue_url}"
+            exit 0
+          fi
+
+          echo "::error::Unexpected upstream sync response (HTTP $http_status): $(cat "$response_file")"
+          exit 1

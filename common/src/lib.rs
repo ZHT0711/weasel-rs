@@ -23,6 +23,7 @@ pub mod service_owner;
 pub mod settings;
 #[cfg(windows)]
 pub mod task_dialog;
+pub mod user_error;
 #[cfg(feature = "wasm-metadata")]
 pub mod wasm_metadata;
 pub mod windows_security;

@@ -11,7 +11,7 @@ use Windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGraphicsDevice, Compositor, ContainerVisual,
     Desktop::DesktopWindowTarget, DropShadow, SpriteVisual,
 };
-use std::{cell::RefCell, marker::PhantomData, rc::Rc};
+use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
 use std::{collections::HashMap, time::Instant};
 use weasel_common::comrt::WinRtApartment;
 use windows_core::{Interface, Result};
@@ -34,7 +34,7 @@ struct Decoration {
     /// 子视觉显示的 Composition 绘图表面。
     surface: CompositionDrawingSurface,
     /// 生成当前表面的命令快照，用于判断是否需要重绘。
-    commands: Vec<crate::protocol::DrawCommand>,
+    commands: Arc<[crate::protocol::DrawCommand]>,
     /// 表面逻辑尺寸，单位为 DIP。
     size: (f32, f32),
     /// 创建当前表面时使用的 DPI；变化时需重新绘制并更新裁剪。
@@ -606,7 +606,9 @@ impl Presenter {
                 .get(&state.id)
                 .filter(|old| old.generation == state.generation);
             let redraw = old.is_none_or(|l| {
-                l.commands != state.commands || l.size != state.size || l.dpi != self.dpi
+                (!Arc::ptr_eq(&l.commands, &state.commands) && l.commands != state.commands)
+                    || l.size != state.size
+                    || l.dpi != self.dpi
             });
             let surface = if redraw {
                 let surface = self._graphics.CreateDrawingSurface(
@@ -640,7 +642,7 @@ impl Presenter {
                         None => self._compositor.CreateSpriteVisual()?,
                     },
                     surface,
-                    commands: state.commands.clone(),
+                    commands: Arc::clone(&state.commands),
                     size: state.size,
                     dpi: self.dpi,
                     motions: old.map(|l| l.motions.clone()).unwrap_or_default(),

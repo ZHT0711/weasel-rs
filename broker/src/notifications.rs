@@ -2,9 +2,12 @@
 //!
 //! 每条通知都会记录到日志；每个生命周期至多尝试展示一次桌面通知，避免
 //! 配置加载等后台路径反复打断用户。重置生命周期时可重新允许展示。
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use weasel_common::{
     logging::ComponentLogger,
@@ -23,6 +26,8 @@ pub struct NotificationCenter(Arc<State>);
 struct State {
     /// 当前生命周期是否已尝试向用户展示通知。
     shown: AtomicBool,
+    /// 已解析的运行时日志目录，用于在通知中提供具体路径。
+    log_dir: PathBuf,
     /// 串行化对组件日志记录器的访问。
     logger: Mutex<ComponentLogger>,
     /// 保持最近一次 Toast 及其激活处理器存活。
@@ -30,17 +35,33 @@ struct State {
 }
 
 /// broker 允许用户从通知中确认执行的受控动作。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum NotificationAction {
     /// 打开 weasel.custom.json 所在的配置目录。
     OpenConfigDirectory,
+    /// 打开设置应用。
+    OpenSettings,
+    /// 打开日志目录。
+    OpenLogDirectory,
 }
 
 impl NotificationAction {
+    /// 按通知错误码选择最合适的恢复动作；未单独归类的错误默认打开日志目录。
+    pub(crate) fn for_code(code: &str) -> Self {
+        match code {
+            "settings.load_failed" | "configuration.invalid" => Self::OpenConfigDirectory,
+            code if code == "theme.unavailable" || code.starts_with("theme.") => Self::OpenSettings,
+            _ => Self::OpenLogDirectory,
+        }
+    }
+
     /// 返回 Toast 操作按钮使用的本地化文字。
     fn label(self) -> &'static str {
         match self {
             Self::OpenConfigDirectory => "打开设置文件夹",
+            Self::OpenSettings => "打开设置",
+            Self::OpenLogDirectory => "打开日志文件夹",
         }
     }
 
@@ -49,6 +70,12 @@ impl NotificationAction {
         match self {
             Self::OpenConfigDirectory => {
                 crate::menu_actions::open(weasel_common::command_menu::USER_DIRECTORY, None)
+            }
+            Self::OpenSettings => {
+                crate::menu_actions::open(weasel_common::command_menu::SETTINGS, None)
+            }
+            Self::OpenLogDirectory => {
+                crate::menu_actions::open(weasel_common::command_menu::LOG_DIRECTORY, None)
             }
         }
     }
@@ -70,6 +97,7 @@ impl NotificationCenter {
         };
         Self(Arc::new(State {
             shown: AtomicBool::new(false),
+            log_dir: paths.logs.clone(),
             logger: Mutex::new(logger),
             active_toast: Mutex::new(None),
         }))
@@ -108,8 +136,7 @@ impl NotificationCenter {
     /// 工作线程中尝试 Task Dialog，避免阻塞调用方的 RPC 或文件系统工作线程；
     /// 测试环境只记录通知，不调用系统界面。
     pub fn report(&self, notice: UserNotification) {
-        let action = (notice.code == "configuration.invalid")
-            .then_some(NotificationAction::OpenConfigDirectory);
+        let action = Some(NotificationAction::for_code(&notice.code));
         self.report_with_action(notice, action);
     }
 
@@ -145,7 +172,12 @@ impl NotificationCenter {
                 label: action.label(),
                 invoke: Box::new(move || action.invoke()),
             });
-            match crate::toast::show(&notice.title, &notice.message, toast_action) {
+            match crate::toast::show(
+                &notice.title,
+                &notice.message,
+                &self.0.log_dir,
+                toast_action,
+            ) {
                 Ok(toast) => {
                     *self
                         .0
@@ -157,6 +189,7 @@ impl NotificationCenter {
                     self.log(&format!("Toast failed: {error}"));
                     // 桌面 Toast 失败时，尝试使用便携式 Task Dialog 通知用户。
                     let center = self.clone();
+                    let log_dir = self.0.log_dir.clone();
                     if let Err(error) = std::thread::Builder::new()
                         .name("broker-notification-dialog".into())
                         .spawn(move || {
@@ -184,8 +217,10 @@ impl NotificationCenter {
                                 .icon(icon)
                                 .buttons(buttons)
                                 .content(format!(
-                                    "{}{}\n\n详情请查看 broker-notifications.*.log。",
-                                    notice.message, instruction
+                                    "{}{}\n\n日志目录：{}",
+                                    notice.message,
+                                    instruction,
+                                    log_dir.display()
                                 ));
                             if !notice.details.is_empty() {
                                 dialog = dialog.expanded_information(notice.details);
@@ -221,5 +256,43 @@ impl NotificationCenter {
     fn log_at(&self, level: weasel_common::logging::Level, text: &str) {
         let logger = self.0.logger.lock().unwrap_or_else(|p| p.into_inner());
         logger.record(level, "weasel-broker", format_args!("{text}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_notification_codes_to_recovery_actions() {
+        assert_eq!(
+            NotificationAction::for_code("settings.load_failed"),
+            NotificationAction::OpenConfigDirectory
+        );
+        assert_eq!(
+            NotificationAction::for_code("configuration.invalid"),
+            NotificationAction::OpenConfigDirectory
+        );
+        assert_eq!(
+            NotificationAction::for_code("theme.unavailable"),
+            NotificationAction::OpenSettings
+        );
+        assert_eq!(
+            NotificationAction::for_code("renderer.crashed"),
+            NotificationAction::OpenLogDirectory
+        );
+        assert_eq!(
+            NotificationAction::for_code(""),
+            NotificationAction::OpenLogDirectory
+        );
+        assert_eq!(
+            NotificationAction::OpenConfigDirectory.label(),
+            "打开设置文件夹"
+        );
+        assert_eq!(NotificationAction::OpenSettings.label(), "打开设置");
+        assert_eq!(
+            NotificationAction::OpenLogDirectory.label(),
+            "打开日志文件夹"
+        );
     }
 }

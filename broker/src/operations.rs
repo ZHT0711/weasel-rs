@@ -25,6 +25,7 @@ use weasel_common::{
     process::SingleInstance,
     rime_task::RimeTask,
     rpc::{default_renderer_pipe_name, default_server_control_pipe_name},
+    user_error::UserError,
 };
 
 /// 是否已有部署、同步或重启操作正在进行或等待 UI 读取结果。
@@ -45,12 +46,16 @@ pub(crate) enum OperationOutcome {
     Success,
     /// 切换到尚未编译的目录后，由用户决定是否部署。
     OfferDeploy(PathBuf),
-    Error(String),
+    Error(UserError),
 }
 
 impl OperationOutcome {
     fn error(message: impl Into<String>) -> Self {
-        Self::Error(message.into())
+        Self::Error(UserError::new(message))
+    }
+
+    fn user_error(error: UserError) -> Self {
+        Self::Error(error)
     }
 }
 
@@ -112,8 +117,8 @@ fn record_apply_outcome(stamp: isize, outcome: &OperationOutcome) {
     match outcome {
         OperationOutcome::Success => set_apply_status(stamp, ApplyState::Succeeded, ""),
         OperationOutcome::OfferDeploy(_) => set_apply_status(stamp, ApplyState::OfferDeploy, ""),
-        OperationOutcome::Error(message) => {
-            set_apply_status(stamp, ApplyState::Failed, message.as_str())
+        OperationOutcome::Error(error) => {
+            set_apply_status(stamp, ApplyState::Failed, error.content())
         }
     }
 }
@@ -143,7 +148,11 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
         .name("weasel-operation".to_owned())
         .spawn(move || {
             let Some(mut services) = service_supervisor::acquire_for_operation(operation) else {
-                let outcome = OperationOutcome::error("Broker service state is unavailable");
+                let outcome = OperationOutcome::user_error(
+                    UserError::new("后台服务状态不可用，无法执行当前操作。")
+                        .with_hint("请稍后重试，或从托盘菜单退出并重新启动小狼毫RS。")
+                        .with_detail("Broker service state is unavailable"),
+                );
                 if tracked_apply {
                     record_apply_outcome(stamp, &outcome);
                 }
@@ -158,16 +167,27 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
                     Operation::Stop => {
                         match stop_components(&mut services, "user stopped the service", false) {
                             Ok(()) => OperationOutcome::Success,
-                            Err(error) => OperationOutcome::error(error),
+                            Err(error) => OperationOutcome::user_error(
+                                UserError::new("无法停止算法服务。")
+                                    .with_hint("请稍后重试，或从托盘菜单退出小狼毫RS。")
+                                    .with_detail(error),
+                            ),
                         }
                     }
-                    _ => OperationOutcome::error("Unsupported broker operation"),
+                    _ => OperationOutcome::user_error(
+                        UserError::new("不支持当前后台操作。")
+                            .with_detail(format!("Unsupported broker operation: {operation:?}")),
+                    ),
                 }))
                 .unwrap_or_else(|_| {
-                    OperationOutcome::error("Broker operation panicked; child ownership restored")
+                    OperationOutcome::user_error(
+                        UserError::new("后台操作发生异常，已恢复服务状态。")
+                            .with_hint("请重试刚才的操作；如问题反复出现，请查看日志文件夹。")
+                            .with_detail("Broker operation panicked; child ownership restored"),
+                    )
                 });
-            if let OperationOutcome::Error(message) = &result {
-                service_supervisor::diagnostic(message);
+            if let OperationOutcome::Error(error) = &result {
+                service_supervisor::diagnostic(&error.log_text());
             }
             let failed = matches!(result, OperationOutcome::Error(_));
             service_supervisor::restore_after_operation(operation, services, failed);
@@ -180,7 +200,11 @@ pub(crate) fn begin(operation: Operation, stamp: isize, notify: impl Fn() + Send
     match started {
         Ok(worker) => *WORKER.lock().unwrap() = Some(worker),
         Err(error) => {
-            let outcome = OperationOutcome::error(format!("无法启动后台操作：{error}"));
+            let outcome = OperationOutcome::user_error(
+                UserError::new("无法启动后台操作。")
+                    .with_hint("请稍后重试。")
+                    .with_detail(error.to_string()),
+            );
             if tracked_apply {
                 record_apply_outcome(stamp, &outcome);
             }
@@ -232,7 +256,11 @@ async fn bounded_deployment<T>(
 fn run_rime_task(services: &mut OperationServices, task: RimeTask) -> OperationOutcome {
     match execute_rime_task(services, task) {
         Ok(()) => OperationOutcome::Success,
-        Err(error) => OperationOutcome::error(error),
+        Err(error) => OperationOutcome::user_error(
+            UserError::new(format!("{}未能完成。", task.label()))
+                .with_hint("请展开详细信息查看具体原因，或打开日志文件夹排查后重试。")
+                .with_detail(error),
+        ),
     }
 }
 
@@ -409,10 +437,11 @@ fn restart_components(services: &mut OperationServices, stamp: isize) -> Operati
         settings_warnings.push(warning);
     });
     if !settings_warnings.is_empty() {
-        return OperationOutcome::error(format!(
-            "未应用设置。配置文件读取失败，请检查后重试。\n{}",
-            settings_warnings.join("\n")
-        ));
+        return OperationOutcome::user_error(
+            UserError::new("未应用设置，配置文件存在错误。")
+                .with_hint("请检查 weasel.custom.json 后重试。")
+                .with_detail(settings_warnings.join("\n")),
+        );
     }
     if stamp != 0 && settings.apply_stamp() != stamp {
         return OperationOutcome::error(
@@ -450,7 +479,11 @@ fn restart_components(services: &mut OperationServices, stamp: isize) -> Operati
             // 快照尚未变更，原来运行中的组件仍由监控器接管。
             services.resume = previous_state;
         }
-        return OperationOutcome::error(format!("已取消重启：{error}"));
+        return OperationOutcome::user_error(
+            UserError::new("已取消重启，无法停止正在运行的服务组件。")
+                .with_hint("请稍后重试。")
+                .with_detail(error),
+        );
     }
 
     // renderer 启动时会立即查询主题，因此必须先同步发布新设置。
@@ -459,7 +492,11 @@ fn restart_components(services: &mut OperationServices, stamp: isize) -> Operati
 
     if let Err(error) = start_components(services) {
         if !switching {
-            return OperationOutcome::error(format!("重启流程异常：\n{error}"));
+            return OperationOutcome::user_error(
+                UserError::new("重启服务时出现异常。")
+                    .with_hint("请展开详细信息查看具体原因，或检查日志后重试。")
+                    .with_detail(error),
+            );
         }
         // 预检查到 Server 真正取得锁之间，目标可能离线或被另一个进程占用。
         services.settings.replace(previous);

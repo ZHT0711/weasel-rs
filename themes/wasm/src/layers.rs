@@ -4,6 +4,7 @@
 //! 排序按 z-index 和创建代次进行，所有图层都绘制在主内容之上。绘制命令使用
 //! 图层本地 DIP 坐标，偏移相对内容原点；裁剪和命中区域使用内容坐标。
 use crate::protocol::DrawCommand;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 单个场景最多允许保留的图层数。
@@ -32,13 +33,13 @@ pub struct LayerState {
     /// 以 DIP 表示的图层本地尺寸；对应表面像素数受场景总配额限制。
     pub size: (f32, f32),
     /// 在图层本地坐标系中按序回放的绘制命令。
-    pub commands: Vec<DrawCommand>,
+    pub commands: Arc<[DrawCommand]>,
     /// 固定在内容坐标系，不随本层位移/缩放移动。
     pub clip: Option<crate::protocol::Rect>,
     /// 是否参加指针命中测试；关闭时不产生图层命中结果。
     pub interactive: bool,
     /// 该图层绘制期间登记的局部命中区域，仅由运行时使用。
-    pub(crate) regions: Vec<crate::runtime::HitRegion>,
+    pub(crate) regions: Arc<[crate::runtime::HitRegion]>,
     /// 每种属性至多一条运动记录；缺省属性保持默认值：不透明度/缩放为 1，偏移为 0。
     pub motions: Vec<LayerMotion>,
 }
@@ -207,7 +208,7 @@ impl LayerScene {
                 return false;
             }
             let mut depth = 0usize;
-            for command in &layer.commands {
+            for command in layer.commands.iter() {
                 if !command.is_finite() {
                     return false;
                 }
@@ -274,11 +275,11 @@ mod tests {
             z_index: 0,
             clip: None,
             interactive: false,
-            regions: Vec::new(),
+            regions: Arc::from([]),
             generation: 1,
             id: 1,
             size: (64.0, 64.0),
-            commands: vec![],
+            commands: Arc::from([]),
             motions: vec![motion],
         };
         let mut scene = LayerScene {
@@ -291,7 +292,7 @@ mod tests {
         scene.layers[0].size = (4096.0, 4096.0);
         assert!(scene.validate(96));
         assert!(!scene.validate(192));
-        scene.layers[0].commands.push(DrawCommand::PopState);
+        scene.layers[0].commands = Arc::from([DrawCommand::PopState]);
         assert!(!scene.validate(96));
     }
 }

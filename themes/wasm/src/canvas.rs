@@ -6,14 +6,34 @@
 use crate::d2d_bindings::*;
 use crate::protocol::DrawCommand;
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use windows_core::{Error, Result as WinResult};
+
+/// 离屏辉光位图缓存的最大单边像素数，超限时回退到直接 16 遍绘制。
+const MAX_GLOW_BITMAP_PIXELS: f32 = 4096.0;
+
+/// 离屏文本辉光位图的缓存键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlowKey {
+    resource_id: i32,
+    radius_bits: u32,
+    color: u32,
+    dpi: u32,
+}
 
 /// 管理窗口的 Composition 呈现器、D2D 帧回放及装饰层状态。
 ///
-/// 内部 COM 对象绑定到创建线程；所有方法都应在该 UI 线程调用。帧缓存只在
-/// 成功绘制并结束表面绘制后更新；设备失效时需调用 [`Self::invalidate_target`]，
-/// 以便放弃旧设备的呈现器和位图。
+/// 内部 COM 对象绑定到创建线程；所有方法都应在该 UI 线程调用。设备相关画刷与
+/// 位图缓存声明在 `presenter` 之前，确保析构和设备重建时绝不晚于底层设备释放。
+/// 帧缓存只在成功绘制并结束表面绘制后更新；设备失效时需调用
+/// [`Self::invalidate_target`]，以便放弃旧设备的呈现器、画刷与位图。
 pub struct Canvas {
+    /// 可复用的纯色画刷，按需惰性创建并通过 `SetColor` 切换颜色。
+    brush: Option<ID2D1SolidColorBrush>,
+    /// 按资源 ID 缓存设备位图，并以弱引用跟踪资源所有者；资源释放后可清理缓存。
+    images: HashMap<i32, (Weak<crate::resources::Resource>, ID2D1Bitmap)>,
+    /// 缓存文本布局的离屏辉光位图及其外扩边距（DIP），资源释放或 DPI 变化后清理。
+    glows: HashMap<GlowKey, (Weak<crate::resources::Resource>, ID2D1Bitmap, f32)>,
     /// 当前窗口的 Composition 呈现器；失效后为空，需重新调用 [`Self::ensure_target`]。
     presenter: Option<crate::composition::Presenter>,
     /// 最后应用的面板样式，用于判断现有帧是否仍可复用。
@@ -22,12 +42,12 @@ pub struct Canvas {
     content_size: (f32, f32),
     /// 当前显示比例；96 表示每 DIP 对应一个像素。
     dpi: u32,
-    /// 最近成功回放的命令快照；相同命令可跳过无变化的绘制。
-    last_frame: Option<Vec<DrawCommand>>,
-    /// 最近成功提交到呈现器的装饰层场景。
-    layers: crate::layers::LayerScene,
-    /// 按资源 ID 缓存设备位图，并以弱引用跟踪资源所有者；资源释放后可清理缓存。
-    images: HashMap<i32, (std::sync::Weak<crate::resources::Resource>, ID2D1Bitmap)>,
+    /// 最近成功回放的共享命令快照；相同指针或相同命令可跳过无变化的绘制。
+    last_frame: Option<Arc<[DrawCommand]>>,
+    /// 最近成功提交到呈现器的共享装饰层场景。
+    layers: Arc<crate::layers::LayerScene>,
+    /// 当前 `layers` 是否已与现有 `presenter`、尺寸和 DPI 同步。
+    layers_synced: bool,
 }
 
 /// 将直通 Alpha 的 ARGB 整数转换为 D2D 浮点颜色。
@@ -77,19 +97,99 @@ fn stroke_edges(x: f32, y: f32, w: f32, h: f32, width: f32) -> [D2D_RECT_F; 4] {
     ]
 }
 
+/// 获取或惰性创建缓存的纯色画刷，并将颜色原地更新为 `color`。
+unsafe fn solid_brush<'a>(
+    slot: &'a mut Option<ID2D1SolidColorBrush>,
+    target: &ID2D1RenderTarget,
+    color: D2D_COLOR_F,
+) -> WinResult<&'a ID2D1SolidColorBrush> {
+    match slot {
+        Some(brush) => {
+            unsafe { brush.SetColor(&color) };
+            Ok(brush)
+        }
+        None => {
+            let brush = unsafe { target.CreateSolidColorBrush(&color, None)? };
+            Ok(slot.insert(brush))
+        }
+    }
+}
+
+/// 用给定画刷在 `target` 上按 16 方向偏移绘制文本辉光。
+unsafe fn draw_glow_passes(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    layout: &IDWriteTextLayout,
+    origin_x: f32,
+    origin_y: f32,
+    glow: (f32, u32),
+) {
+    for (radius, strength) in [(glow.0, 0.08), (glow.0 * 0.5, 0.16)] {
+        let mut color = to_color(glow.1);
+        color.a *= strength;
+        unsafe { brush.SetColor(&color) };
+        for (dx, dy) in [
+            (1., 0.),
+            (-1., 0.),
+            (0., 1.),
+            (0., -1.),
+            (0.707, 0.707),
+            (-0.707, 0.707),
+            (0.707, -0.707),
+            (-0.707, -0.707),
+        ] {
+            unsafe {
+                target.DrawTextLayout(
+                    windows_numerics::Vector2 {
+                        x: origin_x + dx * radius,
+                        y: origin_y + dy * radius,
+                    },
+                    layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+    }
+}
+
+/// 判断给定布局尺寸与 DPI 是否满足离屏辉光位图缓存条件，返回 `(pad, dip_w, dip_h)`。
+fn glow_bitmap_geometry(metrics: [f32; 3], glow_radius: f32, dpi: u32) -> Option<(f32, f32, f32)> {
+    if metrics[0] <= 0.0 || metrics[1] <= 0.0 || !metrics[0].is_finite() || !metrics[1].is_finite()
+    {
+        return None;
+    }
+    let pad = glow_radius.ceil() + 4.0;
+    let dip_w = metrics[0] + pad * 2.0;
+    let dip_h = metrics[1] + pad * 2.0;
+    if !dip_w.is_finite() || !dip_h.is_finite() {
+        return None;
+    }
+    let scale = dpi.max(1) as f32 / 96.0;
+    let px_w = (dip_w * scale).ceil();
+    let px_h = (dip_h * scale).ceil();
+    if px_w < 1.0 || px_h < 1.0 || px_w > MAX_GLOW_BITMAP_PIXELS || px_h > MAX_GLOW_BITMAP_PIXELS {
+        return None;
+    }
+    Some((pad, dip_w, dip_h))
+}
+
 impl Canvas {
     /// 创建尚未绑定窗口或设备的空画布。
     ///
     /// DPI 初值为 96；调用者须先用 [`Self::ensure_target`] 创建呈现目标，才能绘制。
     pub fn new() -> WinResult<Self> {
         Ok(Self {
+            brush: None,
+            images: HashMap::new(),
+            glows: HashMap::new(),
             presenter: None,
             panel: Default::default(),
             content_size: (1.0, 1.0),
             dpi: 96,
             last_frame: None,
-            layers: Default::default(),
-            images: HashMap::new(),
+            layers: Arc::default(),
+            layers_synced: false,
         })
     }
 
@@ -98,6 +198,10 @@ impl Canvas {
     /// 首次创建时从 `hwnd` 读取客户区尺寸，空客户区按至少 1 像素创建。调用者
     /// 必须在窗口所属 UI 线程及有效的 WinRT/COM apartment 中调用；底层错误原样返回。
     pub fn ensure_target(&mut self, hwnd: HWND, dpi: u32) -> WinResult<()> {
+        if self.dpi != dpi {
+            self.glows.clear();
+            self.layers_synced = false;
+        }
         if self.presenter.is_none() {
             let mut rect = RECT::default();
             unsafe {
@@ -109,6 +213,7 @@ impl Canvas {
                 (rect.right - rect.left).max(1) as u32,
                 (rect.bottom - rect.top).max(1) as u32,
             )?);
+            self.layers_synced = false;
         }
         self.dpi = dpi;
         Ok(())
@@ -116,12 +221,14 @@ impl Canvas {
 
     /// 更新窗口像素尺寸和 DPI，并通知已创建的呈现器。
     ///
-    /// DPI 变化会使帧快照失效；没有呈现器时只更新本地 DPI。尺寸约束及呈现失败
-    /// 由底层呈现器报告，错误不会被吞掉。
+    /// DPI 变化会使帧快照与辉光位图缓存失效；没有呈现器时只更新本地 DPI。尺寸约束及
+    /// 呈现失败由底层呈现器报告，错误不会被吞掉。
     pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> WinResult<()> {
         if self.dpi != dpi {
             self.last_frame = None;
+            self.glows.clear();
         }
+        self.layers_synced = false;
         self.dpi = dpi;
         if let Some(presenter) = &mut self.presenter {
             presenter.resize(width, height, dpi)?;
@@ -139,8 +246,12 @@ impl Canvas {
         size: (f32, f32),
         dpi: u32,
     ) -> WinResult<()> {
+        if self.dpi != dpi {
+            self.glows.clear();
+        }
         if self.panel != style || self.content_size != size || self.dpi != dpi {
             self.last_frame = None;
+            self.layers_synced = false;
         }
         self.panel = style;
         self.content_size = size;
@@ -151,13 +262,16 @@ impl Canvas {
         Ok(())
     }
 
-    /// 丢弃设备关联的呈现器、位图缓存和帧快照，以便设备重建后重新创建。
+    /// 丢弃设备关联的画刷、位图缓存、呈现器和帧快照，以便设备重建后重新创建。
     ///
     /// 此操作不清除已保存的面板配置或装饰层场景。
     pub fn invalidate_target(&mut self) {
-        self.presenter = None;
+        self.brush = None;
         self.images.clear();
+        self.glows.clear();
+        self.presenter = None;
         self.last_frame = None;
+        self.layers_synced = false;
     }
 
     /// 设置窗口背景材质；目标尚未创建时暂不提交。
@@ -170,28 +284,33 @@ impl Canvas {
         Ok(())
     }
 
-    /// 将已验证的装饰层场景提交给原生 Composition 视觉树。
+    /// 将已验证的共享装饰层场景提交给原生 Composition 视觉树。
     ///
     /// 调用方必须先处理运行时的 `Keep` 回滚语义。新表面会在修改可见视觉之前准备；
     /// 只有底层提交成功后，本地场景缓存才会替换。无目标或无效场景分别返回
     /// `E_UNEXPECTED`、`E_INVALIDARG`。
-    pub fn set_layers(&mut self, scene: &crate::layers::LayerScene) -> WinResult<()> {
+    pub fn set_layers(&mut self, scene: &Arc<crate::layers::LayerScene>) -> WinResult<()> {
         if !scene.validate(self.dpi) {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        let scene = scene.clone();
+        if self.layers_synced && self.presenter.is_some() && Arc::ptr_eq(&self.layers, scene) {
+            return Ok(());
+        }
         self.images
             .retain(|_, (owner, _)| owner.strong_count() != 0);
+        self.glows
+            .retain(|_, (owner, _, _)| owner.strong_count() != 0);
         let mut presenter = self
             .presenter
             .take()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
-        let result = presenter.set_layers(&scene, |target, commands| {
+        let result = presenter.set_layers(scene, |target, commands| {
             self.draw_commands(target, commands)
         });
         self.presenter = Some(presenter);
         result?;
-        self.layers = scene;
+        self.layers = Arc::clone(scene);
+        self.layers_synced = true;
         Ok(())
     }
 
@@ -202,7 +321,8 @@ impl Canvas {
         if let Some(presenter) = &mut self.presenter {
             presenter.clear_layers()?;
         }
-        self.layers = Default::default();
+        self.layers = Arc::default();
+        self.layers_synced = false;
         Ok(())
     }
 
@@ -216,15 +336,21 @@ impl Canvas {
 
     /// 在透明表面回放一帧：开始绘制、清屏、执行命令并结束绘制。
     ///
-    /// 与最近成功帧完全相同的命令列表直接复用 Composition 保留的内容。只有绘制及
-    /// `EndDraw` 均成功才更新快照；任何错误均返回调用者，后续可重试。目标未创建时
-    /// 返回 `E_UNEXPECTED`。
-    pub fn replay(&mut self, commands: &[DrawCommand]) -> WinResult<()> {
-        if self.last_frame.as_deref() == Some(commands) {
+    /// 与最近成功帧指针相同或内容完全一致的命令列表直接复用 Composition 保留的内容。
+    /// 只有绘制及 `EndDraw` 均成功才更新快照；任何错误均返回调用者，后续可重试。
+    /// 目标未创建时返回 `E_UNEXPECTED`。
+    pub fn replay(&mut self, commands: &Arc<[DrawCommand]>) -> WinResult<()> {
+        if self
+            .last_frame
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, commands) || last.as_ref() == commands.as_ref())
+        {
             return Ok(());
         }
         self.images
             .retain(|_, (owner, _)| owner.strong_count() != 0);
+        self.glows
+            .retain(|_, (owner, _, _)| owner.strong_count() != 0);
         let target = self
             .presenter
             .as_mut()
@@ -238,46 +364,21 @@ impl Canvas {
             .end_draw();
         result?;
         present?;
-        self.last_frame = Some(commands.to_vec());
+        self.last_frame = Some(Arc::clone(commands));
         Ok(())
     }
 
     /// 在给定目标上执行命令序列；调用者负责目标绘制周期的开始与结束。
     ///
-    /// 每帧先创建所需画刷，再清除为透明并按序绘制。非有限坐标命令会跳过；资源
-    /// 类型不匹配或状态栈下溢返回 `E_INVALIDARG`。图像位图按资源 ID 缓存，并以
-    /// 弱引用判断资源是否仍存活；资源释放后会在后续回放时回收对应缓存。
+    /// 复用单个缓存纯色画刷并通过 `SetColor` 切换颜色；图像位图与文本辉光位图均按
+    /// 弱引用跟踪资源存活，资源释放后在后续回放时回收。非有限坐标命令会跳过；资源
+    /// 类型不匹配或状态栈下溢返回 `E_INVALIDARG`。
     fn draw_commands(
         &mut self,
         target: &ID2D1RenderTarget,
         commands: &[DrawCommand],
     ) -> WinResult<()> {
         (|| unsafe {
-            // BeginDraw 之前分配好本帧全部 D2D 资源（与 ten 主题一致）。
-            let mut brushes: Vec<(u32, ID2D1SolidColorBrush)> = Vec::new();
-            for command in commands {
-                let color = match command {
-                    DrawCommand::FillRect { color, .. }
-                    | DrawCommand::FillRoundedRect { color, .. }
-                    | DrawCommand::StrokeRect { color, .. }
-                    | DrawCommand::Layout { color, .. } => *color,
-                    DrawCommand::Image { .. }
-                    | DrawCommand::PushClip(_)
-                    | DrawCommand::PushTransform(_)
-                    | DrawCommand::PopState => 0xffffffff,
-                };
-                if !brushes.iter().any(|(c, _)| *c == color) {
-                    brushes.push((color, target.CreateSolidColorBrush(&to_color(color), None)?));
-                }
-            }
-            let brush = |color: u32| -> WinResult<&ID2D1SolidColorBrush> {
-                Ok(&brushes
-                    .iter()
-                    .find(|(c, _)| *c == color)
-                    .expect("本帧已收集的颜色必然有画刷")
-                    .1)
-            };
-
             target.Clear(Some(&D2D_COLOR_F::default()));
             let mut drawing = DrawStack::new(target);
             for command in commands {
@@ -285,17 +386,6 @@ impl Canvas {
                 if !command.is_finite() {
                     continue;
                 }
-                let color = match command {
-                    DrawCommand::FillRect { color, .. }
-                    | DrawCommand::FillRoundedRect { color, .. }
-                    | DrawCommand::StrokeRect { color, .. }
-                    | DrawCommand::Layout { color, .. } => *color,
-                    DrawCommand::Image { .. }
-                    | DrawCommand::PushClip(_)
-                    | DrawCommand::PushTransform(_)
-                    | DrawCommand::PopState => 0xffffffff,
-                };
-                let brush = brush(color)?;
                 match command {
                     DrawCommand::PushTransform(matrix) => drawing.transform(*matrix)?,
                     DrawCommand::PushClip(rect) => drawing.clip(*rect),
@@ -335,7 +425,7 @@ impl Canvas {
                                     dpiY: 96.0,
                                 },
                             )?;
-                            e.insert((std::sync::Arc::downgrade(resource), bitmap));
+                            e.insert((Arc::downgrade(resource), bitmap));
                         }
                         let bitmap = &self.images[&resource.id].1;
                         target.DrawBitmap(
@@ -355,40 +445,85 @@ impl Canvas {
                         resource,
                         x,
                         y,
+                        color,
                         glow,
-                        ..
                     } => {
-                        let crate::resources::Kind::Layout { layout, .. } = &resource.kind else {
+                        let crate::resources::Kind::Layout {
+                            layout, metrics, ..
+                        } = &resource.kind
+                        else {
                             return Err(Error::from_hresult(E_INVALIDARG));
                         };
                         if glow.0 > 0.0 && glow.1 >> 24 != 0 {
-                            let halo = target.CreateSolidColorBrush(&to_color(glow.1), None)?;
-                            for (radius, strength) in [(glow.0, 0.08), (glow.0 * 0.5, 0.16)] {
-                                let mut color = to_color(glow.1);
-                                color.a *= strength;
-                                halo.SetColor(&color);
-                                for (dx, dy) in [
-                                    (1., 0.),
-                                    (-1., 0.),
-                                    (0., 1.),
-                                    (0., -1.),
-                                    (0.707, 0.707),
-                                    (-0.707, 0.707),
-                                    (0.707, -0.707),
-                                    (-0.707, -0.707),
-                                ] {
-                                    target.DrawTextLayout(
-                                        windows_numerics::Vector2 {
-                                            x: x + dx * radius,
-                                            y: y + dy * radius,
-                                        },
-                                        layout,
-                                        &halo,
-                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            let cached_geom = if drawing.has_non_translation_transform() {
+                                None
+                            } else {
+                                glow_bitmap_geometry(*metrics, glow.0, self.dpi)
+                            };
+                            let mut drew_cached = false;
+                            if let Some((pad, dip_w, dip_h)) = cached_geom {
+                                let key = GlowKey {
+                                    resource_id: resource.id,
+                                    radius_bits: glow.0.to_bits(),
+                                    color: glow.1,
+                                    dpi: self.dpi,
+                                };
+                                if !self.glows.contains_key(&key) {
+                                    let size = D2D_SIZE_F {
+                                        width: dip_w,
+                                        height: dip_h,
+                                    };
+                                    let format = D2D1_PIXEL_FORMAT {
+                                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                    };
+                                    if let Ok(compat) = target.CreateCompatibleRenderTarget(
+                                        Some(&size),
+                                        None,
+                                        Some(&format),
+                                        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                                    ) {
+                                        let brush_result =
+                                            solid_brush(&mut self.brush, target, to_color(glow.1));
+                                        if let Ok(brush) = brush_result {
+                                            compat.BeginDraw();
+                                            compat.Clear(Some(&D2D_COLOR_F::default()));
+                                            draw_glow_passes(
+                                                &compat, brush, layout, pad, pad, *glow,
+                                            );
+                                            if compat.EndDraw(None, None).is_ok()
+                                                && let Ok(bitmap) = compat.GetBitmap()
+                                            {
+                                                self.glows.insert(
+                                                    key,
+                                                    (Arc::downgrade(resource), bitmap, pad),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((_, bitmap, pad)) = self.glows.get(&key) {
+                                    target.DrawBitmap(
+                                        bitmap,
+                                        Some(&D2D_RECT_F {
+                                            left: *x - *pad,
+                                            top: *y - *pad,
+                                            right: *x - *pad + dip_w,
+                                            bottom: *y - *pad + dip_h,
+                                        }),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
                                     );
+                                    drew_cached = true;
                                 }
                             }
+                            if !drew_cached {
+                                let brush = solid_brush(&mut self.brush, target, to_color(glow.1))?;
+                                draw_glow_passes(target, brush, layout, *x, *y, *glow);
+                            }
                         }
+                        let brush = solid_brush(&mut self.brush, target, to_color(*color))?;
                         target.DrawTextLayout(
                             windows_numerics::Vector2 { x: *x, y: *y },
                             layout,
@@ -397,11 +532,17 @@ impl Canvas {
                         );
                     }
                     DrawCommand::FillRoundedRect {
-                        x, y, w, h, radius, ..
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius,
+                        color,
                     } => {
                         if *w <= 0.0 || *h <= 0.0 {
                             continue;
                         }
+                        let brush = solid_brush(&mut self.brush, target, to_color(*color))?;
                         let radius = radius.max(0.0).min(w.min(*h) / 2.0);
                         target.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -417,7 +558,8 @@ impl Canvas {
                             brush,
                         );
                     }
-                    DrawCommand::FillRect { x, y, w, h, .. } => {
+                    DrawCommand::FillRect { x, y, w, h, color } => {
+                        let brush = solid_brush(&mut self.brush, target, to_color(*color))?;
                         let rect = D2D_RECT_F {
                             left: *x,
                             top: *y,
@@ -427,8 +569,14 @@ impl Canvas {
                         target.FillRectangle(&rect, brush);
                     }
                     DrawCommand::StrokeRect {
-                        x, y, w, h, width, ..
+                        x,
+                        y,
+                        w,
+                        h,
+                        width,
+                        color,
                     } => {
+                        let brush = solid_brush(&mut self.brush, target, to_color(*color))?;
                         for edge in stroke_edges(*x, *y, *w, *h, *width) {
                             target.FillRectangle(&edge, brush);
                         }
@@ -449,8 +597,10 @@ struct DrawStack<'a> {
     target: &'a ID2D1RenderTarget,
     /// 进入本次命令回放前的目标变换，不可丢弃 Composition 的表面偏移。
     base: windows_numerics::Matrix3x2,
-    /// 与 Push 操作一一对应的旧变换或裁剪标记，Pop 按后进先出恢复。
-    stack: Vec<Option<windows_numerics::Matrix3x2>>,
+    /// 与 Push 操作一一对应的旧变换（含是否非纯平移标记）或裁剪标记，Pop 按后进先出恢复。
+    stack: Vec<Option<(windows_numerics::Matrix3x2, bool)>>,
+    /// 当前活跃的非纯平移变换层数；大于 0 时绕过离屏辉光位图缓存以避免缩放模糊。
+    non_translation: usize,
 }
 impl<'a> DrawStack<'a> {
     /// 记录目标初始变换；之后的状态恢复均以此为基准。
@@ -461,7 +611,12 @@ impl<'a> DrawStack<'a> {
             target,
             base,
             stack: Vec::new(),
+            non_translation: 0,
         }
+    }
+    /// 当前变换栈是否包含缩放、旋转或错切等非纯平移变换。
+    fn has_non_translation_transform(&self) -> bool {
+        self.non_translation > 0
     }
     /// 将有限且幅值受限的矩阵与当前目标变换合成后压栈并应用。
     ///
@@ -483,7 +638,11 @@ impl<'a> DrawStack<'a> {
         {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        self.stack.push(Some(p));
+        let non_translation = m[0] != 1.0 || m[1] != 0.0 || m[2] != 0.0 || m[3] != 1.0;
+        if non_translation {
+            self.non_translation += 1;
+        }
+        self.stack.push(Some((p, non_translation)));
         unsafe { self.target.SetTransform(&next) };
         Ok(())
     }
@@ -509,7 +668,12 @@ impl<'a> DrawStack<'a> {
             .pop()
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?
         {
-            Some(matrix) => unsafe { self.target.SetTransform(&matrix) },
+            Some((matrix, non_translation)) => {
+                if non_translation {
+                    self.non_translation = self.non_translation.saturating_sub(1);
+                }
+                unsafe { self.target.SetTransform(&matrix) };
+            }
             None => unsafe { self.target.PopAxisAlignedClip() },
         }
         Ok(())
@@ -544,6 +708,7 @@ mod tests {
 
     /// 真实 D2D 路径：隐藏窗口上的目标创建、测量、回放、失效重建。
     #[test]
+    #[allow(clippy::arc_with_non_send_sync)]
     fn canvas_measures_and_replays_on_hidden_window() {
         let _apartment = WinRtApartment::initialize_sta().expect("COM apartment 初始化失败");
         unsafe {
@@ -600,64 +765,85 @@ mod tests {
             let image = resources.image(&png).unwrap();
             let image = resources.get(image).unwrap();
 
-            canvas
-                .replay(&[
-                    DrawCommand::FillRect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 300.0,
-                        h: 60.0,
-                        color: 0xFF_F8F8F8,
-                    },
-                    DrawCommand::StrokeRect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 300.0,
-                        h: 60.0,
-                        color: 0xFF_111111,
-                        width: 2.0,
-                    },
-                    DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 8.0]),
-                    DrawCommand::PushClip(crate::protocol::Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 250.0,
-                        h: 40.0,
-                    }),
-                    DrawCommand::Layout {
-                        resource: layout,
-                        x: 0.0,
-                        y: 0.0,
-                        color: 0xff111111,
-                        glow: (0.0, 0),
-                    },
-                    DrawCommand::PopState,
-                    DrawCommand::PopState,
-                    DrawCommand::Image {
-                        resource: image,
-                        x: 260.0,
-                        y: 0.0,
-                        w: 40.0,
-                        h: 60.0,
-                        opacity: 0.8,
-                    },
-                ])
-                .expect("replay");
-            // 第二帧：画刷/格式走复用路径。
-            canvas
-                .replay(&[DrawCommand::FillRect {
+            let frame1: Arc<[DrawCommand]> = Arc::from([
+                DrawCommand::FillRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 300.0,
+                    h: 60.0,
+                    color: 0xFF_F8F8F8,
+                },
+                DrawCommand::StrokeRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 300.0,
+                    h: 60.0,
+                    color: 0xFF_111111,
+                    width: 2.0,
+                },
+                DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 8.0]),
+                DrawCommand::PushClip(crate::protocol::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 250.0,
+                    h: 40.0,
+                }),
+                DrawCommand::Layout {
+                    resource: Arc::clone(&layout),
+                    x: 0.0,
+                    y: 0.0,
+                    color: 0xff111111,
+                    glow: (3.0, 0x80_0078D4),
+                },
+                DrawCommand::PopState,
+                DrawCommand::PopState,
+                DrawCommand::Image {
+                    resource: image,
+                    x: 260.0,
+                    y: 0.0,
+                    w: 40.0,
+                    h: 60.0,
+                    opacity: 0.8,
+                },
+            ]);
+            canvas.replay(&frame1).expect("replay");
+            assert!(
+                Arc::ptr_eq(canvas.last_frame.as_ref().unwrap(), &frame1),
+                "Canvas::replay 应直接共享 Arc<[DrawCommand]>"
+            );
+            let cached_brush = canvas.brush.clone().expect("已缓存纯色画刷");
+            assert_eq!(canvas.glows.len(), 1, "辉光布局应写入离屏位图缓存");
+            let cached_glow = canvas.glows.values().next().unwrap().1.clone();
+
+            // 第二帧：平移不同但同一布局与辉光参数应复用画刷与离屏辉光位图。
+            let frame2: Arc<[DrawCommand]> = Arc::from([
+                DrawCommand::FillRect {
                     x: 0.0,
                     y: 0.0,
                     w: 300.0,
                     h: 60.0,
                     color: 0xFF_202020,
-                }])
-                .expect("replay 第二帧");
+                },
+                DrawCommand::Layout {
+                    resource: Arc::clone(&layout),
+                    x: 12.0,
+                    y: 4.0,
+                    color: 0xff_ffffff,
+                    glow: (3.0, 0x80_0078D4),
+                },
+            ]);
+            canvas.replay(&frame2).expect("replay 第二帧");
+            assert_eq!(canvas.brush.as_ref(), Some(&cached_brush));
+            assert_eq!(canvas.glows.len(), 1);
+            assert_eq!(canvas.glows.values().next().unwrap().1, cached_glow);
 
-            // 设备丢失路径：失效后重建目标，再回放空帧。
+            // 设备丢失路径：失效后清除画刷与辉光缓存，重建目标后再回放空帧。
             canvas.invalidate_target();
+            assert!(canvas.brush.is_none());
+            assert!(canvas.glows.is_empty());
             canvas.ensure_target(hwnd, 96).expect("ensure_target 重建");
-            canvas.replay(&[]).expect("replay 空帧");
+            let empty_frame: Arc<[DrawCommand]> = Arc::from([]);
+            canvas.replay(&empty_frame).expect("replay 空帧");
 
             use crate::layers::{
                 LayerMotion, LayerOperation, LayerProperty, LayerScene, LayerState,
@@ -669,16 +855,16 @@ mod tests {
                     generation: 1,
                     clip: None,
                     interactive: false,
-                    regions: Vec::new(),
+                    regions: Arc::from([]),
                     id: 1,
                     size: (32.0, 32.0),
-                    commands: vec![DrawCommand::FillRect {
+                    commands: Arc::from([DrawCommand::FillRect {
                         x: 0.0,
                         y: 0.0,
                         w: 32.0,
                         h: 32.0,
                         color: 0x80ff0000,
-                    }],
+                    }]),
                     motions: vec![LayerMotion {
                         snap_from: false,
                         property: LayerProperty::Opacity,
@@ -692,7 +878,9 @@ mod tests {
                     }],
                 }],
             };
-            canvas.set_layers(&scene).expect("native decoration");
+            let scene_arc = Arc::new(scene.clone());
+            canvas.set_layers(&scene_arc).expect("native decoration");
+            assert!(Arc::ptr_eq(&canvas.layers, &scene_arc));
             // 单轴静态写入与另一轴动画共存，不写回整个 Offset 向量。
             let mut vertical = scene.layers[0].motions[0];
             vertical.property = LayerProperty::OffsetY;
@@ -703,7 +891,9 @@ mod tests {
             horizontal.operation = LayerOperation::Set;
             horizontal.to = 80.0;
             scene.layers[0].motions.extend([vertical, horizontal]);
-            canvas.set_layers(&scene).expect("independent axes");
+            canvas
+                .set_layers(&Arc::new(scene.clone()))
+                .expect("independent axes");
             scene.layers[0].clip = Some(crate::protocol::Rect {
                 x: 5.0,
                 y: 5.0,
@@ -711,44 +901,52 @@ mod tests {
                 h: 30.0,
             });
             let objects = canvas.presenter.as_ref().unwrap().layer_objects(1);
-            canvas.set_layers(&scene).expect("retained revision");
+            canvas
+                .set_layers(&Arc::new(scene.clone()))
+                .expect("retained revision");
             assert_eq!(objects, canvas.presenter.as_ref().unwrap().layer_objects(1));
             scene.layers[0].motions[2].revision += 10;
             scene.layers[0].motions[2].operation = LayerOperation::Animate;
             scene.layers[0].motions[2].from = 80.0;
             scene.layers[0].motions[2].to = 120.0;
+            let slide_scene = Arc::new(scene.clone());
             canvas
-                .set_layers(&scene)
+                .set_layers(&slide_scene)
                 .expect("native slide reuses surface");
             assert_eq!(objects, canvas.presenter.as_ref().unwrap().layer_objects(1));
             canvas
                 .set_panel(Default::default(), (240.0, 48.0), 96)
                 .unwrap();
             canvas
-                .set_layers(&scene)
+                .set_layers(&slide_scene)
                 .expect("clip resize retains animation");
             assert_eq!(objects, canvas.presenter.as_ref().unwrap().layer_objects(1));
             scene.layers[0].motions[0].revision = 2;
             scene.layers[0].motions[0].to = 0.4;
+            let retarget_scene = Arc::new(scene.clone());
             canvas
-                .set_layers(&scene)
+                .set_layers(&retarget_scene)
                 .expect("retarget from presentation");
             assert_eq!(objects, canvas.presenter.as_ref().unwrap().layer_objects(1));
             canvas.invalidate_target();
             canvas.ensure_target(hwnd, 96).unwrap();
-            canvas.replay(&[]).unwrap();
+            canvas.replay(&empty_frame).unwrap();
             canvas
-                .set_layers(&scene)
+                .set_layers(&retarget_scene)
                 .expect("restore decoration deadline");
             assert_ne!(objects, canvas.presenter.as_ref().unwrap().layer_objects(1));
             scene.layers[0].motions[0].revision = 3;
             scene.layers[0].motions[0].operation = LayerOperation::StopCurrent;
-            canvas.set_layers(&scene).expect("stop at presentation");
+            canvas
+                .set_layers(&Arc::new(scene.clone()))
+                .expect("stop at presentation");
             scene.layers[0].motions[0].revision = 4;
             scene.layers[0].motions[0].operation = LayerOperation::StopEnd;
-            canvas.set_layers(&scene).expect("stop at target");
+            canvas
+                .set_layers(&Arc::new(scene.clone()))
+                .expect("stop at target");
             scene.layers[0].id = 0;
-            assert!(canvas.set_layers(&scene).is_err());
+            assert!(canvas.set_layers(&Arc::new(scene.clone())).is_err());
             assert_eq!(canvas.layers.layers[0].id, 1);
             canvas.clear_layers().expect("hide clears decorations");
             assert!(canvas.layers.layers.is_empty());
@@ -756,6 +954,17 @@ mod tests {
 
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn glow_bitmap_geometry_enforces_bounds_and_cap() {
+        assert_eq!(glow_bitmap_geometry([0.0, 20.0, 16.0], 3.0, 96), None);
+        assert_eq!(glow_bitmap_geometry([20.0, -1.0, 16.0], 3.0, 96), None);
+        assert_eq!(glow_bitmap_geometry([4096.0, 20.0, 16.0], 3.0, 96), None);
+        assert_eq!(
+            glow_bitmap_geometry([100.0, 24.0, 18.0], 3.0, 96),
+            Some((7.0, 114.0, 38.0))
+        );
     }
 
     #[test]

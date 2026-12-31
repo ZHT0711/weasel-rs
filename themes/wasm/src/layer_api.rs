@@ -7,10 +7,11 @@ use crate::{
     layers::{LayerMotion, LayerOperation, LayerProperty, LayerState, MAX_LAYERS},
     runtime::HostState,
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::{Caller, Linker};
 
-/// 验证当前回调处于可编辑的帧事务，并记录本帧改动过图层。
+/// 验证当前回调处于可编辑的帧事务，延迟捕获回滚快照，并记录本帧改动过图层。
 ///
 /// 事务外调用会失败；这里不自行开启事务，也不改变宿主的计费策略。
 fn editing(state: &mut HostState) -> wasmtime::Result<()> {
@@ -18,10 +19,29 @@ fn editing(state: &mut HostState) -> wasmtime::Result<()> {
     if !state.frame_open {
         return Err(wasmtime::format_err!("layers require theme_event"));
     }
+    state.snapshot_for_mutation();
     let surface = state.surface_mut();
     surface.layers_edited = true;
     surface.touched = true;
     Ok(())
+}
+
+/// 将当前正在绘制的图层暂存命令与命中区写回对应的 `LayerState`。
+fn flush_selected_layer(state: &mut HostState) {
+    let surface = state.surface_mut();
+    let Some(selected_id) = surface.selected_layer else {
+        return;
+    };
+    let commands = Arc::from(std::mem::take(&mut surface.pending_layer_commands));
+    let regions = Arc::from(std::mem::take(&mut surface.pending_layer_regions));
+    if let Some(layer) = Arc::make_mut(&mut surface.layers)
+        .layers
+        .iter_mut()
+        .find(|l| l.id == selected_id)
+    {
+        layer.commands = commands;
+        layer.regions = regions;
+    }
 }
 /// 将 ABI 整数映射为宿主属性；未知枚举值作为 WASM 调用错误返回。
 fn property(value: i32) -> wasmtime::Result<LayerProperty> {
@@ -78,9 +98,7 @@ fn motion(
         .ok_or_else(|| wasmtime::format_err!("motion revision exhausted"))?;
     let revision = state.motion_revision;
     let event_revision = state.event_revision;
-    let layer = state
-        .surface_mut()
-        .layers
+    let layer = Arc::make_mut(&mut state.surface_mut().layers)
         .layers
         .iter_mut()
         .find(|l| l.id as i32 == id)
@@ -139,9 +157,7 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
         |mut c: Caller<'_, HostState>, id: i32, z_index: i32| -> wasmtime::Result<()> {
             let s = c.data_mut();
             editing(s)?;
-            let layer = s
-                .surface_mut()
-                .layers
+            let layer = Arc::make_mut(&mut s.surface_mut().layers)
                 .layers
                 .iter_mut()
                 .find(|l| l.id as i32 == id)
@@ -174,9 +190,7 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             {
                 return Err(wasmtime::format_err!("invalid layer clip"));
             }
-            let layer = s
-                .surface_mut()
-                .layers
+            let layer = Arc::make_mut(&mut s.surface_mut().layers)
                 .layers
                 .iter_mut()
                 .find(|l| l.id as i32 == id)
@@ -195,9 +209,7 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             if !matches!(enabled, 0 | 1) {
                 return Err(wasmtime::format_err!("invalid interaction flag"));
             }
-            let layer = s
-                .surface_mut()
-                .layers
+            let layer = Arc::make_mut(&mut s.surface_mut().layers)
                 .layers
                 .iter_mut()
                 .find(|l| l.id as i32 == id)
@@ -223,6 +235,7 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
                 ));
             }
             if id == 0 {
+                flush_selected_layer(s);
                 s.surface_mut().selected_layer = None;
                 return Ok(());
             }
@@ -236,15 +249,14 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             {
                 return Err(wasmtime::format_err!("invalid layer geometry"));
             }
-            if let Some(l) = s
-                .surface_mut()
-                .layers
+            flush_selected_layer(s);
+            if let Some(l) = Arc::make_mut(&mut s.surface_mut().layers)
                 .layers
                 .iter_mut()
                 .find(|l| l.id == id as u32)
             {
-                l.commands.clear();
-                l.regions.clear();
+                l.commands = Arc::from([]);
+                l.regions = Arc::from([]);
                 l.size = (w, h);
             } else {
                 if s.surface().layers.layers.len() >= MAX_LAYERS {
@@ -255,19 +267,24 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
                     .checked_add(1)
                     .ok_or_else(|| wasmtime::format_err!("layer generation exhausted"))?;
                 let generation = s.motion_revision;
-                s.surface_mut().layers.layers.push(LayerState {
-                    z_index: 0,
-                    generation,
-                    id: id as u32,
-                    size: (w, h),
-                    commands: Vec::new(),
-                    clip: None,
-                    interactive: false,
-                    regions: Vec::new(),
-                    motions: Vec::new(),
-                });
+                Arc::make_mut(&mut s.surface_mut().layers)
+                    .layers
+                    .push(LayerState {
+                        z_index: 0,
+                        generation,
+                        id: id as u32,
+                        size: (w, h),
+                        commands: Arc::from([]),
+                        clip: None,
+                        interactive: false,
+                        regions: Arc::from([]),
+                        motions: Vec::new(),
+                    });
             }
-            s.surface_mut().selected_layer = Some(id as u32);
+            let surface = s.surface_mut();
+            surface.pending_layer_commands.clear();
+            surface.pending_layer_regions.clear();
+            surface.selected_layer = Some(id as u32);
             Ok(())
         },
     )?;
@@ -281,7 +298,9 @@ pub fn register(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
             if id <= 0 || s.surface().selected_layer == Some(id as u32) {
                 return Err(wasmtime::format_err!("invalid layer removal"));
             }
-            s.surface_mut().layers.layers.retain(|l| l.id != id as u32);
+            Arc::make_mut(&mut s.surface_mut().layers)
+                .layers
+                .retain(|l| l.id != id as u32);
             if s.surface().pressed_target.is_some_and(|t| t.0 as i32 == id) {
                 s.surface_mut().pressed_target = None;
             }

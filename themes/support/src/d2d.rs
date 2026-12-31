@@ -170,6 +170,32 @@ pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     }
 }
 
+/// 使用 DirectWrite 工厂创建常规字重、`zh-CN` 区域、垂直居中且不换行的文本格式。
+pub fn create_text_format(
+    write: &IDWriteFactory,
+    font: windows_strings::PCWSTR,
+    size: f32,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> windows_core::Result<IDWriteTextFormat> {
+    unsafe {
+        let format = write.CreateTextFormat(
+            font,
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            windows_strings::w!("zh-CN"),
+        )?;
+        format.SetTextAlignment(align).ok()?;
+        format
+            .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+            .ok()?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+        Ok(format)
+    }
+}
+
 /// 使用 DirectWrite 工厂创建设备无关的文本布局。
 pub fn create_text_layout(
     write: &IDWriteFactory,
