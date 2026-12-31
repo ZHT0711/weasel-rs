@@ -4,7 +4,7 @@ import { ColorEditor } from "color-editor.slint";
 import { WasmModules, WasmEntry } from "wasm-modules.slint";
 export { ColorCodec } from "color-editor.slint";
 export enum Editor { toggle, choice, number-choice, text-input, directory, multiline, color-input, app-options, wasm-modules }
-export struct SettingField { source-index: int, section: string, shown: bool, title: string, key: string, description: string, choices: [string], selected: int, checked: bool, text: string, editor: Editor, overridden: bool, allow-system-color: bool, adaptive-color: bool }
+export struct SettingField { source-index: int, section: string, shown: bool, title: string, key: string, description: string, choices: [string], selected: int, checked: bool, text: string, editor: Editor, overridden: bool, allow-system-color: bool, adaptive-color: bool, error: string }
 export component SettingsWindow inherits Window {
     title: "小狼毫RS：设置";
     default-font-family: "Microsoft YaHei UI";
@@ -22,11 +22,13 @@ export component SettingsWindow inherits Window {
     in property <bool> picking-directory;
     in property <string> status;
     in property <bool> editable;
+    in property <bool> saving: false;
     in property <bool> applying: false;
     in property <bool> dirty;
     in property <[SettingField]> fields;
     in property <[SettingField]> visible-fields;
     in property <bool> invalid;
+    private property <color> error-accent: Palette.color-scheme == ColorScheme.dark ? #ff99a4 : #c42b1c;
     in property <bool> update-available: false;
     in-out property <bool> update-checked: false;
     in property <string> update-status: "正在读取更新设置…";
@@ -46,6 +48,11 @@ export component SettingsWindow inherits Window {
     callback loaded();
     callback save(bool);
     callback request-close();
+    callback confirm-save-close();
+    callback confirm-discard-close();
+    public function show-close-confirm() {
+        close-confirm-popup.show();
+    }
     VerticalBox {
         padding: 24px;
         padding-top: 8px;
@@ -88,6 +95,8 @@ export component SettingsWindow inherits Window {
                     if field.editor == Editor.multiline: Rectangle {
                         background: Palette.control-background;
                         border-radius: 6px;
+                        border-width: 1px;
+                        border-color: field.error != "" ? root.error-accent : Palette.foreground.with-alpha(0.08);
                         vertical-stretch: 0;
                         VerticalBox {
                             padding: 16px; spacing: 10px;
@@ -112,6 +121,12 @@ export component SettingsWindow inherits Window {
                                 text <=> field.text;
                                 edited => { root.changed(field.source-index, 1, self.text); }
                             }
+                            if field.error != "": Text {
+                                text: field.error;
+                                font-size: 12px;
+                                color: root.error-accent;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                     if field.editor != Editor.multiline && field.editor != Editor.app-options && field.editor != Editor.wasm-modules: Rectangle {
@@ -119,7 +134,7 @@ export component SettingsWindow inherits Window {
                       border-radius: 6px;
                       background: Palette.control-background;
                       border-width: 1px;
-                      border-color: Palette.foreground.with-alpha(0.08);
+                      border-color: field.error != "" ? root.error-accent : Palette.foreground.with-alpha(0.08);
                     HorizontalBox {
                       padding: 16px;
                       spacing: 12px;
@@ -173,6 +188,12 @@ export component SettingsWindow inherits Window {
                                     else { root.open-directory(); }
                                 }
                             }
+                        }
+                        if field.error != "": Text {
+                            text: field.error;
+                            font-size: 12px;
+                            color: root.error-accent;
+                            wrap: word-wrap;
                         }
                       }
                       if field.editor == Editor.color-input: ColorEditor {
@@ -338,6 +359,54 @@ export component SettingsWindow inherits Window {
                     Button {
                         text: "添加"; enabled: app-name.text != "";
                         clicked => { if root.app-add(app-name.text) { add-popup.close(); } }
+                    }
+                }
+            }
+        }
+    }
+    close-confirm-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 440px;
+        height: 220px;
+        close-policy: no-auto-close;
+        Rectangle {
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.foreground.with-alpha(0.15);
+            VerticalBox {
+                padding: 20px;
+                spacing: 12px;
+                Text { text: "未保存的修改"; font-size: 20px; font-weight: 600; }
+                Text {
+                    text: root.invalid
+                        ? "当前存在未保存的修改，且仍有无效配置项。请先取消并修正错误，或选择不保存并关闭。"
+                        : "当前存在未保存的修改。是否在关闭窗口前保存？";
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                HorizontalBox {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "取消";
+                        clicked => { close-confirm-popup.close(); }
+                    }
+                    Button {
+                        text: "不保存并关闭";
+                        clicked => {
+                            close-confirm-popup.close();
+                            root.confirm-discard-close();
+                        }
+                    }
+                    Button {
+                        text: "保存并关闭";
+                        enabled: root.editable && !root.invalid && !root.picking-directory;
+                        clicked => {
+                            close-confirm-popup.close();
+                            root.confirm-save-close();
+                        }
                     }
                 }
             }

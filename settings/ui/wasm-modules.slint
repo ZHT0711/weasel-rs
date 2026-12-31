@@ -95,7 +95,12 @@ export component WasmModules inherits VerticalBox {
                 }
             }
         }
-        if root.error != "": Text { text: root.error; wrap: word-wrap; }
+        if root.error != "": Text {
+            text: root.error;
+            font-size: 12px;
+            color: Palette.color-scheme == ColorScheme.dark ? #ff99a4 : #c42b1c;
+            wrap: word-wrap;
+        }
     }
     add-popup := PopupWindow {
         width: 380px; height: 220px; close-policy: no-auto-close;

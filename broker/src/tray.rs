@@ -14,6 +14,7 @@ use weasel_common::{
     logging::ComponentLogger,
     rime_task::RimeTask,
     task_dialog::{BUTTON_OK, TaskDialog, TaskDialogButtons, TaskDialogIcon},
+    user_error::UserError,
 };
 use windows_strings::{HSTRING, PCWSTR, w};
 
@@ -28,6 +29,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// 更新器由创建托盘窗口的线程持有。
     static UPDATER: RefCell<Option<crate::updater::Updater>> = const { RefCell::new(None) };
+    /// 更新器启动失败时的技术诊断信息，供错误对话框展开查看。
+    static UPDATER_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     static SETTINGS: RefCell<Option<SettingsStore>> = const { RefCell::new(None) };
     static ICON_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
@@ -136,12 +139,18 @@ fn sync_icon(window: HWND) -> Result<(), Box<dyn std::error::Error>> {
 /// 在托盘线程中启动更新器。不可用时只记录警告，不影响 broker 运行。
 pub(crate) fn start_updater(directory: &Path, tray: &TrayIcon, logger: &ComponentLogger) {
     match crate::updater::Updater::start(directory, tray.window()) {
-        Ok(updater) => UPDATER.with(|cell| *cell.borrow_mut() = Some(updater)),
-        Err(error) => logger.record(
-            weasel_common::logging::Level::WARN,
-            "weasel-broker",
-            format_args!("update checks unavailable: {error}"),
-        ),
+        Ok(updater) => {
+            UPDATER_ERROR.with(|cell| *cell.borrow_mut() = None);
+            UPDATER.with(|cell| *cell.borrow_mut() = Some(updater));
+        }
+        Err(error) => {
+            UPDATER_ERROR.with(|cell| *cell.borrow_mut() = Some(error.clone()));
+            logger.record(
+                weasel_common::logging::Level::WARN,
+                "weasel-broker",
+                format_args!("update checks unavailable: {error}"),
+            );
+        }
     }
 }
 
@@ -332,12 +341,12 @@ fn handle_command(window: HWND, command: u32, stamp: isize) {
             if let Some(updater) = cell.borrow().as_ref() {
                 updater.check_with_ui();
             } else {
-                show_dialog(
-                    window,
-                    "更新功能不可用",
-                    "更新功能尚未配置，或 WinSparkle.dll 不可用。",
-                    TaskDialogIcon::Error,
-                );
+                let mut error = UserError::new("更新组件缺失或当前版本未启用在线更新。")
+                    .with_hint("请检查安装文件夹是否完整，或重新安装小狼毫RS。");
+                if let Some(detail) = UPDATER_ERROR.with(|reason| reason.borrow().clone()) {
+                    error = error.with_detail(detail);
+                }
+                show_user_error(window, "更新功能不可用", &error, TaskDialogIcon::Error);
             }
         }),
         command_menu::EXIT => {
@@ -379,8 +388,8 @@ fn post_operation_complete(window: HWND) {
 fn show_operation_result(window: HWND) {
     use operations::OperationOutcome;
     match operations::take_result() {
-        Some(OperationOutcome::Error(message)) => {
-            show_dialog(window, "操作失败", &message, TaskDialogIcon::Error)
+        Some(OperationOutcome::Error(error)) => {
+            show_user_error(window, "操作失败", &error, TaskDialogIcon::Error)
         }
         Some(OperationOutcome::OfferDeploy(path)) => offer_deploy(window, &path),
         _ => {}
@@ -448,6 +457,20 @@ fn show_dialog(window: HWND, instruction: &str, content: &str, icon: TaskDialogI
         .show()
     {
         eprintln!("weasel-broker: could not show Task Dialog: {error}");
+    }
+}
+
+/// 显示包含可展开技术诊断详情的结构化错误对话框。
+fn show_user_error(window: HWND, instruction: &str, error: &UserError, icon: TaskDialogIcon) {
+    let mut dialog = TaskDialog::new("小狼毫RS", instruction)
+        .owner(window.0 as usize)
+        .icon(icon)
+        .content(error.content());
+    if let Some(detail) = error.expanded_detail() {
+        dialog = dialog.expanded_information(detail);
+    }
+    if let Err(dialog_error) = dialog.show() {
+        eprintln!("weasel-broker: could not show Task Dialog: {dialog_error}");
     }
 }
 

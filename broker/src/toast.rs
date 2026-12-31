@@ -3,8 +3,12 @@
 //! 调用方负责控制通知频率。操作系统禁用通知时不改用模态对话框；API 调用失败
 //! 会返回给通知中心，由其决定是否尝试 Task Dialog 回退。
 use crate::bindings::*;
+use std::path::Path;
 use weasel_common::comrt::WinRtApartment;
 use windows_strings::HSTRING;
+
+/// Toast XML 单个文本节点允许保留的最大字符数。
+const MAX_TEXT_CHARS: usize = 256;
 
 /// Toast 中可由用户确认执行的动作。
 ///
@@ -49,24 +53,20 @@ pub(crate) const APP_ID: &str = "WeaselRS.Broker";
 /// 显示一条 Toast，并将 Windows API 错误转换为字符串返回。
 ///
 /// 调用期间初始化单线程 WinRT apartment，并在函数退出（包括错误返回）时配对
-/// 反初始化。标题、正文和动作标签会先剔除控制字符、限制长度并转义 XML
+/// 反初始化。标题、正文、日志目录和动作标签会先剔除控制字符、限制长度并转义 XML
 /// 特殊字符。返回值必须在动作仍应有效期间保持存活。
 pub fn show(
     title: &str,
     message: &str,
+    log_dir: &Path,
     action: Option<ToastAction>,
 ) -> Result<ActiveToast, String> {
     let _apartment = WinRtApartment::initialize_sta().map_err(|e| e.to_string())?;
-    let actions = action.as_ref().map_or_else(String::new, |action| {
-        format!(
-            "<actions><action content=\"{}\" arguments=\"acknowledge\" activationType=\"foreground\"/></actions>",
-            escape_xml(action.label)
-        )
-    });
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>详情请查看 broker-notifications.*.log。</text></binding></visual>{actions}<audio silent=\"true\"/></toast>",
-        escape_xml(title),
-        escape_xml(message)
+    let xml = build_toast_xml(
+        title,
+        message,
+        log_dir,
+        action.as_ref().map(|item| item.label),
     );
     let document = XmlDocument::new().map_err(|e| e.to_string())?;
     document
@@ -95,17 +95,91 @@ pub fn show(
     })
 }
 
+/// 构造包含安全转义文本与日志目录提示的 Toast XML。
+fn build_toast_xml(
+    title: &str,
+    message: &str,
+    log_dir: &Path,
+    action_label: Option<&str>,
+) -> String {
+    let actions = action_label.map_or_else(String::new, |label| {
+        format!(
+            "<actions><action content=\"{}\" arguments=\"acknowledge\" activationType=\"foreground\"/></actions>",
+            escape_xml(label)
+        )
+    });
+    let log_hint = format_log_hint(log_dir);
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text><text>{}</text></binding></visual>{actions}<audio silent=\"true\"/></toast>",
+        escape_xml(title),
+        escape_xml(message),
+        escape_xml(&log_hint)
+    )
+}
+
+/// 格式化日志目录提示；路径过长时保留首尾片段以适应 Toast 字符上限。
+fn format_log_hint(log_dir: &Path) -> String {
+    const PREFIX: &str = "日志目录：";
+    let raw = log_dir.to_string_lossy();
+    let cleaned: Vec<char> = raw.chars().filter(|c| !c.is_control()).collect();
+    let prefix_len = PREFIX.chars().count();
+    let max_path_chars = MAX_TEXT_CHARS.saturating_sub(prefix_len);
+    if cleaned.len() <= max_path_chars {
+        let path_text: String = cleaned.into_iter().collect();
+        return format!("{PREFIX}{path_text}");
+    }
+    if max_path_chars <= 1 {
+        return PREFIX.to_owned();
+    }
+    let available = max_path_chars - 1;
+    let head_len = (available / 3).min(48);
+    let tail_len = available - head_len;
+    let head: String = cleaned[..head_len].iter().collect();
+    let tail: String = cleaned[cleaned.len() - tail_len..].iter().collect();
+    format!("{PREFIX}{head}…{tail}")
+}
+
 /// 清理用于 Toast XML 的文本，避免输入破坏 XML 或注入控制字符。
 ///
 /// 仅保留最多 256 个非控制字符，再转义 XML 保留字符；长度限制按字符而非字节计算。
 fn escape_xml(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control())
-        .take(256)
+        .take(MAX_TEXT_CHARS)
         .collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_toast_xml_with_concrete_log_dir_and_escaped_text() {
+        let xml = build_toast_xml(
+            "标题 <1>",
+            "正文 & 提示",
+            Path::new(r"C:\Users\Alice\AppData\Local\WeaselRS\logs"),
+            Some("打开日志文件夹"),
+        );
+        assert!(xml.contains("标题 &lt;1&gt;"));
+        assert!(xml.contains("正文 &amp; 提示"));
+        assert!(xml.contains(r"日志目录：C:\Users\Alice\AppData\Local\WeaselRS\logs"));
+        assert!(!xml.contains("broker-notifications.*.log"));
+        assert!(xml.contains("打开日志文件夹"));
+    }
+
+    #[test]
+    fn truncates_overlong_log_paths_within_toast_limit() {
+        let long_path = format!(r"C:\{}\logs", "segment\\".repeat(60));
+        let hint = format_log_hint(Path::new(&long_path));
+        assert!(hint.chars().count() <= MAX_TEXT_CHARS);
+        assert!(hint.starts_with(r"日志目录：C:\"));
+        assert!(hint.contains('…'));
+        assert!(hint.ends_with(r"\logs"));
+    }
 }

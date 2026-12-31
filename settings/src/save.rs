@@ -29,6 +29,7 @@ impl State {
         Ok(warnings)
     }
 
+    /// 提交后的收尾处理；返回 `true` 表示所有待保存项均已成功写入。
     fn finish_save(
         &mut self,
         ui: &SettingsWindow,
@@ -36,7 +37,7 @@ impl State {
         broker: &broker::Handle,
         apply: bool,
         mut warnings: Vec<String>,
-    ) {
+    ) -> bool {
         let config_changed = !self.changed.is_empty();
         let update_changed = self
             .auto_update_saved
@@ -50,8 +51,10 @@ impl State {
                 } else {
                     ""
                 };
-                ui.set_status(format!("{prefix}自动检查更新设置保存失败：{error}").into());
-                return;
+                ui.set_status(
+                    format!("{prefix}自动检查更新设置保存失败：{}", error.content()).into(),
+                );
+                return false;
             }
             self.auto_update_saved = Some(self.auto_update_pending);
         }
@@ -108,6 +111,7 @@ impl State {
             }
         }
         ui.set_status(messages.join("\n").into());
+        true
     }
 }
 
@@ -117,83 +121,136 @@ pub fn install(
     update_directory: std::path::PathBuf,
     broker: broker::Handle,
 ) {
+    let worker = Rc::new(RefCell::new(None::<thread::JoinHandle<()>>));
+    {
+        let weak = window.as_weak();
+        let state = state.clone();
+        let update_directory = update_directory.clone();
+        let broker = broker.clone();
+        let worker = worker.clone();
+        window.on_save(move |apply| {
+            let Some(ui) = weak.upgrade() else { return };
+            start_save(
+                &ui,
+                &state,
+                &update_directory,
+                &broker,
+                &worker,
+                apply,
+                false,
+            );
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_confirm_save_close(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            start_save(
+                &ui,
+                &state,
+                &update_directory,
+                &broker,
+                &worker,
+                false,
+                true,
+            );
+        });
+    }
+}
+
+fn start_save(
+    ui: &SettingsWindow,
+    state: &Rc<RefCell<Option<State>>>,
+    update_directory: &Path,
+    broker: &broker::Handle,
+    worker: &Rc<RefCell<Option<thread::JoinHandle<()>>>>,
+    apply: bool,
+    close_after_save: bool,
+) {
     const SAVE_LIMIT: Duration = Duration::from_secs(8);
-    let weak = window.as_weak();
-    let worker = RefCell::new(None::<thread::JoinHandle<()>>);
-    window.on_save(move |apply| {
+    let mut guard = state.borrow_mut();
+    let Some(current) = guard.as_mut() else {
+        return;
+    };
+    if !ui.get_editable()
+        || ui.get_picking_directory()
+        || (apply && ui.get_applying())
+        || !current.invalid.is_empty()
+        || !current.module_errors.is_empty()
+    {
+        return;
+    }
+    let warnings = match current.validate_for_save() {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            ui.set_status(error.into());
+            return;
+        }
+    };
+    if current.changed.is_empty() {
+        if current.finish_save(ui, update_directory, broker, apply, warnings) && close_after_save {
+            let _ = slint::quit_event_loop();
+        }
+        return;
+    }
+    // 离线设备的系统调用可能超过超时上限，同一时间只保留一个探测任务。
+    if worker
+        .borrow()
+        .as_ref()
+        .is_some_and(|job| !job.is_finished())
+    {
+        ui.set_status("上一次磁盘操作尚未结束，请稍后重试。".into());
+        return;
+    }
+    let draft = current.document.clone();
+    let (tx, rx) = async_channel::bounded(1);
+    match thread::Builder::new()
+        .name("settings-save".into())
+        .spawn(move || {
+            let _ = tx.try_send(draft.prepare_save());
+        }) {
+        Ok(job) => *worker.borrow_mut() = Some(job),
+        Err(error) => {
+            ui.set_status(format!("无法启动保存任务：{error}").into());
+            return;
+        }
+    }
+    ui.set_saving(true);
+    ui.set_editable(false);
+    ui.set_status("正在检查文件夹并保存设置…".into());
+    let timeout = rx.clone();
+    slint::Timer::single_shot(SAVE_LIMIT, move || {
+        timeout.close();
+    });
+    let weak = ui.as_weak();
+    let state = state.clone();
+    let update_directory = update_directory.to_path_buf();
+    let broker = broker.clone();
+    if let Err(error) = slint::spawn_local(async move {
+        let prepared = rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err("磁盘操作超时或中断，未替换配置。请检查目录后重试。".into()));
         let Some(ui) = weak.upgrade() else { return };
+        ui.set_saving(false);
+        ui.set_editable(true);
         let mut guard = state.borrow_mut();
         let Some(current) = guard.as_mut() else {
             return;
         };
-        if !ui.get_editable()
-            || ui.get_picking_directory()
-            || (apply && ui.get_applying())
-            || !current.invalid.is_empty()
-            || !current.module_errors.is_empty()
-        {
-            return;
-        }
-        let warnings = match current.validate_for_save() {
-            Ok(warnings) => warnings,
-            Err(error) => {
-                ui.set_status(error.into());
-                return;
+        match prepared.and_then(|save| current.document.commit(save)) {
+            Ok(()) => {
+                if current.finish_save(&ui, &update_directory, &broker, apply, warnings)
+                    && close_after_save
+                {
+                    let _ = slint::quit_event_loop();
+                }
             }
-        };
-        if current.changed.is_empty() {
-            current.finish_save(&ui, &update_directory, &broker, apply, warnings);
-            return;
+            Err(error) => ui.set_status(format!("保存失败：{error}").into()),
         }
-        // 离线设备的系统调用可能超过超时上限，同一时间只保留一个探测任务。
-        if worker
-            .borrow()
-            .as_ref()
-            .is_some_and(|job| !job.is_finished())
-        {
-            ui.set_status("上一次磁盘操作尚未结束，请稍后重试。".into());
-            return;
-        }
-        let draft = current.document.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        match thread::Builder::new()
-            .name("settings-save".into())
-            .spawn(move || {
-                let _ = tx.try_send(draft.prepare_save());
-            }) {
-            Ok(job) => *worker.borrow_mut() = Some(job),
-            Err(error) => {
-                ui.set_status(format!("无法启动保存任务：{error}").into());
-                return;
-            }
-        }
-        ui.set_editable(false);
-        ui.set_status("正在检查文件夹并保存设置…".into());
-        let timeout = rx.clone();
-        slint::Timer::single_shot(SAVE_LIMIT, move || {
-            timeout.close();
-        });
-        let weak = ui.as_weak();
-        let state = state.clone();
-        let update_directory = update_directory.clone();
-        let broker = broker.clone();
-        if let Err(error) = slint::spawn_local(async move {
-            let prepared = rx.recv().await.unwrap_or_else(|_| {
-                Err("磁盘操作超时或中断，未替换配置。请检查目录后重试。".into())
-            });
-            let Some(ui) = weak.upgrade() else { return };
-            ui.set_editable(true);
-            let mut guard = state.borrow_mut();
-            let Some(current) = guard.as_mut() else {
-                return;
-            };
-            match prepared.and_then(|save| current.document.commit(save)) {
-                Ok(()) => current.finish_save(&ui, &update_directory, &broker, apply, warnings),
-                Err(error) => ui.set_status(format!("保存失败：{error}").into()),
-            }
-        }) {
-            ui.set_editable(true);
-            ui.set_status(format!("无法等待保存任务：{error}").into());
-        }
-    });
+    }) {
+        ui.set_saving(false);
+        ui.set_editable(true);
+        ui.set_status(format!("无法等待保存任务：{error}").into());
+    }
 }
