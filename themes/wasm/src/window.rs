@@ -32,6 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::Arc;
 use weasel_theme_support::d2d::Recovery;
 use weasel_theme_support::win32::{self, PaintGuard, PopupWindowConfig};
 use windows_strings::{PCWSTR, w};
@@ -132,7 +133,7 @@ struct App {
     /// WASM 实例及其事件/布局状态，随窗口内容生命周期推进。
     runtime: WasmRuntime,
     /// 最近一帧命令流（`WM_PAINT` 回放）。
-    frame: Vec<DrawCommand>,
+    frame: Arc<[DrawCommand]>,
     /// 主题最近声明的尺寸（DIP，`set_size` 导入）。
     size: (f32, f32),
     /// 已应用到窗口的尺寸（DIP），用于去重 `SetWindowPos`。
@@ -197,8 +198,8 @@ struct AuxWindow {
     hwnd: Cell<HWND>,
     dpi: Cell<u32>,
     canvas: RefCell<crate::canvas::Canvas>,
-    frame: RefCell<Vec<DrawCommand>>,
-    layers: RefCell<crate::layers::LayerScene>,
+    frame: RefCell<Arc<[DrawCommand]>>,
+    layers: RefCell<Arc<crate::layers::LayerScene>>,
     size: Cell<(f32, f32)>,
     applied: Cell<(f32, f32)>,
     anchor: RefCell<Option<Anchor>>,
@@ -223,8 +224,8 @@ impl AuxWindow {
             hwnd: Cell::new(HWND::default()),
             dpi: Cell::new(96),
             canvas: RefCell::new(crate::canvas::Canvas::new().map_err(|e| e.to_string())?),
-            frame: RefCell::new(Vec::new()),
-            layers: RefCell::new(Default::default()),
+            frame: RefCell::new(Arc::from([])),
+            layers: RefCell::new(Arc::default()),
             size: Cell::new((0.0, 0.0)),
             applied: Cell::new((0.0, 0.0)),
             anchor: RefCell::new(None),
@@ -434,7 +435,7 @@ impl Window {
             app: RefCell::new(App {
                 canvas,
                 runtime,
-                frame: Vec::new(),
+                frame: Arc::from([]),
                 size: (0.0, 0.0),
                 applied: (0.0, 0.0),
                 anchor: None,
@@ -656,8 +657,8 @@ impl Window {
     fn sync_auxiliary(&self) -> Result<bool, String> {
         struct Update {
             id: i32,
-            frame: Option<Vec<DrawCommand>>,
-            layers: crate::layers::LayerScene,
+            frame: Option<Arc<[DrawCommand]>>,
+            layers: Arc<crate::layers::LayerScene>,
             size: (f32, f32),
             panel: crate::protocol::PanelStyle,
             backdrop: crate::protocol::BackdropStyle,
@@ -1071,7 +1072,7 @@ impl Window {
         }
         app.content = None;
         app.anchor = None;
-        app.frame.clear();
+        app.frame = Arc::from([]);
         app.size = (0.0, 0.0);
         app.applied = (0.0, 0.0);
         drop(app);
