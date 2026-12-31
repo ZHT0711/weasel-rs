@@ -79,6 +79,10 @@ node .\scripts\generate-wasm-abi.mjs --check
 按改动范围选择最小但充分的验证。常用命令：
 
 ```powershell
+# 安装并运行本地 pre-commit 检查（与 CI 格式及生成文件校验保持一致）
+pre-commit install
+pre-commit run --all-files
+
 # 格式与快速检查
 cargo fmt --all
 cargo check -p <package>

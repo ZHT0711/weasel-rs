@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod bindings;
 pub mod d2d;
 pub mod d2d_bindings;
+pub mod d2d_window;
 pub mod effect;
 pub mod presentation;
 pub mod win32;

@@ -1,0 +1,35 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: trailing-whitespace
+        exclude: ^(assets/rime-data|vendor)/
+      - id: check-yaml
+        exclude: ^(assets/rime-data|vendor)/
+      - id: check-json
+        exclude: ^(assets/rime-data|vendor)/
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --all --check
+        entry: cargo fmt --all --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: check-generated-schemas
+        name: Check generated JSON schemas
+        entry: node ./scripts/generate-schemas.mjs --check
+        language: system
+        files: (^scripts/generate-schemas\.mjs$|\.json$)
+        exclude: ^(assets/rime-data|vendor)/
+        pass_filenames: false
+
+      - id: check-generated-wasm-abi
+        name: Check generated WASM ABI
+        entry: node ./scripts/generate-wasm-abi.mjs --check
+        language: system
+        files: (^scripts/generate-wasm-abi\.mjs$|^themes/wasm/)
+        pass_filenames: false
