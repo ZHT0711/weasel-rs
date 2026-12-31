@@ -1982,7 +1982,8 @@ mod tests {
 
     #[test]
     fn lazy_cow_snapshots_and_arc_sharing_avoid_clones_on_keep_and_layer_frames() {
-        let bytes = wat::parse_str(
+        let animation = EventKind::Animation as i32;
+        let bytes = wat::parse_str(format!(
             r#"(module
           (import "weasel_v2" "set_size" (func $size (param f32 f32)))
           (import "weasel_v2" "fill_rect" (func $rect (param f32 f32 f32 f32 i32)))
@@ -2003,12 +2004,12 @@ mod tests {
               i32.const 0 f32.const 0 f32.const 0 call $layer
               i32.const 1 return
             end
-            local.get 0 i32.const 2 i32.eq if
+            local.get 0 i32.const {animation} i32.eq if
               i32.const 0 return
             end
             i32.const 1 i32.const 0 f32.const 0.5 call $set
-            i32.const 1))"#,
-        )
+            i32.const 1))"#
+        ))
         .unwrap();
         let mut rt = WasmRuntime::new(&bytes).unwrap();
         rt.render(&CandidateView::default()).unwrap();
