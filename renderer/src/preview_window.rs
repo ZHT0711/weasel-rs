@@ -1,7 +1,7 @@
 //! 原生外观预览控制器。
 
 use crate::{d2d_bindings::*, theme_api::UiMode, ui_runtime::UiHandle};
-use std::{cell::Cell, sync::mpsc, thread};
+use std::{cell::Cell, path::PathBuf, sync::mpsc, thread};
 use weasel_common::task_dialog::{TaskDialog, TaskDialogIcon};
 use windows_strings::{HSTRING, w};
 
@@ -28,7 +28,8 @@ enum Completion {
 /// 窗口线程拥有的控制状态；跨线程通信只通过命令和完成通道进行。
 ///
 /// `Cell` 中的窗口句柄及状态仅由创建窗口的 UI 线程访问。`busy` 防止同时排队多个
-/// 刷新，`closing` 则阻止关闭流程开始后再接受新的刷新请求。
+/// 刷新，`pending_refresh` 在忙碌期间收到新刷新请求时标记一次后续补刷，
+/// `closing` 则阻止关闭流程开始后再接受新的刷新请求。
 struct Controller {
     /// 向唯一工作线程发送命令；接收端断开表示工作线程已不可用。
     commands: mpsc::Sender<Command>,
@@ -42,6 +43,8 @@ struct Controller {
     status: Cell<HWND>,
     /// 是否已有刷新命令正在执行或排队。
     busy: Cell<bool>,
+    /// 刷新执行期间是否收到了新的刷新信号，完成后需补刷一次。
+    pending_refresh: Cell<bool>,
     /// 是否已进入关闭流程。
     closing: Cell<bool>,
 }
@@ -51,19 +54,36 @@ struct Controller {
 /// 每次刷新先构造新的 `UiHandle`，仅在构造成功后替换旧句柄，因此失败不会破坏现有
 /// 预览。线程入口捕获 panic，避免异常越过线程边界；RPC、配置或主题初始化错误通过
 /// 完成通道返回。关闭时先退出命令循环并丢弃当前句柄，再发送 `Closed`。
-fn worker(hwnd: usize, commands: mpsc::Receiver<Command>, results: mpsc::Sender<Completion>) {
+fn worker(
+    hwnd: usize,
+    config_path: Option<PathBuf>,
+    commands: mpsc::Receiver<Command>,
+    results: mpsc::Sender<Completion>,
+) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
+        let runtime = if config_path.is_none() {
+            Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         let mut current: Option<UiHandle> = None;
         while let Ok(command) = commands.recv() {
             if matches!(command, Command::Close) {
                 break;
             }
             let result = (|| {
-                let settings = runtime.block_on(crate::rpc::load_theme(true))?;
+                let settings = match &config_path {
+                    Some(path) => crate::preview::load_draft_config(path)?,
+                    None => runtime
+                        .as_ref()
+                        .expect("broker preview initializes tokio runtime")
+                        .block_on(crate::rpc::load_theme(true))?,
+                };
                 let requested = settings.required::<String>(".theme")?;
                 let mut next = UiHandle::start(&requested, UiMode::Preview, &settings)?;
                 next.events.close();
@@ -96,9 +116,14 @@ fn worker(hwnd: usize, commands: mpsc::Receiver<Command>, results: mpsc::Sender<
 impl Controller {
     /// 若控制器仍开放且当前空闲，则排入一次刷新并立即更新界面状态。
     ///
-    /// 重复点击会被忽略；命令通道断开时向消息循环投递非零退出码。
+    /// 若当前已有刷新进行中，则合并记录一次待执行刷新，待本次完成后立即补刷。
+    /// 命令通道断开时向消息循环投递非零退出码。
     fn refresh(&self) {
-        if self.closing.get() || self.busy.replace(true) {
+        if self.closing.get() {
+            return;
+        }
+        if self.busy.replace(true) {
+            self.pending_refresh.set(true);
             return;
         }
         unsafe {
@@ -212,6 +237,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                                 if state.closing.get() {
                                     continue;
                                 }
+                                let follow_up = state.pending_refresh.replace(false);
                                 let _ = EnableWindow(state.refresh.get(), true);
                                 match result {
                                     Ok(text) => {
@@ -228,20 +254,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                                             state.status.get(),
                                             w!("刷新失败，原预览保持不变"),
                                         );
-                                        if let Err(dialog_error) = TaskDialog::new(
-                                            "小狼毫RS：外观预览",
-                                            "刷新失败，原预览保持不变",
-                                        )
-                                        .owner(hwnd.0 as usize)
-                                        .icon(TaskDialogIcon::Error)
-                                        .content(error)
-                                        .show()
+                                        if !follow_up
+                                            && let Err(dialog_error) = TaskDialog::new(
+                                                "小狼毫RS：外观预览",
+                                                "刷新失败，原预览保持不变",
+                                            )
+                                            .owner(hwnd.0 as usize)
+                                            .icon(TaskDialogIcon::Error)
+                                            .content(error)
+                                            .show()
                                         {
                                             crate::diagnostics::record(format_args!(
                                                 "preview error dialog failed: {dialog_error}"
                                             ));
                                         }
                                     }
+                                }
+                                if follow_up {
+                                    state.refresh();
                                 }
                             }
                         }
@@ -273,7 +303,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 /// # 错误
 ///
 /// 窗口类注册、窗口或子控件创建、工作线程创建失败时返回系统或线程错误文本。
-pub fn run() -> Result<(), String> {
+pub fn run(config_path: Option<PathBuf>) -> Result<(), String> {
     let (commands, receiver) = mpsc::channel();
     let (sender, results) = mpsc::channel();
     let state = Box::new(Controller {
@@ -283,6 +313,7 @@ pub fn run() -> Result<(), String> {
         close: Cell::default(),
         status: Cell::default(),
         busy: Cell::new(false),
+        pending_refresh: Cell::new(false),
         closing: Cell::new(false),
     });
     unsafe {
@@ -384,7 +415,7 @@ pub fn run() -> Result<(), String> {
         let address = hwnd.0 as usize;
         let worker = thread::Builder::new()
             .name("preview-control".into())
-            .spawn(move || worker(address, receiver, sender))
+            .spawn(move || worker(address, config_path, receiver, sender))
             .map_err(|e| e.to_string())?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(state.refresh.get()));

@@ -23,7 +23,7 @@ Rime 配置决定输入法的输入方案与交互，见 [Rime定制指南](http
 
 小狼毫配置决定输入法的外观、与操作系统和应用的交互方式，见程序附带【设置】应用或源码中的配置文件 schema 进行配置。
 
-小狼毫 RS **不兼容** 小狼毫 (C/C++版) 的配置文件 (weasel.yaml/weasel.custom.yaml) 。
+小狼毫 RS 运行时不直接读取小狼毫 (C/C++版) 的 `weasel.yaml` / `weasel.custom.yaml`，但可在 **设置 → 常规 → 用户方案文件夹** 附近点击 **从官方小狼毫导入…**，只读导入受支持的行为与应用设置（`global_ascii`、`style/inline_preedit`、`style/preedit_type`、`show_notifications`、`show_notifications_time` 与 `app_options`）到 `weasel.custom.json`；旧版配色方案、字体与布局等外观项仍需在主题设置中单独配置。
 
 ### 切换用户方案文件夹
 

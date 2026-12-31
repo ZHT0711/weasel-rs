@@ -1,4 +1,4 @@
-import { Button, VerticalBox, HorizontalBox, ComboBox, ScrollView, LineEdit, TextEdit, Switch, Palette } from "std-widgets.slint";
+import { Button, CheckBox, VerticalBox, HorizontalBox, ComboBox, ScrollView, LineEdit, TextEdit, Switch, Palette } from "std-widgets.slint";
 import { AppOptions, AppEntry, IconAction } from "app-options.slint";
 import { ColorEditor } from "color-editor.slint";
 import { WasmModules, WasmEntry } from "wasm-modules.slint";
@@ -32,9 +32,18 @@ export component SettingsWindow inherits Window {
     in property <string> update-status: "正在读取更新设置…";
     private property <string> new-app-name;
     in-out property <string> app-add-error;
+    in property <[string]> running-apps;
     in property <[AppEntry]> apps;
     in property <[WasmEntry]> wasm-modules;
+    in property <string> import-source-dir;
+    in property <string> import-source-files;
+    in property <string> import-mapped-summary;
+    in property <string> import-skipped-summary;
+    in property <string> import-error;
+    in property <bool> import-can-confirm: false;
+    in-out property <bool> import-set-user-data-dir: false;
     callback module-action(string, string, string, string) -> string;
+    callback refresh-running-apps();
     callback app-add(string) -> bool;
     callback app-remove(string);
     callback app-edit(string, string, bool, bool);
@@ -42,8 +51,13 @@ export component SettingsWindow inherits Window {
     callback browse-directory(int);
     callback refresh-directory();
     callback open-directory();
+    callback import-weasel();
+    callback import-browse-folder();
+    callback import-confirm();
+    callback import-cancel();
     callback update-changed(bool);
     callback loaded();
+    callback preview();
     callback save(bool);
     callback request-close();
     VerticalBox {
@@ -76,7 +90,7 @@ export component SettingsWindow inherits Window {
                     if field.editor == Editor.app-options: AppOptions {
                         enabled: root.editable;
                         entries: root.apps;
-                        add() => { root.new-app-name = ""; root.app-add-error = ""; add-popup.show(); }
+                        add() => { root.new-app-name = ""; root.app-add-error = ""; root.refresh-running-apps(); add-popup.show(); }
                         remove(name) => { root.app-remove(name); }
                         edit(name, key, value, reset) => { root.app-edit(name, key, value, reset); }
                     }
@@ -171,6 +185,14 @@ export component SettingsWindow inherits Window {
                                 clicked => {
                                     if (root.active-directory == "") { root.refresh-directory(); }
                                     else { root.open-directory(); }
+                                }
+                            }
+                            Button {
+                                text: "从官方小狼毫导入…";
+                                enabled: root.editable && !root.picking-directory;
+                                clicked => {
+                                    root.import-weasel();
+                                    import-popup.show();
                                 }
                             }
                         }
@@ -300,6 +322,7 @@ export component SettingsWindow inherits Window {
         }
         Text { text: root.status; wrap: word-wrap; }
         HorizontalBox {
+            Button { text: "预览外观"; enabled: root.editable && !root.invalid && !root.picking-directory; clicked => { root.preview(); } }
             Button { text: "仅保存"; enabled: root.editable && root.dirty && !root.invalid && !root.picking-directory; clicked => { root.save(false); } }
             Button { text: root.applying ? "正在应用…" : "保存并应用"; enabled: root.editable && !root.invalid && !root.picking-directory && !root.applying; clicked => { root.save(true); } }
             Button { text: "关闭"; clicked => { root.request-close(); } }
@@ -308,8 +331,8 @@ export component SettingsWindow inherits Window {
     add-popup := PopupWindow {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        width: 420px;
-        height: 240px;
+        width: 440px;
+        height: 380px;
         close-policy: no-auto-close;
         Rectangle {
             // 控件底色含透明度；独立弹窗需要不透明的窗口底色。
@@ -319,7 +342,7 @@ export component SettingsWindow inherits Window {
             border-color: Palette.foreground.with-alpha(0.15);
             VerticalBox {
                 padding: 20px;
-                spacing: 12px;
+                spacing: 10px;
                 Text { text: "添加应用"; font-size: 20px; font-weight: 600; }
                 app-name := LineEdit {
                     placeholder-text: "程序文件名，例如 notepad.exe";
@@ -328,9 +351,51 @@ export component SettingsWindow inherits Window {
                     init => { self.focus(); }
                 }
                 Text {
-                    text: root.app-add-error == "" ? "请输入程序文件名（例如 notepad.exe），不要包含路径。" : root.app-add-error;
+                    text: root.app-add-error == "" ? "请输入程序文件名（例如 notepad.exe），或从下方运行中的应用选择。" : root.app-add-error;
                     font-size: 12px;
                     wrap: word-wrap;
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "正在运行的应用";
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "刷新";
+                        clicked => { root.refresh-running-apps(); }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    background: Palette.control-background;
+                    border-width: 1px;
+                    border-color: Palette.foreground.with-alpha(0.08);
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        VerticalBox {
+                            padding: 8px;
+                            spacing: 4px;
+                            if root.running-apps.length == 0: Text {
+                                text: "未检测到可添加的运行中窗口应用，可直接输入程序文件名。";
+                                font-size: 12px;
+                                opacity: 0.7;
+                                wrap: word-wrap;
+                            }
+                            for name in root.running-apps: Button {
+                                text: name;
+                                clicked => {
+                                    root.new-app-name = name;
+                                    if root.app-add(name) { add-popup.close(); }
+                                }
+                            }
+                        }
+                    }
                 }
                 HorizontalBox {
                     alignment: end;
@@ -338,6 +403,90 @@ export component SettingsWindow inherits Window {
                     Button {
                         text: "添加"; enabled: app-name.text != "";
                         clicked => { if root.app-add(app-name.text) { add-popup.close(); } }
+                    }
+                }
+            }
+        }
+    }
+    import-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 560px;
+        height: 460px;
+        close-policy: no-auto-close;
+        Rectangle {
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.foreground.with-alpha(0.15);
+            VerticalBox {
+                padding: 20px;
+                spacing: 10px;
+                Text { text: "从官方小狼毫导入配置"; font-size: 20px; font-weight: 600; }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: root.import-source-dir == "" ? "未自动检测到 %APPDATA%\\Rime，请选择包含 weasel.yaml 或 weasel.custom.yaml 的文件夹。" : "来源目录：" + root.import-source-dir + (root.import-source-files != "" ? "（" + root.import-source-files + "）" : "");
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "选择文件夹…";
+                        enabled: !root.picking-directory;
+                        clicked => { root.import-browse-folder(); }
+                    }
+                }
+                if root.import-error != "": Text {
+                    text: root.import-error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    background: Palette.control-background;
+                    border-width: 1px;
+                    border-color: Palette.foreground.with-alpha(0.08);
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        VerticalBox {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "将导入的设置"; font-size: 14px; font-weight: 600; }
+                            Text {
+                                text: root.import-mapped-summary == "" ? "暂无可导入的受支持设置。" : root.import-mapped-summary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            Text { text: "跳过或需手动调整的项"; font-size: 14px; font-weight: 600; }
+                            Text {
+                                text: root.import-skipped-summary == "" ? "无。" : root.import-skipped-summary;
+                                font-size: 12px;
+                                opacity: 0.75;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                CheckBox {
+                    text: "同时将用户方案文件夹（user_data_dir）设为该目录";
+                    enabled: root.import-source-dir != "" && root.import-error == "";
+                    checked <=> root.import-set-user-data-dir;
+                }
+                HorizontalBox {
+                    alignment: end;
+                    Button {
+                        text: "取消";
+                        clicked => { root.import-cancel(); import-popup.close(); }
+                    }
+                    Button {
+                        text: "导入到草稿";
+                        enabled: root.import-can-confirm || (root.import-set-user-data-dir && root.import-source-dir != "" && root.import-error == "");
+                        clicked => { root.import-confirm(); import-popup.close(); }
                     }
                 }
             }

@@ -58,6 +58,16 @@ impl Shared {
             .inspect_err(|error| tracing::error!(%error, "invalid application setting"))
             .ok()
     }
+
+    /// 查询无全局回退的可选应用布尔配置项（如 `vim_mode`）；未配置或无效时返回 `None`。
+    pub fn optional_app_setting(&self, executable: Option<&str>, name: &str) -> Option<bool> {
+        self.settings
+            .as_ref()?
+            .optional_app_bool(executable.unwrap_or_default(), name)
+            .inspect_err(|error| tracing::error!(%error, "invalid application setting"))
+            .ok()
+            .flatten()
+    }
 }
 
 pub(crate) struct Service {
@@ -237,7 +247,10 @@ fn open(
     let inline_preedit = shared
         .app_setting(executable, "inline_preedit")
         .unwrap_or(true);
-    let mut ime = RimeIme::new(session, shared.clone(), inline_preedit);
+    let vim_mode = shared
+        .optional_app_setting(executable, "vim_mode")
+        .unwrap_or(false);
+    let mut ime = RimeIme::new(session, shared.clone(), inline_preedit, vim_mode);
     if let Some(ascii) = shared.app_setting(executable, "ascii_mode") {
         ime.set_mode(Mode::from_ascii(ascii));
     }

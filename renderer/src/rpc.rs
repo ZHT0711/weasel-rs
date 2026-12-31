@@ -21,8 +21,8 @@ use weasel_common::{
     rpc::{RpcClient, RpcServer, default_renderer_pipe_name, try_default_broker_pipe_name},
 };
 
-/// 判断 broker 返回的主题名称是否受当前 renderer 支持。
-fn supports_theme(name: &str) -> bool {
+/// 判断 broker 或草稿配置中的主题名称是否受当前 renderer 支持。
+pub(crate) fn supports_theme(name: &str) -> bool {
     ["eleven", "ten", "abc", "void", "wasm"].contains(&name)
 }
 

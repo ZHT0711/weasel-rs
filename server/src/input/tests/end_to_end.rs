@@ -95,7 +95,7 @@ struct EngineThread {
 impl EngineThread {
     fn open(&self) -> RimeIme {
         let session = self.rime.new_session().expect("可以新建会话");
-        RimeIme::new(session, self.shared.clone(), true)
+        RimeIme::new(session, self.shared.clone(), true, false)
     }
 }
 
@@ -380,6 +380,7 @@ fn private_fields_do_not_teach_the_user_dictionary() {
         rime.new_session().expect("可以新建会话"),
         shared(renderer),
         true,
+        false,
     );
     let mut press = |character: char, is_private| {
         ime.process(Action::Key(Key {
