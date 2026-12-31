@@ -1,27 +1,19 @@
 //! 提供经典 ABC 风格的输入预编辑框与候选窗，绘制由 Direct2D/DirectWrite 完成，
 //!
 //! 窗口只呈现并转发候选快照中的交互事件；输入状态仍归 TIP 所有。原生窗口回调
-//! 使用稳定的 `Rc<Window>` 分配承载状态，绘图资源在创建它们的 UI 线程上使用。
+//! 由 [`D2dWindow`] 持有稳定的 `Rc` 分配，绘图资源在创建它们的 UI 线程上使用。
 mod logic;
 
 use crate::d2d_bindings::*;
 use crate::theme_api::CandidateView;
-use crate::{
-    theme_api::EventSink,
-    theme_api::{ThemeBackend, UiMode},
-};
+use crate::theme_api::{EventSink, ThemeBackend, UiAction, UiMode};
 use logic::{Gesture, Hit, Layout, MODE_INDICATOR_SIZE, PAD, Role, enabled, pixels};
-use std::{
-    cell::{Cell, RefCell},
-    panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
-};
-use weasel_theme_support::d2d::{self, DrawGuard, Recovery, color, rect};
-use weasel_theme_support::win32::{self, PaintGuard, PopupWindowConfig};
+use std::rc::Rc;
+use weasel_theme_support::d2d::{self, DrawGuard, color, rect};
+use weasel_theme_support::d2d_window::{D2dWindow, D2dWindowConfig, D2dWindowHandler};
 use windows_strings::w;
 
 const CLASS: windows_strings::PCWSTR = w!("Weasel.ThemeAbc.D2D");
-const RETRY_TIMER: usize = 1;
 
 /// 一组绑定到当前 UI 线程的 Direct2D/DirectWrite 资源。
 ///
@@ -50,25 +42,12 @@ impl Graphics {
         unsafe {
             let factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = |font, size, align| -> windows_core::Result<IDWriteTextFormat> {
-                let f = write.CreateTextFormat(
-                    font,
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("zh-CN"),
-                )?;
-                f.SetTextAlignment(align).ok()?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
-                    .ok()?;
-                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
-                Ok(f)
-            };
-            let text = format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let label = format(w!("SimSun"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let mode_indicator = format(w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let text =
+                d2d::create_text_format(&write, w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let label =
+                d2d::create_text_format(&write, w!("SimSun"), 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let mode_indicator =
+                d2d::create_text_format(&write, w!("SimSun"), 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let mode_box = MODE_INDICATOR_SIZE - 2.0 * PAD;
             let label_digits = d2d::create_text_layout(&write, "数字", &label, 32.0, 14.0)?;
             let mode_ascii =
@@ -117,6 +96,12 @@ struct Content {
 }
 /// 窗口独占的可变 UI 状态；借用期间不得调用可能同步重入窗口过程的原生 API。
 struct App {
+    /// 是否启用文本抗锯齿。
+    antialiasing: bool,
+    /// 此窗口是否属于可交互的主题预览模式。
+    preview: bool,
+    /// 输入框、候选窗或模式提示窗，决定布局及交互策略。
+    role: Role,
     /// 当前窗口的图形资源。
     graphics: Graphics,
     /// 无内容时为 `None`，避免隐藏窗口继续持有旧快照和事件发送端。
@@ -125,30 +110,7 @@ struct App {
     gesture: Gesture,
 }
 
-/// 窗口过程回调可访问的稳定状态分配。
-///
-/// 此分配必须至少存活到 HWND 销毁；任何可能同步分派消息的原生调用之前，
-/// 都不能持有指向本对象或其 [`App`] 的可变借用，以免重入导致 RefCell 冲突。
-struct Window {
-    /// 是否启用文本抗锯齿。
-    antialiasing: bool,
-    /// 原生 HWND；销毁通知到达后清空。
-    hwnd: Cell<HWND>,
-    /// 当前窗口 DPI，始终至少为 1。
-    dpi: Cell<u32>,
-    /// 渲染与交互状态。只在 UI 线程访问，不跨线程共享。
-    app: RefCell<App>,
-    /// 首个致命错误；设置后由健康检查持续报告。
-    error: RefCell<Option<String>>,
-    /// Direct2D 设备丢失的有限重试状态。
-    recovery: RefCell<Recovery>,
-    /// 防止定位期间由 DPI 消息引发递归定位。
-    positioning: Cell<bool>,
-    /// 此窗口是否属于可交互的主题预览模式。
-    preview: bool,
-    /// 输入框、候选窗或模式提示窗，决定布局及交互策略。
-    role: Role,
-}
+type Window = D2dWindow<App>;
 
 /// 主题后端持有三个 HWND 状态分配，并与原生回调共享其稳定地址。
 struct Abc {
@@ -163,7 +125,7 @@ struct Abc {
 /// 创建候选窗及其 owner 输入窗和模式提示窗；任一窗口创建失败都会返回错误。
 fn create(mode: UiMode, antialiasing: bool) -> Result<Box<dyn ThemeBackend>, String> {
     let candidates = create_window(mode, Role::Candidates, None, antialiasing)?;
-    let input = create_window(mode, Role::Input, Some(candidates.hwnd.get()), antialiasing)?;
+    let input = create_window(mode, Role::Input, Some(candidates.hwnd()), antialiasing)?;
     let mode_indicator = create_window(mode, Role::ModeIndicator, None, antialiasing)?;
     Ok(Box::new(Abc {
         input,
@@ -182,211 +144,152 @@ fn create_window(
     antialiasing: bool,
 ) -> Result<Rc<Window>, String> {
     let preview = mode != UiMode::Live;
-    let window = Rc::new(Window {
+    let app = App {
         antialiasing,
-        hwnd: Cell::new(HWND::default()),
-        dpi: Cell::new(96),
-        app: RefCell::new(App {
-            graphics: Graphics::new().map_err(|e| e.to_string())?,
-            content: None,
-            gesture: Gesture::default(),
-        }),
-        error: RefCell::new(None),
-        recovery: RefCell::new(Recovery::default()),
-        positioning: Cell::new(false),
         preview,
         role,
-    });
-    // The preview keeps the borderless strip identical to input but must be
-    // findable and closable: no WS_EX_TOOLWINDOW (task-bar button) and no
-    // WS_EX_NOACTIVATE (activatable, so it can be closed).
-    let (ex_style, title) = if preview && role == Role::Candidates {
-        (WS_EX_TOPMOST as u32, w!("Weasel-RS 皮肤预览"))
-    } else {
-        (
-            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
-            w!("Weasel candidates"),
-        )
+        graphics: Graphics::new().map_err(|e| e.to_string())?,
+        content: None,
+        gesture: Gesture::default(),
     };
-    let (hwnd, dpi) = unsafe {
-        win32::create_popup_window(PopupWindowConfig {
+    D2dWindow::create(
+        D2dWindowConfig {
             class_name: CLASS,
-            title,
-            wnd_proc: Some(wnd_proc),
-            ex_style,
-            style: WS_POPUP | if preview { WS_SYSMENU as u32 } else { 0 },
             owner,
-            param: Rc::as_ptr(&window).cast(),
-            with_icon: true,
-            taskbar_icon: preview,
-        })?
-    };
-    window.hwnd.set(hwnd);
-    window.dpi.set(dpi);
-    // Eager initialization means the factory can fail over before first show.
-    window
-        .app
-        .borrow_mut()
-        .graphics
-        .ensure_target(hwnd, window.dpi.get())
-        .map_err(|e| e.to_string())?;
-    window.health()?;
-    Ok(window)
+            preview,
+            activatable_preview: preview && role == Role::Candidates,
+            invalidate_on_lbuttondown: true,
+            panic_message: "theme_abc native callback panicked",
+        },
+        app,
+    )
 }
 
-impl Window {
-    /// 记录首个错误，避免后续连锁错误覆盖最初的故障原因。
-    fn fail(&self, error: impl ToString) {
-        let mut slot = self.error.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(error.to_string());
-        }
+impl App {
+    /// 在当前布局中查找 DIP 坐标命中的控件。
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.content.as_ref().and_then(|c| c.layout.hit(x, y))
     }
-    /// 请求系统重绘当前 HWND；调用失败不改变窗口状态。
-    fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
-        }
-    }
-    /// 清除手势并在本窗口拥有鼠标捕获时释放捕获。
-    fn cancel(&self) {
-        self.app.borrow_mut().gesture.cancel();
-        unsafe {
-            if GetCapture() == self.hwnd.get() {
-                let _ = ReleaseCapture();
+
+    /// 判断当前角色是否应消费并展示这份快照。
+    fn is_visible(&self, snapshot: &CandidateView) -> bool {
+        match self.role {
+            Role::Input => crate::presentation::is_visible(snapshot) && snapshot.preedit.is_some(),
+            Role::Candidates => {
+                crate::presentation::is_visible(snapshot) && !snapshot.items.is_empty()
+            }
+            Role::ModeIndicator => {
+                crate::presentation::is_mode_indicator_visible(snapshot)
+                    && !crate::presentation::is_visible(snapshot)
             }
         }
     }
-    /// 根据快照、窗口角色和 DPI 计算位置并移动窗口。
-    ///
-    /// 无可定位内容时成功返回；重入请求直接忽略。移动可能同步触发 DPI 变化，
-    /// 因而最多重新计算三次，原生定位错误向调用方传播。
-    fn position(&self) -> windows_core::Result<()> {
-        win32::position_topmost(self.hwnd.get(), &self.dpi, &self.positioning, |dpi| {
-            let app = self.app.borrow();
-            app.content.as_ref().and_then(|c| {
-                let candidate = Layout::new(c.snapshot.items.len(), Role::Candidates);
-                if self.role == Role::ModeIndicator {
-                    let width = pixels(c.layout.width, dpi);
-                    let height = pixels(c.layout.height, dpi);
-                    let (x, y) = if self.preview {
-                        crate::presentation::preview_position(width, height)
+}
+
+impl D2dWindowHandler for App {
+    fn ensure_target(&mut self, hwnd: HWND, dpi: u32) -> windows_core::Result<()> {
+        self.graphics.ensure_target(hwnd, dpi)
+    }
+
+    fn target(&self) -> Option<&d2d::Target> {
+        self.graphics.target.as_ref()
+    }
+
+    fn drop_target(&mut self) {
+        self.graphics.target = None;
+    }
+
+    fn compute_bounds(&self, dpi: u32) -> Option<(i32, i32, i32, i32)> {
+        self.content.as_ref().and_then(|c| {
+            let candidate = Layout::new(c.snapshot.items.len(), Role::Candidates);
+            if self.role == Role::ModeIndicator {
+                let width = pixels(c.layout.width, dpi);
+                let height = pixels(c.layout.height, dpi);
+                let (x, y) = if self.preview {
+                    crate::presentation::preview_position(width, height)
+                } else {
+                    let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
+                    crate::presentation::popup_position(anchor, width, height)
+                };
+                return Some((x, y, width, height));
+            }
+            let input = c.snapshot.preedit.is_some();
+            let candidates = !c.snapshot.items.is_empty();
+            let candidate_offset = if input && candidates {
+                logic::INPUT_WIDTH + logic::GAP
+            } else {
+                0.0
+            };
+            let group_width = if candidates {
+                candidate_offset + candidate.width
+            } else {
+                logic::INPUT_WIDTH
+            };
+            let group_height = if candidates {
+                candidate.height
+            } else {
+                logic::INPUT_HEIGHT
+            };
+            if self.preview {
+                let (x, y) = crate::presentation::preview_position(
+                    pixels(group_width, dpi),
+                    pixels(group_height, dpi),
+                );
+                return Some((
+                    x + if self.role == Role::Candidates && input {
+                        pixels(candidate_offset, dpi)
                     } else {
-                        let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
-                        crate::presentation::popup_position(anchor, width, height)
-                    };
-                    return Some((x, y, width, height));
-                }
-                let input = c.snapshot.preedit.is_some();
-                let candidates = !c.snapshot.items.is_empty();
-                let candidate_offset = if input && candidates {
-                    logic::INPUT_WIDTH + logic::GAP
-                } else {
-                    0.0
-                };
-                let group_width = if candidates {
-                    candidate_offset + candidate.width
-                } else {
-                    logic::INPUT_WIDTH
-                };
-                let group_height = if candidates {
-                    candidate.height
-                } else {
-                    logic::INPUT_HEIGHT
-                };
-                if self.preview {
-                    let (x, y) = crate::presentation::preview_position(
-                        pixels(group_width, dpi),
-                        pixels(group_height, dpi),
-                    );
-                    return Some((
-                        x + if self.role == Role::Candidates && input {
-                            pixels(candidate_offset, dpi)
-                        } else {
-                            0
-                        },
-                        y,
-                        pixels(c.layout.width, dpi),
-                        pixels(c.layout.height, dpi),
-                    ));
-                }
-                let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
-                let (x, y) = if input {
-                    let input_position = crate::presentation::popup_position(
-                        anchor,
-                        pixels(logic::INPUT_WIDTH, dpi),
-                        pixels(logic::INPUT_HEIGHT, dpi),
-                    );
-                    if self.role == Role::Candidates {
-                        if let Some(work) = crate::presentation::work_area(anchor) {
-                            logic::candidate_position(
-                                input_position,
-                                pixels(logic::INPUT_WIDTH, dpi),
-                                (pixels(candidate.width, dpi), pixels(candidate.height, dpi)),
-                                pixels(logic::GAP, dpi),
-                                &work,
-                            )
-                        } else {
-                            (
-                                input_position.0 + pixels(candidate_offset, dpi),
-                                input_position.1,
-                            )
-                        }
-                    } else {
-                        input_position
-                    }
-                } else {
-                    crate::presentation::popup_position(
-                        anchor,
-                        pixels(candidate.width, dpi),
-                        pixels(candidate.height, dpi),
-                    )
-                };
-                Some((
-                    x,
+                        0
+                    },
                     y,
                     pixels(c.layout.width, dpi),
                     pixels(c.layout.height, dpi),
-                ))
-            })
+                ));
+            }
+            let anchor = c.snapshot.anchor.as_ref().filter(|a| a.valid)?;
+            let (x, y) = if input {
+                let input_position = crate::presentation::popup_position(
+                    anchor,
+                    pixels(logic::INPUT_WIDTH, dpi),
+                    pixels(logic::INPUT_HEIGHT, dpi),
+                );
+                if self.role == Role::Candidates {
+                    if let Some(work) = crate::presentation::work_area(anchor) {
+                        logic::candidate_position(
+                            input_position,
+                            pixels(logic::INPUT_WIDTH, dpi),
+                            (pixels(candidate.width, dpi), pixels(candidate.height, dpi)),
+                            pixels(logic::GAP, dpi),
+                            &work,
+                        )
+                    } else {
+                        (
+                            input_position.0 + pixels(candidate_offset, dpi),
+                            input_position.1,
+                        )
+                    }
+                } else {
+                    input_position
+                }
+            } else {
+                crate::presentation::popup_position(
+                    anchor,
+                    pixels(candidate.width, dpi),
+                    pixels(candidate.height, dpi),
+                )
+            };
+            Some((
+                x,
+                y,
+                pixels(c.layout.width, dpi),
+                pixels(c.layout.height, dpi),
+            ))
         })
     }
-    /// 将当前客户区尺寸和 DPI 同步到已创建的渲染目标。
-    fn resize(&self) -> windows_core::Result<()> {
-        let app = self.app.borrow();
-        if let Some(target) = &app.graphics.target {
-            d2d::resize_target(&target.target, self.hwnd.get(), self.dpi.get())?;
-        }
-        Ok(())
-    }
-    /// 丢弃可能失效的渲染目标，并按恢复策略安排重试或记录致命错误。
-    ///
-    /// 只有设备丢失且重试次数未耗尽时才设置短定时器；定时器创建失败会转为
-    /// 健康错误，后续绘制不再继续。
-    fn graphics_error(&self, error: windows_core::Error) {
-        self.app.borrow_mut().graphics.target = None;
-        if !self
-            .recovery
-            .borrow_mut()
-            .failed(error.code() == D2DERR_RECREATE_TARGET)
-        {
-            self.fail(error);
-            return;
-        }
-        unsafe {
-            if SetTimer(Some(self.hwnd.get()), RETRY_TIMER, 100, None) == 0 {
-                self.fail(windows_core::Error::from_thread());
-            }
-        }
-    }
-    /// 绘制当前内容；绘制结束后才将恢复计数清零。
-    ///
-    /// Direct2D/DirectWrite 错误由调用方交给 [`Window::graphics_error`] 处理。
-    fn paint(&self) -> windows_core::Result<()> {
-        let mut app = self.app.borrow_mut();
-        app.graphics
-            .ensure_target(self.hwnd.get(), self.dpi.get())?;
-        let d2d::Target { target, brush } = app
+
+    fn paint(&mut self, hwnd: HWND, dpi: u32) -> windows_core::Result<()> {
+        self.graphics.ensure_target(hwnd, dpi)?;
+        let d2d::Target { target, brush } = self
             .graphics
             .target
             .as_ref()
@@ -400,7 +303,7 @@ impl Window {
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             let draw = DrawGuard::begin(target);
             target.Clear(Some(&color(0xC0C0C0)));
-            if let Some(c) = &app.content {
+            if let Some(c) = &self.content {
                 let width = c.layout.width;
                 let height = c.layout.height;
                 draw_frame(target, brush, width, height);
@@ -420,7 +323,7 @@ impl Window {
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                     brush.SetColor(&color(0x3FC0C0));
-                    let scale = self.dpi.get() as f32 / 96.0;
+                    let scale = dpi as f32 / 96.0;
                     let caret_x = ((area.left + preedit.caret_x - scroll) * scale).round() / scale;
                     let caret_width = (2.0 * scale).round().max(1.0) / scale;
                     target.FillRectangle(
@@ -438,7 +341,7 @@ impl Window {
                     d2d::draw_text_layout(
                         target,
                         brush,
-                        &app.graphics.label_digits,
+                        &self.graphics.label_digits,
                         (width - 32.0) / 2.0,
                         height - 18.0,
                         0x000080,
@@ -452,9 +355,9 @@ impl Window {
                         target,
                         brush,
                         if indicator.ascii_mode {
-                            &app.graphics.mode_ascii
+                            &self.graphics.mode_ascii
                         } else {
-                            &app.graphics.mode_zh
+                            &self.graphics.mode_zh
                         },
                         PAD,
                         PAD,
@@ -464,7 +367,7 @@ impl Window {
                 }
                 for cell in &c.layout.cells {
                     let usable = enabled(&c.snapshot, cell.hit);
-                    let pressed = app.gesture.pressed == Some(cell.hit);
+                    let pressed = self.gesture.pressed == Some(cell.hit);
                     let bounds = rect(cell.left, cell.top, cell.right, cell.bottom);
                     if pressed {
                         brush.SetColor(&color(0xA0A0A0));
@@ -520,27 +423,46 @@ impl Window {
             }
             draw.finish()?;
         }
-        self.recovery.borrow_mut().succeeded();
         Ok(())
     }
-    /// 将客户区像素坐标转换为 DIP，并在当前布局中查找命中控件。
-    fn hit(&self, param: LPARAM) -> Option<Hit> {
-        let x = param.0 as u16 as i16 as f32 * 96.0 / self.dpi.get() as f32;
-        let y = (param.0 >> 16) as u16 as i16 as f32 * 96.0 / self.dpi.get() as f32;
-        self.app
-            .borrow()
-            .content
-            .as_ref()
-            .and_then(|c| c.layout.hit(x, y))
+
+    fn cancel_gesture(&mut self) {
+        self.gesture.cancel();
+    }
+
+    fn clear_content(&mut self) {
+        self.content = None;
+    }
+
+    fn press(&mut self, x: f32, y: f32) -> bool {
+        let hit = self.hit(x, y);
+        if let Some(c) = &self.content {
+            self.gesture.press(hit, &c.snapshot);
+        }
+        self.gesture.pressed.is_some()
+    }
+
+    fn release(&mut self, x: f32, y: f32) -> Option<(EventSink, UiAction)> {
+        let hit = self.hit(x, y);
+        let Self {
+            content, gesture, ..
+        } = self;
+        content.as_ref().and_then(|c| {
+            gesture
+                .release(hit, &c.snapshot)
+                .map(|e| (c.events.clone(), e))
+        })
+    }
+
+    fn motion(&mut self, x: f32, y: f32) -> bool {
+        let hit = self.hit(x, y);
+        self.gesture.motion(hit)
     }
 }
 
 impl ThemeBackend for Abc {
     fn candidates_visible(&self) -> bool {
-        unsafe {
-            IsWindowVisible(self.candidates.hwnd.get()).as_bool()
-                || IsWindowVisible(self.input.hwnd.get()).as_bool()
-        }
+        self.candidates.is_visible() || self.input.is_visible()
     }
     /// 在普通候选界面与独立模式提示窗之间切换；任一侧失败时隐藏整组界面。
     fn render(&mut self, snapshot: &CandidateView, events: &EventSink) -> Result<(), String> {
@@ -551,12 +473,11 @@ impl ThemeBackend for Abc {
             // transition cannot briefly show both presentations.
             self.input.hide();
             self.candidates.hide();
-            self.mode_indicator.render(snapshot, events)
+            render_window(&self.mode_indicator, snapshot, events)
         } else {
             self.mode_indicator.hide();
-            self.candidates
-                .render(snapshot, events)
-                .and_then(|_| self.input.render(snapshot, events))
+            render_window(&self.candidates, snapshot, events)
+                .and_then(|_| render_window(&self.input, snapshot, events))
         };
         if result.is_err() {
             self.hide();
@@ -585,312 +506,120 @@ impl ThemeBackend for Abc {
     }
 }
 
-impl Window {
-    /// 应用新快照，并按可见性决定只更新定位还是重建并显示内容。
-    ///
-    /// 预编辑游标等仅布局变化可复用当前内容，不取消按压手势，也不重建布局；
-    /// 内容或可见性发生变化时先取消手势。快照校验、定位和健康检查错误均向上传播。
-    fn render(&self, snapshot: &CandidateView, events: &EventSink) -> Result<(), String> {
-        if let Some(preedit) = &snapshot.preedit {
-            preedit.validate()?;
-        }
-        // Layout-only snapshots must not cancel a pressed candidate, rebuild
-        // text layouts, or repaint content. position() handles DPI transitions.
-        let moved = {
-            let mut app = self.app.borrow_mut();
-            if let Some(content) = app.content.as_mut()
-                && self.is_visible(snapshot)
-                && crate::theme_api::same_content(&content.snapshot, snapshot)
-            {
-                content.snapshot = snapshot.clone();
-                content.events = events.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if moved {
-            self.position().map_err(|e| e.to_string())?;
-            return self.health();
-        }
-        self.cancel();
-        self.health()?;
-        if !self.is_visible(snapshot) {
-            self.hide();
-            return Ok(());
-        }
-        let was_hidden = self.app.borrow().content.is_none();
-        {
-            let mut app = self.app.borrow_mut();
-            let layout = Layout::new(snapshot.items.len(), self.role);
-            let preedit = if self.role == Role::Input
-                && let Some(preedit) = &snapshot.preedit
-            {
-                let text_layout = d2d::create_text_layout(
-                    &app.graphics.write,
-                    &preedit.text,
-                    &app.graphics.text,
-                    1_000_000.0,
-                    layout.height - 2.0 * PAD,
-                )
-                .map_err(|e| e.to_string())?;
-                let mut caret_x = 0.0;
-                let mut caret_y = 0.0;
-                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-                unsafe {
-                    text_layout
-                        .HitTestTextPosition(
-                            preedit.cursor,
-                            false,
-                            &mut caret_x,
-                            &mut caret_y,
-                            &mut metrics,
-                        )
-                        .ok()
-                        .map_err(|e| e.to_string())?;
-                }
-                Some(PreeditLayout {
-                    layout: text_layout,
-                    caret_x,
-                })
-            } else {
-                None
-            };
-            let candidates = if self.role == Role::Candidates {
-                let mut layouts = Vec::with_capacity(snapshot.items.len());
-                for (i, item) in snapshot.items.iter().enumerate() {
-                    let cell = &layout.cells[i];
-                    let label = format!("{}:{}", i + 1, item.primary_text);
-                    layouts.push(
-                        d2d::create_text_layout(
-                            &app.graphics.write,
-                            &label,
-                            &app.graphics.text,
-                            cell.right - cell.left,
-                            cell.bottom - cell.top,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
-                }
-                layouts
-            } else {
-                Vec::new()
-            };
-            app.content = Some(Content {
-                snapshot: snapshot.clone(),
-                events: events.clone(),
-                layout,
-                preedit,
-                candidates,
-            });
-        }
-        self.position().map_err(|e| e.to_string())?;
-        if was_hidden {
-            // A hidden HWND render target retains its last presented pixels.
-            // Replace them before the window can expose the previous composition.
-            if let Err(error) = self.paint() {
-                self.graphics_error(error);
-            }
-        }
-        unsafe {
-            let _ = ShowWindow(
-                self.hwnd.get(),
-                if self.preview && self.role == Role::Candidates {
-                    SW_SHOW
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
-        }
-        self.invalidate();
-        self.health()
-    }
-    /// 判断当前角色是否应消费并展示这份快照。
-    fn is_visible(&self, snapshot: &CandidateView) -> bool {
-        match self.role {
-            Role::Input => crate::presentation::is_visible(snapshot) && snapshot.preedit.is_some(),
-            Role::Candidates => {
-                crate::presentation::is_visible(snapshot) && !snapshot.items.is_empty()
-            }
-            Role::ModeIndicator => {
-                crate::presentation::is_mode_indicator_visible(snapshot)
-                    && !crate::presentation::is_visible(snapshot)
-            }
-        }
-    }
-    /// 清除当前内容、停止恢复定时器并隐藏 HWND。
-    fn hide(&self) {
-        self.cancel();
-        self.app.borrow_mut().content = None;
-        self.recovery.borrow_mut().waiting = false;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd.get()), RETRY_TIMER);
-            let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
-        }
-    }
-    /// 返回创建或回调过程中记录的首个错误。
-    fn health(&self) -> Result<(), String> {
-        self.error
-            .borrow()
-            .as_ref()
-            .map_or(Ok(()), |e| Err(e.clone()))
-    }
-}
-
-impl Drop for Window {
-    /// 在释放状态前解除回调指针，再停止定时器并销毁 HWND。
-    fn drop(&mut self) {
-        unsafe {
-            win32::destroy_window(self.hwnd.get(), &[RETRY_TIMER], || self.cancel());
-        }
-    }
-}
-
-/// Win32 窗口过程入口：在跨越系统回调 ABI 边界前捕获所有 Rust panic，避免异常展开进入系统代码。
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match catch_unwind(AssertUnwindSafe(|| unsafe { dispatch(hwnd, msg, wp, lp) })) {
-        Ok(result) => result,
-        Err(_) => {
-            unsafe {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
-                if let Some(window) = ptr.as_ref()
-                    && let Ok(mut error) = window.error.try_borrow_mut()
-                {
-                    *error = Some("theme_abc native callback panicked".into());
-                }
-            }
-            LRESULT(0)
-        }
-    }
-}
-
-/// 分派单个 Win32 消息；仅在这里访问绑定到 HWND 的 [`Window`] 指针。
+/// 应用新快照，并按可见性决定只更新定位还是重建并显示内容。
 ///
-/// `WM_NCCREATE` 安装由后端持有的稳定指针，`WM_NCDESTROY` 将其解除；输入事件
-/// 只有在按下与释放命中同一且仍启用的控件时才发送给主题事件接收端。
-unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if msg == WM_NCCREATE as u32 {
-            return win32::attach_create_param::<Window>(hwnd, lp, |window, h| {
-                window.hwnd.set(h);
-            });
-        }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
-        if let Some(window) = ptr.as_ref() {
-            match msg as i32 {
-                WM_PAINT => {
-                    let _paint = PaintGuard::begin(hwnd);
-                    let can_paint =
-                        window.error.borrow().is_none() && !window.recovery.borrow().waiting;
-                    if can_paint && let Err(e) = window.paint() {
-                        window.graphics_error(e);
-                    }
-                    return LRESULT(0);
-                }
-                WM_ERASEBKGND => return LRESULT(1),
-                WM_CLOSE => {
-                    // Closing the preview window ends the process. The live tool
-                    // window is destroyed by the shutdown path and never posts
-                    // WM_CLOSE.
-                    if window.preview {
-                        PostQuitMessage(0);
-                        // Leave HWND destruction to the owning backend's Drop.
-                        return LRESULT(0);
-                    }
-                    return DefWindowProcW(hwnd, msg, wp, lp);
-                }
-                WM_MOUSEACTIVATE => {
-                    // The preview window must be activatable so it can be closed
-                    // (Alt+F4); the live strip never activates the host.
-                    if window.preview && window.role == Role::Candidates {
-                        return DefWindowProcW(hwnd, msg, wp, lp);
-                    }
-                    return LRESULT(MA_NOACTIVATE as isize);
-                }
-                WM_SIZE => {
-                    if let Err(e) = window.resize() {
-                        window.graphics_error(e);
-                    }
-                    return LRESULT(0);
-                }
-                WM_DPICHANGED => {
-                    window.dpi.set((wp.0 as u32 & 0xffff).max(1));
-                    window.cancel();
-                    if let Err(e) = window.position() {
-                        window.fail(e);
-                    }
-                    if let Err(e) = window.resize() {
-                        window.graphics_error(e);
-                    }
-                    window.invalidate();
-                    return LRESULT(0);
-                }
-                WM_TIMER if wp.0 == RETRY_TIMER => {
-                    let _ = KillTimer(Some(hwnd), RETRY_TIMER);
-                    window.recovery.borrow_mut().waiting = false;
-                    window.invalidate();
-                    return LRESULT(0);
-                }
-                WM_LBUTTONDOWN => {
-                    let hit = window.hit(lp);
-                    let pressed = {
-                        let mut app = window.app.borrow_mut();
-                        let App {
-                            content, gesture, ..
-                        } = &mut *app;
-                        if let Some(c) = content {
-                            gesture.press(hit, &c.snapshot);
-                        }
-                        gesture.pressed.is_some()
-                    };
-                    if pressed {
-                        let _ = SetCapture(hwnd);
-                    }
-                    window.invalidate();
-                    return LRESULT(0);
-                }
-                WM_LBUTTONUP => {
-                    let hit = window.hit(lp);
-                    let event = {
-                        let mut app = window.app.borrow_mut();
-                        let App {
-                            content, gesture, ..
-                        } = &mut *app;
-                        content.as_ref().and_then(|c| {
-                            gesture
-                                .release(hit, &c.snapshot)
-                                .map(|e| (c.events.clone(), e))
-                        })
-                    };
-                    window.cancel();
-                    if let Some((sender, event)) = event {
-                        sender.send(event);
-                    }
-                    window.invalidate();
-                    return LRESULT(0);
-                }
-                WM_MOUSEMOVE => {
-                    let hit = window.hit(lp);
-                    let changed = window.app.borrow_mut().gesture.motion(hit);
-                    win32::track_mouse_leave(hwnd);
-                    if changed {
-                        window.invalidate();
-                    }
-                    return LRESULT(0);
-                }
-                WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
-                    window.cancel();
-                    window.invalidate();
-                    return LRESULT(0);
-                }
-                WM_NCDESTROY => {
-                    win32::detach_window(hwnd, &window.hwnd);
-                }
-                _ => {}
-            }
-        }
-        DefWindowProcW(hwnd, msg, wp, lp)
+/// 预编辑游标等仅布局变化可复用当前内容，不取消按压手势，也不重建布局；
+/// 内容或可见性发生变化时先取消手势。快照校验、定位和健康检查错误均向上传播。
+fn render_window(
+    window: &Window,
+    snapshot: &CandidateView,
+    events: &EventSink,
+) -> Result<(), String> {
+    if let Some(preedit) = &snapshot.preedit {
+        preedit.validate()?;
     }
+    // Layout-only snapshots must not cancel a pressed candidate, rebuild
+    // text layouts, or repaint content. position() handles DPI transitions.
+    let moved = {
+        let mut app = window.handler_mut();
+        let visible = app.is_visible(snapshot);
+        if let Some(content) = app.content.as_mut()
+            && visible
+            && crate::theme_api::same_content(&content.snapshot, snapshot)
+        {
+            content.snapshot = snapshot.clone();
+            content.events = events.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if moved {
+        window.position().map_err(|e| e.to_string())?;
+        return window.health();
+    }
+    window.cancel();
+    window.health()?;
+    if !window.handler().is_visible(snapshot) {
+        window.hide();
+        return Ok(());
+    }
+    let was_hidden = window.handler().content.is_none();
+    {
+        let mut app = window.handler_mut();
+        let layout = Layout::new(snapshot.items.len(), app.role);
+        let preedit = if app.role == Role::Input
+            && let Some(preedit) = &snapshot.preedit
+        {
+            let text_layout = d2d::create_text_layout(
+                &app.graphics.write,
+                &preedit.text,
+                &app.graphics.text,
+                1_000_000.0,
+                layout.height - 2.0 * PAD,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut caret_x = 0.0;
+            let mut caret_y = 0.0;
+            let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+            unsafe {
+                text_layout
+                    .HitTestTextPosition(
+                        preedit.cursor,
+                        false,
+                        &mut caret_x,
+                        &mut caret_y,
+                        &mut metrics,
+                    )
+                    .ok()
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(PreeditLayout {
+                layout: text_layout,
+                caret_x,
+            })
+        } else {
+            None
+        };
+        let candidates = if app.role == Role::Candidates {
+            let mut layouts = Vec::with_capacity(snapshot.items.len());
+            for (i, item) in snapshot.items.iter().enumerate() {
+                let cell = &layout.cells[i];
+                let label = format!("{}:{}", i + 1, item.primary_text);
+                layouts.push(
+                    d2d::create_text_layout(
+                        &app.graphics.write,
+                        &label,
+                        &app.graphics.text,
+                        cell.right - cell.left,
+                        cell.bottom - cell.top,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+            layouts
+        } else {
+            Vec::new()
+        };
+        app.content = Some(Content {
+            snapshot: snapshot.clone(),
+            events: events.clone(),
+            layout,
+            preedit,
+            candidates,
+        });
+    }
+    window.position().map_err(|e| e.to_string())?;
+    if was_hidden {
+        // A hidden HWND render target retains its last presented pixels.
+        // Replace them before the window can expose the previous composition.
+        if let Err(error) = window.paint() {
+            window.graphics_error(error);
+        }
+    }
+    window.show();
+    window.invalidate();
+    window.health()
 }
 
 /// ABC 主题工厂；默认配置来自同目录的 `config.json`。
