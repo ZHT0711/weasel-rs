@@ -160,10 +160,12 @@ struct UiState {
     xaml_window: HWND,
     /// 是否为可激活的独立预览窗口；实时窗口不得抢占宿主焦点。
     preview: bool,
-    /// 最近成功提交的候选内容，用于跳过未变化时的视觉树重建。
+    /// 候选内容未变时跳过的依据；最近成功提交的候选快照。
     last_snapshot: Option<CandidateView>,
     /// 最近一次渲染时的系统透明效果开关状态。
     last_transparency: Option<bool>,
+    /// 系统主题或字体外观是否已失效；仅在初始化后及 `refresh_appearance` 后置位。
+    appearance_dirty: bool,
     /// 根视觉树的 DIP 尺寸及测量时窗口 DPI；内容或 DPI 变化时失效。
     measured_size: Option<(u32, Size)>,
 }
@@ -329,6 +331,7 @@ unsafe fn create_initialized(
         .map_err(|error| format!("XAML root attachment failed: {error}"))?;
 
     let theme = CandidateTheme::new(config);
+    let mut revokers = Vec::new();
     let use_host_backdrop = backdrop.is_some();
     theme
         .prepare(
@@ -341,10 +344,14 @@ unsafe fn create_initialized(
             use_host_backdrop,
         )
         .map_err(|error| format!("theme preparation failed: {error}"))?;
+    theme
+        .init_quick_actions(&quick_actions, &mut revokers)
+        .map_err(|error| format!("quick action initialization failed: {error}"))?;
+    apply_dwm_theme_handles(window, xaml_window);
 
     Ok(Box::new(UiState {
         first_frame: None,
-        revokers: Vec::new(),
+        revokers,
         root,
         _presentation: presentation,
         candidate_panel: content,
@@ -364,6 +371,7 @@ unsafe fn create_initialized(
         preview: mode != UiMode::Live,
         last_snapshot: None,
         last_transparency: None,
+        appearance_dirty: false,
         measured_size: None,
     }))
 }
@@ -411,20 +419,22 @@ impl ThemeBackend for UiState {
         self.last_snapshot = None;
         self.last_transparency = None;
         self.measured_size = None;
-        self.revokers.clear();
-        // 隐藏后再清空视觉树，避免最后一帧只剩边框。
-        if let Ok(children) = self.rows.Children() {
-            let _ = children.Clear();
-        }
-        if let Ok(children) = self.quick_actions.Children() {
-            let _ = children.Clear();
-        }
+        // 清空共享事件接收端并折叠面板，保留控件池与持久化事件撤销句柄，
+        // 避免下次显示闪烁旧文本或派发过时回调。
+        self.theme.clear_events();
+        let _ = self.candidate_panel.SetVisibility(Visibility::Collapsed);
+        let _ = self
+            .mode_indicator
+            .panel()
+            .SetVisibility(Visibility::Collapsed);
     }
 
     fn refresh_appearance(&mut self) -> Result<(), String> {
         self.theme.refresh();
+        self.appearance_dirty = true;
         self.last_snapshot = None;
         self.last_transparency = None;
+        self.measured_size = None;
         Ok(())
     }
 }
@@ -606,15 +616,23 @@ fn render_snapshot(
     let transparency_enabled = crate::appearance::is_transparency_enabled();
     let use_host_backdrop = state.backdrop.is_some();
 
-    let unchanged = state.last_transparency == Some(transparency_enabled)
+    let unchanged = !state.appearance_dirty
+        && state.last_transparency == Some(transparency_enabled)
         && state
             .last_snapshot
             .as_ref()
             .is_some_and(|old| same_content(old, snapshot));
-    if !unchanged {
-        state.revokers.clear();
-        state.measured_size = None;
-        apply_dwm_theme(state);
+    if unchanged {
+        state.theme.set_events(events);
+    } else {
+        let appearance_dirty = state.appearance_dirty;
+        let transparency_changed = state.last_transparency != Some(transparency_enabled);
+        if visual::needs_remeasure(state.last_snapshot.as_ref(), snapshot, appearance_dirty) {
+            state.measured_size = None;
+        }
+        if appearance_dirty {
+            apply_dwm_theme(state);
+        }
         if let Err(error) = state.theme.render(
             &state.root,
             &state.candidate_panel,
@@ -626,12 +644,16 @@ fn render_snapshot(
             events,
             &mut state.revokers,
             use_host_backdrop,
+            appearance_dirty,
         ) {
             return Err(format!("theme update failed: {error}"));
         }
-        if let Some(backdrop) = &state.backdrop {
+        if (appearance_dirty || transparency_changed)
+            && let Some(backdrop) = &state.backdrop
+        {
             backdrop.set_spec(state.theme.backdrop_spec(transparency_enabled));
         }
+        state.appearance_dirty = false;
         state.last_transparency = Some(transparency_enabled);
     }
 
@@ -740,6 +762,10 @@ fn render_snapshot(
 ///
 /// 系统设置读取失败时直接跳过；DWM 属性设置结果不作为渲染失败传播。
 fn apply_dwm_theme(state: &UiState) {
+    apply_dwm_theme_handles(state.window, state.xaml_window);
+}
+
+fn apply_dwm_theme_handles(window: HWND, xaml_window: HWND) {
     let Ok(settings) = UISettings::new() else {
         return;
     };
@@ -753,14 +779,9 @@ fn apply_dwm_theme(state: &UiState) {
     unsafe {
         let value = &dark_mode as *const i32 as *const core::ffi::c_void;
         let size = std::mem::size_of_val(&dark_mode) as u32;
+        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, value, size);
         let _ = DwmSetWindowAttribute(
-            state.window,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            value,
-            size,
-        );
-        let _ = DwmSetWindowAttribute(
-            state.xaml_window,
+            xaml_window,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             value,
             size,

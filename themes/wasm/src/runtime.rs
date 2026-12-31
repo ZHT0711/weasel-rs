@@ -126,6 +126,11 @@ pub struct HostState {
     /// `measure_text` 调用计数（测试用）。
     pub measure_calls: u32,
     image_calls: u32,
+    /// 当前事务首次修改展示状态前按需捕获的回滚快照。
+    rollback: Option<Presentation>,
+    #[cfg(test)]
+    /// 测试用：记录按需快照捕获次数，用于验证无修改回调零快照。
+    pub(crate) snapshot_captures: usize,
 }
 
 /// 一个 WASM 表面的完整、可事务回滚展示状态。
@@ -135,15 +140,20 @@ pub struct HostState {
 #[derive(Clone)]
 pub(crate) struct SurfaceState {
     pub(crate) kind: SurfaceKind,
-    pub(crate) layers: crate::layers::LayerScene,
+    pub(crate) layers: Arc<crate::layers::LayerScene>,
     pub(crate) selected_layer: Option<u32>,
     pub(crate) layers_edited: bool,
     pub(crate) main_edited: bool,
     pub(crate) main_updated: bool,
-    pub(crate) presented_commands: Vec<DrawCommand>,
+    pub(crate) presented_commands: Arc<[DrawCommand]>,
     pub(crate) draw_depth: usize,
-    pub(crate) pending_frame: Option<Vec<DrawCommand>>,
-    pub(crate) regions: Vec<HitRegion>,
+    pub(crate) pending_frame: Option<Arc<[DrawCommand]>>,
+    pub(crate) regions: Arc<[HitRegion]>,
+    /// 本事务暂存的主画布命中区；仅在主画布提交时替换 `regions`。
+    pub(crate) pending_regions: Vec<HitRegion>,
+    /// 本事务中当前选中图层暂存的绘制命令与命中区，切出图层时一次性提交为 `Arc`。
+    pub(crate) pending_layer_commands: Vec<DrawCommand>,
+    pub(crate) pending_layer_regions: Vec<HitRegion>,
     /// 按下时记录图层、代次与区域，防止释放事件命中已经替换的目标。
     pub(crate) pressed_target: Option<(u32, u64, i32)>,
     pub(crate) commands: Vec<DrawCommand>,
@@ -161,15 +171,18 @@ impl SurfaceState {
     fn new(kind: SurfaceKind) -> Self {
         Self {
             kind,
-            layers: Default::default(),
+            layers: Arc::default(),
             selected_layer: None,
             layers_edited: false,
             main_edited: false,
             main_updated: false,
-            presented_commands: Vec::new(),
+            presented_commands: Arc::from([]),
             draw_depth: 0,
             pending_frame: None,
-            regions: Vec::new(),
+            regions: Arc::from([]),
+            pending_regions: Vec::new(),
+            pending_layer_commands: Vec::new(),
+            pending_layer_regions: Vec::new(),
             pressed_target: None,
             commands: Vec::new(),
             size: (0.0, 0.0),
@@ -213,6 +226,9 @@ impl Default for HostState {
             notes: Vec::new(),
             measure_calls: 0,
             image_calls: 0,
+            rollback: None,
+            #[cfg(test)]
+            snapshot_captures: 0,
         }
     }
 }
@@ -279,13 +295,24 @@ impl HostState {
         self.surfaces.get(&id)
     }
 
+    /// 在事务首次修改展示状态前按需捕获回滚快照，避免无修改回调的额外克隆。
+    pub(crate) fn snapshot_for_mutation(&mut self) {
+        if self.rollback.is_none() {
+            #[cfg(test)]
+            {
+                self.snapshot_captures += 1;
+            }
+            self.rollback = Some(Presentation::capture(self));
+        }
+    }
+
     fn touch_surface(&mut self) -> wasmtime::Result<()> {
         self.charge(0)?;
-        let surface = self.surface_mut();
-        if surface.selected_layer.is_some() {
+        if self.surface().selected_layer.is_some() {
             return Err(wasmtime::format_err!("surface changes are not layer-local"));
         }
-        surface.touched = true;
+        self.snapshot_for_mutation();
+        self.surface_mut().touched = true;
         Ok(())
     }
 
@@ -334,9 +361,17 @@ impl HostState {
         if !command.is_finite() {
             return Err(wasmtime::format_err!("non-finite draw coordinates"));
         }
-        if self.surface().commands.len() >= 1024 {
+        if let Some(id) = self.surface().selected_layer {
+            if !self.surface().layers.layers.iter().any(|l| l.id == id) {
+                return Err(wasmtime::format_err!("drawing target layer removed"));
+            }
+            if self.surface().pending_layer_commands.len() >= 1024 {
+                return Err(wasmtime::format_err!("layer command limit"));
+            }
+        } else if self.surface().commands.len() >= 1024 {
             return Err(wasmtime::format_err!("theme draw-command limit exceeded"));
         }
+        self.snapshot_for_mutation();
         let surface = self.surface_mut();
         surface.touched = true;
         match &command {
@@ -354,17 +389,8 @@ impl HostState {
             }
             _ => {}
         }
-        if let Some(id) = surface.selected_layer {
-            let layer = surface
-                .layers
-                .layers
-                .iter_mut()
-                .find(|layer| layer.id == id)
-                .ok_or_else(|| wasmtime::format_err!("drawing target layer removed"))?;
-            if layer.commands.len() >= 1024 {
-                return Err(wasmtime::format_err!("layer command limit"));
-            }
-            layer.commands.push(command);
+        if surface.selected_layer.is_some() {
+            surface.pending_layer_commands.push(command);
             surface.layers_edited = true;
         } else {
             surface.main_edited = true;
@@ -668,11 +694,13 @@ fn surface_create(mut caller: Caller<'_, HostState>, kind: i32) -> wasmtime::Res
     if state.surfaces.len() >= MAX_SURFACES {
         return Ok(crate::abi::ErrorCode::ResourceLimit as i32);
     }
-    let id = state.next_surface;
-    state.next_surface = state
+    let next = state
         .next_surface
         .checked_add(1)
         .ok_or_else(|| wasmtime::format_err!("surface id exhausted"))?;
+    state.snapshot_for_mutation();
+    let id = state.next_surface;
+    state.next_surface = next;
     state.surfaces.insert(id, SurfaceState::new(kind));
     Ok(id)
 }
@@ -693,9 +721,11 @@ fn surface_destroy(mut caller: Caller<'_, HostState>, id: i32) -> wasmtime::Resu
             "balance draw state before destroying a surface"
         ));
     }
-    if state.surfaces.remove(&id).is_none() {
+    if !state.surfaces.contains_key(&id) {
         return Ok(crate::abi::ErrorCode::InvalidHandle as i32);
     }
+    state.snapshot_for_mutation();
+    state.surfaces.remove(&id);
     if state.selected_surface == id {
         state.selected_surface = PRIMARY_SURFACE;
     }
@@ -715,7 +745,10 @@ fn surface_select(mut caller: Caller<'_, HostState>, id: i32) -> wasmtime::Resul
     if !state.surfaces.contains_key(&id) {
         return Ok(crate::abi::ErrorCode::InvalidHandle as i32);
     }
-    state.selected_surface = id;
+    if state.selected_surface != id {
+        state.snapshot_for_mutation();
+        state.selected_surface = id;
+    }
     Ok(crate::abi::ErrorCode::Success as i32)
 }
 
@@ -753,16 +786,17 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
          -> wasmtime::Result<()> {
             c.data_mut().charge(0)?;
             let s = c.data_mut();
+            let region_total = s.surface().pending_regions.len()
+                + s.surface().pending_layer_regions.len()
+                + s.surface()
+                    .layers
+                    .layers
+                    .iter()
+                    .map(|l| l.regions.len())
+                    .sum::<usize>();
             if !s.frame_open
                 || id <= 0
-                || s.surface().regions.len()
-                    + s.surface()
-                        .layers
-                        .layers
-                        .iter()
-                        .map(|l| l.regions.len())
-                        .sum::<usize>()
-                    >= 256
+                || region_total >= 256
                 || ![x, y, w, h, radius].iter().all(|v| v.is_finite())
                 || w <= 0.0
                 || h <= 0.0
@@ -770,19 +804,13 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
             {
                 return Err(wasmtime::format_err!("invalid hit region"));
             }
+            s.snapshot_for_mutation();
             let surface = s.surface_mut();
             surface.touched = true;
-            let regions = match surface.selected_layer {
-                Some(id) => {
-                    &mut surface
-                        .layers
-                        .layers
-                        .iter_mut()
-                        .find(|l| l.id == id)
-                        .unwrap()
-                        .regions
-                }
-                None => &mut surface.regions,
+            let regions = if surface.selected_layer.is_some() {
+                &mut surface.pending_layer_regions
+            } else {
+                &mut surface.pending_regions
             };
             if regions.iter().any(|r| r.id == id) {
                 return Err(wasmtime::format_err!("duplicate region id"));
@@ -952,6 +980,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
             {
                 return Err(wasmtime::format_err!("invalid content/anchor geometry"));
             }
+            c.data_mut().snapshot_for_mutation();
             let surface = c.data_mut().surface_mut();
             surface.touched = true;
             surface.size = (w, h);
@@ -974,6 +1003,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
             {
                 return Err(wasmtime::format_err!("invalid panel bounds"));
             }
+            c.data_mut().snapshot_for_mutation();
             let surface = c.data_mut().surface_mut();
             surface.touched = true;
             surface.panel_style.bounds = Some(crate::protocol::Rect { x, y, w, h });
@@ -1136,8 +1166,12 @@ impl WasmRuntime {
         state.measure_calls = 0;
         state.image_calls = 0;
         state.selected_surface = PRIMARY_SURFACE;
+        state.rollback = None;
         for surface in state.surfaces.values_mut() {
             surface.commands.clear();
+            surface.pending_regions.clear();
+            surface.pending_layer_commands.clear();
+            surface.pending_layer_regions.clear();
             surface.selected_layer = None;
             surface.layers_edited = false;
             surface.main_edited = false;
@@ -1174,39 +1208,27 @@ impl WasmRuntime {
         initialize: bool,
         call: impl FnOnce(&mut Self) -> Result<FrameResult, String>,
     ) -> Result<(), String> {
-        let before = Presentation::capture(self.store.data());
-        let old_regions = before
-            .surfaces
-            .iter()
-            .map(|(&id, surface)| (id, surface.regions.clone()))
-            .collect::<BTreeMap<_, _>>();
         self.set_fuel(budget)?;
-        {
-            let state = self.store.data_mut();
-            state.frame_open = !initialize;
-            if !initialize {
-                for surface in state.surfaces.values_mut() {
-                    surface.regions.clear();
-                }
-            }
-        }
+        self.store.data_mut().frame_open = !initialize;
         let result = call(self).and_then(|outcome| {
             let state = self.store.data();
             let region_count = state
                 .surfaces
-                .iter()
-                .map(|(&id, surface)| {
-                    let main = if surface.main_edited || !surface.layers_edited {
-                        surface.regions.len()
+                .values()
+                .map(|surface| {
+                    let main = if surface.touched && (surface.main_edited || !surface.layers_edited)
+                    {
+                        surface.pending_regions.len()
                     } else {
-                        old_regions.get(&id).map_or(0, Vec::len)
+                        surface.regions.len()
                     };
-                    main + surface
-                        .layers
-                        .layers
-                        .iter()
-                        .map(|layer| layer.regions.len())
-                        .sum::<usize>()
+                    main + surface.pending_layer_regions.len()
+                        + surface
+                            .layers
+                            .layers
+                            .iter()
+                            .map(|layer| layer.regions.len())
+                            .sum::<usize>()
                 })
                 .sum::<usize>();
             if outcome == FrameResult::Present && region_count > 256 {
@@ -1254,9 +1276,12 @@ impl WasmRuntime {
         });
         let state = self.store.data_mut();
         state.frame_open = false;
-        if result.is_err() || (!initialize && result != Ok(FrameResult::Present)) {
+        if (result.is_err() || (!initialize && result != Ok(FrameResult::Present)))
+            && let Some(before) = state.rollback.take()
+        {
             before.restore(state);
         }
+        state.rollback = None;
         if result == Ok(FrameResult::Present) {
             if !state.surfaces.values().any(|surface| surface.touched) {
                 // 保留 ABI v2 的“空 Present 清空主画面”语义；若明确修改了辅助表面，
@@ -1267,27 +1292,27 @@ impl WasmRuntime {
                     .expect("primary surface")
                     .touched = true;
             }
-            for (&id, surface) in &mut state.surfaces {
+            for surface in state.surfaces.values_mut() {
                 if !surface.touched {
-                    if let Some(regions) = old_regions.get(&id) {
-                        surface.regions = regions.clone();
-                    }
+                    surface.pending_regions.clear();
                     continue;
                 }
                 surface.main_updated = surface.main_edited || !surface.layers_edited;
-                if !surface.main_updated {
-                    if let Some(regions) = old_regions.get(&id) {
-                        surface.regions = regions.clone();
-                    }
+                if surface.main_updated {
+                    surface.regions = Arc::from(std::mem::take(&mut surface.pending_regions));
+                    surface.presented_commands = Arc::from(std::mem::take(&mut surface.commands));
                 } else {
-                    surface.presented_commands = std::mem::take(&mut surface.commands);
+                    surface.pending_regions.clear();
                 }
                 // 图层、几何或材质更新同样需要窗口宿主处理，即使主命令未改变。
-                surface.pending_frame = Some(surface.presented_commands.clone());
+                surface.pending_frame = Some(Arc::clone(&surface.presented_commands));
             }
         } else {
             for surface in state.surfaces.values_mut() {
                 surface.commands.clear();
+                surface.pending_regions.clear();
+                surface.pending_layer_commands.clear();
+                surface.pending_layer_regions.clear();
             }
         }
         if result.is_err() {
@@ -1329,9 +1354,10 @@ impl WasmRuntime {
         }
         let view = Arc::new(view.clone());
         self.transact(RENDER_FUEL, false, |rt| {
-            rt.store.data_mut().view = Some(view);
-            rt.store
-                .data_mut()
+            let state = rt.store.data_mut();
+            state.snapshot_for_mutation();
+            state.view = Some(view);
+            state
                 .surfaces
                 .get_mut(&PRIMARY_SURFACE)
                 .expect("primary surface")
@@ -1463,9 +1489,11 @@ impl WasmRuntime {
         let state = self.store.data_mut();
         state.view = None;
         for surface in state.surfaces.values_mut() {
-            surface.layers = Default::default();
-            surface.presented_commands.clear();
-            surface.pending_frame = Some(Vec::new());
+            surface.layers = Arc::default();
+            surface.presented_commands = Arc::from([]);
+            surface.pending_frame = Some(Arc::from([]));
+            surface.regions = Arc::from([]);
+            surface.pending_regions.clear();
             surface.visible = false;
         }
         state.actions.clear();
@@ -1495,13 +1523,13 @@ impl WasmRuntime {
         })
     }
 
-    /// 取走最近一次已提交的帧命令；没有新帧时返回 `None`，空绘制帧仍为 `Some(vec![])`。
-    pub fn take_frame(&mut self) -> Option<Vec<DrawCommand>> {
+    /// 取走最近一次已提交的帧命令；没有新帧时返回 `None`，空绘制帧仍为 `Some(空切片)`。
+    pub fn take_frame(&mut self) -> Option<Arc<[DrawCommand]>> {
         self.take_frame_for(PRIMARY_SURFACE)
     }
 
     /// 取走指定表面的待呈现主画布命令。
-    pub fn take_frame_for(&mut self, surface: i32) -> Option<Vec<DrawCommand>> {
+    pub fn take_frame_for(&mut self, surface: i32) -> Option<Arc<[DrawCommand]>> {
         self.store
             .data_mut()
             .surfaces
@@ -1512,7 +1540,7 @@ impl WasmRuntime {
     #[cfg(test)]
     /// 测试辅助接口：取出当前帧命令；没有待取帧时返回空向量。
     pub fn take_commands(&mut self) -> Vec<DrawCommand> {
-        self.take_frame().unwrap_or_default()
+        self.take_frame().map(|f| f.to_vec()).unwrap_or_default()
     }
 
     /// 返回最近一次成功提交的面板样式副本。
@@ -1646,11 +1674,11 @@ impl WasmRuntime {
     }
 
     /// 只读访问当前已提交的图层场景。
-    pub fn layers(&self) -> &crate::layers::LayerScene {
+    pub fn layers(&self) -> &Arc<crate::layers::LayerScene> {
         self.layers_for(PRIMARY_SURFACE)
             .expect("primary surface must exist")
     }
-    pub fn layers_for(&self, surface: i32) -> Option<&crate::layers::LayerScene> {
+    pub fn layers_for(&self, surface: i32) -> Option<&Arc<crate::layers::LayerScene>> {
         self.store
             .data()
             .surface_by_id(surface)
@@ -1858,7 +1886,7 @@ mod tests {
                 id: 3,
                 generation: 9,
                 size: (40.0, 40.0),
-                commands: vec![],
+                commands: Arc::from([]),
                 motions: vec![offset, scale],
                 clip: Some(crate::protocol::Rect {
                     x: 15.0,
@@ -1867,14 +1895,14 @@ mod tests {
                     h: 40.0,
                 }),
                 interactive: true,
-                regions: vec![HitRegion {
+                regions: Arc::from([HitRegion {
                     id: 7,
                     x: 0.0,
                     y: 0.0,
                     w: 20.0,
                     h: 20.0,
                     radius: 0.0,
-                }],
+                }]),
             }],
         };
         let middle = start + Duration::from_millis(500);
@@ -1949,7 +1977,64 @@ mod tests {
         assert!(rt.mouse(crate::protocol::MOUSE_CANCEL, 15.0, 15.0).is_err());
         assert_eq!(rt.hit_test(15.0, 15.0), 7);
         rt.mouse(crate::protocol::MOUSE_UP, 15.0, 15.0).unwrap();
-        assert_eq!(rt.take_frame(), Some(Vec::new()));
+        assert_eq!(rt.take_frame(), Some(Arc::from([])));
+    }
+
+    #[test]
+    fn lazy_cow_snapshots_and_arc_sharing_avoid_clones_on_keep_and_layer_frames() {
+        let bytes = wat::parse_str(
+            r#"(module
+          (import "weasel_v2" "set_size" (func $size (param f32 f32)))
+          (import "weasel_v2" "fill_rect" (func $rect (param f32 f32 f32 f32 i32)))
+          (import "weasel_v2" "hit_region" (func $hit (param i32 f32 f32 f32 f32 f32)))
+          (import "weasel_v2" "layer_content" (func $layer (param i32 f32 f32)))
+          (import "weasel_v2" "layer_set" (func $set (param i32 i32 f32)))
+          (memory (export "memory") 1 1)
+          (func (export "theme_abi_version") (result i32) i32.const 2)
+          (func (export "theme_capabilities") (result i32) i32.const 0)
+          (func (export "theme_create") (param i32 i32) (result i32) i32.const 0)
+          (func (export "theme_event") (param i32 i32 f32 f32 f64) (result i32)
+            local.get 0 i32.eqz if
+              f32.const 100 f32.const 40 call $size
+              f32.const 0 f32.const 0 f32.const 100 f32.const 40 i32.const -1 call $rect
+              i32.const 7 f32.const 0 f32.const 0 f32.const 100 f32.const 40 f32.const 0 call $hit
+              i32.const 1 f32.const 10 f32.const 10 call $layer
+              f32.const 0 f32.const 0 f32.const 10 f32.const 10 i32.const -1 call $rect
+              i32.const 0 f32.const 0 f32.const 0 call $layer
+              i32.const 1 return
+            end
+            local.get 0 i32.const 2 i32.eq if
+              i32.const 0 return
+            end
+            i32.const 1 i32.const 0 f32.const 0.5 call $set
+            i32.const 1))"#,
+        )
+        .unwrap();
+        let mut rt = WasmRuntime::new(&bytes).unwrap();
+        rt.render(&CandidateView::default()).unwrap();
+        let frame = rt.take_frame().unwrap();
+        let primary = rt.store.data().surface_by_id(PRIMARY_SURFACE).unwrap();
+        assert!(Arc::ptr_eq(&frame, &primary.presented_commands));
+        let layers_before = Arc::clone(&primary.layers);
+        let regions_before = Arc::clone(&primary.regions);
+        let captures_before = rt.store.data().snapshot_captures;
+
+        // 无展示修改的 Keep 回调不捕获快照，也不克隆已提交的命令、图层和命中区。
+        rt.frame(100.0).unwrap();
+        assert_eq!(rt.store.data().snapshot_captures, captures_before);
+        let primary = rt.store.data().surface_by_id(PRIMARY_SURFACE).unwrap();
+        assert!(Arc::ptr_eq(&frame, &primary.presented_commands));
+        assert!(Arc::ptr_eq(&layers_before, &primary.layers));
+        assert!(Arc::ptr_eq(&regions_before, &primary.regions));
+
+        // 仅修改图层属性并 Present：主画布命令与命中区继续共享同一 Arc 缓冲。
+        rt.mouse(crate::protocol::MOUSE_MOVE, 5.0, 5.0).unwrap();
+        let frame_after = rt.take_frame().unwrap();
+        let primary = rt.store.data().surface_by_id(PRIMARY_SURFACE).unwrap();
+        assert!(Arc::ptr_eq(&frame, &frame_after));
+        assert!(Arc::ptr_eq(&frame, &primary.presented_commands));
+        assert!(Arc::ptr_eq(&regions_before, &primary.regions));
+        assert!(!Arc::ptr_eq(&layers_before, &primary.layers));
     }
 
     #[test]
