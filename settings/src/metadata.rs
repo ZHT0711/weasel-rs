@@ -125,6 +125,31 @@ impl Metadata {
         }
     }
 
+    /// 校验单个字段值是否符合对应路径的 Schema 约束。
+    ///
+    /// 若该路径在根 Schema 的 `properties` 中不存在（如动态键或开放对象），
+    /// 则跳过单字段校验，留待保存时执行完整分区校验。
+    pub fn validate_field(&self, local_path: &[String], value: &Value) -> Result<(), String> {
+        bounded(value)?;
+        let engine = self.engine()?;
+        let mut current = engine.root;
+        let mut path = String::from("$");
+        for segment in local_path {
+            current = engine.deref_schema(current, 0)?;
+            let Some(next) = current.get("properties").and_then(|p| p.get(segment)) else {
+                return Ok(());
+            };
+            current = next;
+            path.push('/');
+            path.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+        }
+        let mut work = MAX_WORK;
+        match engine.check(current, value, &path, 0, &mut work, &mut None)? {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// 用指定 Schema 探测值是否可接受，复用与配置校验相同的受限语义。
     ///
     /// 返回 `Ok(false)` 表示值不匹配，`Err` 表示 Schema 无效或计算预算耗尽。
@@ -199,6 +224,7 @@ impl Metadata {
         let root = rich.get("schema").ok_or("missing richschema.schema")?;
         let mut engine = Engine {
             root,
+            ui_fields: fields,
             patterns: HashMap::new(),
             property_maps: HashSet::new(),
             property_count: 0,
@@ -290,6 +316,8 @@ fn valid_pointer(s: &str) -> bool {
 struct Engine<'a> {
     /// 本地 `$ref` 的解析根节点。
     root: &'a Value,
+    /// `ui.fields` 注解表，用于将 JSON Pointer 映射为可读字段标题。
+    ui_fields: &'a serde_json::Map<String, Value>,
     /// 本次引擎已编译的正则，避免同一表达式在遍历时重复编译。
     patterns: HashMap<String, Regex>,
     /// 已计数的属性映射节点地址，防止通过引用重复累计同一属性表。
@@ -309,6 +337,106 @@ impl<'a> Engine<'a> {
         self.root
             .pointer(pointer)
             .ok_or_else(|| format!("unresolved $ref: {r}"))
+    }
+
+    /// 沿本地 `$ref` 解析到目标 Schema 节点。
+    fn deref_schema(&self, mut schema: &'a Value, mut depth: usize) -> Result<&'a Value, String> {
+        while let Some(reference) = schema.get("$ref") {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return Err("schema/reference depth exceeds 32".into());
+            }
+            schema = self.resolve(reference)?;
+        }
+        Ok(schema)
+    }
+
+    /// 将校验路径映射为可读字段标题；优先使用 `ui.fields` 标题，其次 Schema 标题，最后退回点分键名。
+    fn field_label(&self, path: &str) -> Option<String> {
+        let pointer = path.strip_prefix('$').unwrap_or(path);
+        if pointer.is_empty() {
+            return None;
+        }
+        if let Some(title) = self
+            .ui_fields
+            .get(pointer)
+            .and_then(|field| field.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+        {
+            return Some(title.to_owned());
+        }
+        let segments: Vec<String> = pointer
+            .trim_start_matches('/')
+            .split('/')
+            .map(|part| part.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let mut current = self.root;
+        let mut schema_title = None;
+        for (i, segment) in segments.iter().enumerate() {
+            let Ok(node) = self.deref_schema(current, 0) else {
+                break;
+            };
+            let Some(next) = node.get("properties").and_then(|p| p.get(segment)) else {
+                break;
+            };
+            if i + 1 == segments.len() {
+                schema_title = next
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        self.deref_schema(next, 0)
+                            .ok()
+                            .and_then(|resolved| resolved.get("title"))
+                            .and_then(Value::as_str)
+                    })
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned);
+            }
+            current = next;
+        }
+        Some(schema_title.unwrap_or_else(|| segments.join(".")))
+    }
+
+    /// 获取缺失必填属性的可读名称。
+    fn property_label(
+        &self,
+        parent_path: &str,
+        key: &str,
+        obj: &serde_json::Map<String, Value>,
+    ) -> String {
+        let child_path = format!(
+            "{parent_path}/{}",
+            key.replace('~', "~0").replace('/', "~1")
+        );
+        let pointer = child_path.strip_prefix('$').unwrap_or(&child_path);
+        if let Some(title) = self
+            .ui_fields
+            .get(pointer)
+            .and_then(|field| field.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+        {
+            return title.to_owned();
+        }
+        if let Some(title) = obj
+            .get("properties")
+            .and_then(|properties| properties.get(key))
+            .and_then(|property| property.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+        {
+            return title.to_owned();
+        }
+        key.to_owned()
+    }
+
+    /// 格式化带可读字段标题的简体中文校验错误。
+    fn format_error(&self, path: &str, message: &str) -> String {
+        match self.field_label(path) {
+            Some(label) => format!("{label}：{message}"),
+            None => message.to_owned(),
+        }
     }
 
     /// 预检 Schema 子集并编译其中的正则；递归栈用于拒绝循环引用。
@@ -475,12 +603,12 @@ impl<'a> Engine<'a> {
         if depth > MAX_DEPTH {
             return Err("validation depth exceeds 32".into());
         }
-        let fail = |message: &str| Ok(Some(format!("{path}: {message}")));
+        let fail = |message: &str| Ok(Some(self.format_error(path, message)));
         if let Some(allowed) = schema.as_bool() {
             return if allowed {
                 Ok(None)
             } else {
-                fail("value is forbidden")
+                fail("不允许设置该值")
             };
         }
         let obj = schema.as_object().ok_or("invalid schema")?;
@@ -501,13 +629,13 @@ impl<'a> Engine<'a> {
                 _ => false,
             };
             if !matches(t) && !t.as_array().is_some_and(|a| a.iter().any(matches)) {
-                return fail(&format!("expected type {t}"));
+                return fail(&format!("类型应为{}", format_expected_type(t)));
             }
         }
         if let Some(expected) = obj.get("const")
             && !equal(value, expected, work)?
         {
-            return fail("does not match const");
+            return fail(&format!("值必须为 {}", format_value_preview(expected)));
         }
         if let Some(options) = obj.get("enum").and_then(Value::as_array) {
             let mut found = false;
@@ -518,7 +646,7 @@ impl<'a> Engine<'a> {
                 }
             }
             if !found {
-                return fail("not an allowed enum value");
+                return fail(&format_enum_error(options));
             }
         }
         if let Some(n) = value.as_number() {
@@ -532,7 +660,13 @@ impl<'a> Engine<'a> {
                         _ => cmp.is_lt(),
                     };
                     if !valid {
-                        return fail(&format!("violates {key} {limit}"));
+                        let message = match key {
+                            "minimum" => format!("数值不能小于 {limit}"),
+                            "maximum" => format!("数值不能大于 {limit}"),
+                            "exclusiveMinimum" => format!("数值必须大于 {limit}"),
+                            _ => format!("数值必须小于 {limit}"),
+                        };
+                        return fail(&message);
                     }
                 }
             }
@@ -544,21 +678,28 @@ impl<'a> Engine<'a> {
                 if let Some(limit) = obj.get(key).and_then(Value::as_u64)
                     && ((key == "minLength" && len < limit) || (key == "maxLength" && len > limit))
                 {
-                    return fail(&format!("violates {key} {limit}"));
+                    let message = if key == "minLength" {
+                        format!("文本长度不能少于 {limit} 个字符")
+                    } else {
+                        format!("文本长度不能超过 {limit} 个字符")
+                    };
+                    return fail(&message);
                 }
             }
             if let Some(pattern) = obj.get("pattern").and_then(Value::as_str)
                 && !self.matches(pattern, s, work)?
             {
-                return fail(&format!("does not match pattern {pattern}"));
+                return fail("格式不符合要求");
             }
         }
         if let Some(values) = value.as_object() {
             if let Some(required) = obj.get("required").and_then(Value::as_array) {
                 for key in required {
                     spend(work, 1)?;
-                    if !values.contains_key(key.as_str().unwrap()) {
-                        return fail(&format!("missing required property {key}"));
+                    let key_name = key.as_str().unwrap();
+                    if !values.contains_key(key_name) {
+                        let label = self.property_label(path, key_name, obj);
+                        return fail(&format!("缺少必填项“{label}”"));
                     }
                 }
             }
@@ -673,11 +814,13 @@ impl<'a> Engine<'a> {
                     _ => count == 1,
                 };
                 if !valid {
-                    return fail(&format!(
-                        "{key}: {count}/{} branches matched; {}",
-                        branches.len(),
-                        first_error.unwrap_or_else(|| "expected exactly one match".into())
-                    ));
+                    if key == "oneOf" && count > 1 {
+                        return fail("同时匹配了多个互斥规则");
+                    }
+                    if let Some(reason) = first_error {
+                        return Ok(Some(reason));
+                    }
+                    return fail("不符合配置规则要求");
                 }
                 // 只呈现匹配分支的警告；anyOf 优先采用未知字段最少的分支。
                 if let (Some(warnings), Some(accepted)) = (warnings.as_mut(), accepted_warnings) {
@@ -686,6 +829,57 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(None)
+    }
+}
+
+/// 将 JSON Schema 类型关键字转换为简体中文说明。
+fn format_type_name(name: &str) -> &'static str {
+    match name {
+        "null" => "空值",
+        "boolean" => "布尔值",
+        "object" => "对象",
+        "array" => "数组",
+        "string" => "文本",
+        "number" => "数值",
+        "integer" => "整数",
+        _ => "指定类型",
+    }
+}
+
+/// 格式化 `type` 约束的简体中文提示。
+fn format_expected_type(expected: &Value) -> String {
+    if let Some(name) = expected.as_str() {
+        return format_type_name(name).to_owned();
+    }
+    if let Some(list) = expected.as_array() {
+        let names: Vec<_> = list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(format_type_name)
+            .collect();
+        if !names.is_empty() {
+            return names.join("或");
+        }
+    }
+    "指定类型".to_owned()
+}
+
+/// 格式化常量或枚举选项的简短预览文本。
+fn format_value_preview(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("“{text}”"),
+        _ => value.to_string(),
+    }
+}
+
+/// 格式化枚举值不匹配的简体中文提示；选项较少时列出允许值。
+fn format_enum_error(options: &[Value]) -> String {
+    const MAX_LISTED_OPTIONS: usize = 6;
+    if options.len() <= MAX_LISTED_OPTIONS {
+        let listed: Vec<_> = options.iter().map(format_value_preview).collect();
+        format!("值必须为以下选项之一：{}", listed.join("、"))
+    } else {
+        "值不在允许的选项范围内".to_owned()
     }
 }
 
@@ -918,5 +1112,105 @@ mod tests {
             "formatVersion":1,"schema":{"properties":{"n":{"minimum":1}}},"ui":{"fields":{}}}});
         assert!(Metadata::parse(&serde_json::to_vec(&package).unwrap()).is_err());
         assert!(metadata(json!({"required":["n"]})).is_ok());
+    }
+
+    #[test]
+    fn formats_validation_errors_in_chinese_with_field_titles() {
+        let m = Metadata::from_parts(
+            json!({}),
+            json!({
+                "formatVersion": 1,
+                "schema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {"type": "string", "minLength": 2, "maxLength": 4, "pattern": "^[a-z]+$"},
+                        "size": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "ratio": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                        "mode": {"enum": ["fast", "slow"]},
+                        "fixed": {"const": "ok"}
+                    }
+                },
+                "ui": {
+                    "fields": {
+                        "/name": {"title": "名称"},
+                        "/size": {"title": "字号"},
+                        "/ratio": {"title": "比例"},
+                        "/mode": {"title": "模式"},
+                        "/fixed": {"title": "固定项"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let missing = m.validate(&json!({})).unwrap_err();
+        assert!(missing.contains("缺少必填项“名称”"), "got: {missing}");
+
+        let min_len = m.validate(&json!({"name": "a"})).unwrap_err();
+        assert!(
+            min_len.contains("名称") && min_len.contains("不能少于 2 个字符"),
+            "got: {min_len}"
+        );
+
+        let max_len = m.validate(&json!({"name": "abcde"})).unwrap_err();
+        assert!(
+            max_len.contains("名称") && max_len.contains("不能超过 4 个字符"),
+            "got: {max_len}"
+        );
+
+        let pattern = m.validate(&json!({"name": "123"})).unwrap_err();
+        assert!(
+            pattern.contains("名称") && pattern.contains("格式不符合要求"),
+            "got: {pattern}"
+        );
+
+        let min_num = m.validate_field(&["size".into()], &json!(0)).unwrap_err();
+        assert!(
+            min_num.contains("字号") && min_num.contains("不能小于 1"),
+            "got: {min_num}"
+        );
+
+        let max_num = m.validate_field(&["size".into()], &json!(11)).unwrap_err();
+        assert!(
+            max_num.contains("字号") && max_num.contains("不能大于 10"),
+            "got: {max_num}"
+        );
+
+        let ex_min = m.validate_field(&["ratio".into()], &json!(0)).unwrap_err();
+        assert!(
+            ex_min.contains("比例") && ex_min.contains("必须大于 0"),
+            "got: {ex_min}"
+        );
+
+        let ex_max = m.validate_field(&["ratio".into()], &json!(1)).unwrap_err();
+        assert!(
+            ex_max.contains("比例") && ex_max.contains("必须小于 1"),
+            "got: {ex_max}"
+        );
+
+        let enum_err = m
+            .validate_field(&["mode".into()], &json!("other"))
+            .unwrap_err();
+        assert!(
+            enum_err.contains("模式") && enum_err.contains("以下选项之一"),
+            "got: {enum_err}"
+        );
+
+        let const_err = m
+            .validate_field(&["fixed".into()], &json!("no"))
+            .unwrap_err();
+        assert!(
+            const_err.contains("固定项") && const_err.contains("值必须为"),
+            "got: {const_err}"
+        );
+
+        let type_err = m
+            .validate_field(&["size".into()], &json!("big"))
+            .unwrap_err();
+        assert!(
+            type_err.contains("字号") && type_err.contains("类型应为整数"),
+            "got: {type_err}"
+        );
     }
 }

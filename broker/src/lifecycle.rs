@@ -129,7 +129,13 @@ pub fn completion_result(success: bool, code: Option<i32>, message: &str) -> Res
     if success && code.is_none_or(|code| code == 0) {
         Ok(())
     } else {
-        Err(format!("Rime task failed (exit={code:?}): {message}"))
+        let trimmed = message.trim();
+        Err(match (code, trimmed.is_empty()) {
+            (Some(code), false) => format!("Rime 任务执行失败（退出码：{code}）：{trimmed}"),
+            (Some(code), true) => format!("Rime 任务执行失败（退出码：{code}）。"),
+            (None, false) => format!("Rime 任务执行失败：{trimmed}"),
+            (None, true) => "Rime 任务执行失败。".to_owned(),
+        })
     }
 }
 
@@ -144,7 +150,7 @@ pub fn shutdown_error_result(
     match child_exited {
         Ok(true) => Ok(()),
         Ok(false) => Err(rpc_error),
-        Err(error) => Err(format!("{rpc_error}; child exit check failed: {error}")),
+        Err(error) => Err(format!("{rpc_error}；且无法确认子进程是否已退出：{error}")),
     }
 }
 
