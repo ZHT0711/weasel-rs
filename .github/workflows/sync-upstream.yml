@@ -28,7 +28,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')
+          repo_json=$(gh api "repos/$GITHUB_REPOSITORY")
+          upstream=$(jq -r '.parent.full_name // empty' <<< "$repo_json")
+          has_issues=$(jq -r 'if .has_issues == true then "true" else "false" end' <<< "$repo_json")
           if [[ "$upstream" != "ksqsf/weasel-rs" ]]; then
             echo "::error::Expected ksqsf/weasel-rs as the fork parent."
             exit 1
@@ -55,51 +57,67 @@ jobs:
               echo "Upstream sync succeeded (HTTP $http_status)." | tee -a "$GITHUB_STEP_SUMMARY"
             fi
 
-            open_issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-              --search "\"$issue_title\" in:title" \
-              --json number,title \
-              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number')
+            if [[ "$has_issues" == "true" ]]; then
+              open_issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                --search "\"$issue_title\" in:title" \
+                --json number,title \
+                | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number')
 
-            while IFS= read -r num; do
-              [[ -z "$num" ]] && continue
-              gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
-                --comment "Resolved automatically: \`master\` synced cleanly with \`ksqsf/weasel-rs\`."
-            done <<< "$open_issues"
+              while IFS= read -r num; do
+                [[ -z "$num" ]] && continue
+                gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+                  --comment "Resolved automatically: \`master\` synced cleanly with \`ksqsf/weasel-rs\`."
+              done <<< "$open_issues"
+            fi
             exit 0
           fi
 
           if [[ "$http_status" == "409" ]]; then
             conflict_msg="${message:-There are merge conflicts.}"
-            existing_url=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-              --search "\"$issue_title\" in:title" \
-              --json title,url \
-              | jq -r --arg title "$issue_title" '[.[] | select(.title == $title) | .url] | first // empty')
+            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-            if [[ -n "$existing_url" ]]; then
-              issue_url="$existing_url"
-            else
-              issue_body=$(cat <<EOF
+            if [[ "$has_issues" == "true" ]]; then
+              existing_url=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                --search "\"$issue_title\" in:title" \
+                --json title,url \
+                | jq -r --arg title "$issue_title" '[.[] | select(.title == $title) | .url] | first // empty')
+
+              if [[ -n "$existing_url" ]]; then
+                issue_url="$existing_url"
+              else
+                issue_body=$(cat <<EOF
           Automated upstream sync from \`ksqsf/weasel-rs\` into \`master\` encountered merge conflicts (HTTP 409).
 
-          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Workflow run: ${run_url}
           - API message: ${conflict_msg}
 
           Please resolve the merge conflicts locally and push to \`master\`. This issue will be closed automatically on the next clean sync.
           EOF
-              )
-              issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
-                --title "$issue_title" \
-                --body "$issue_body")
+                )
+                issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+                  --title "$issue_title" \
+                  --body "$issue_body")
+              fi
+
+              {
+                echo "### Upstream sync conflict on \`master\` (HTTP 409)"
+                echo ""
+                echo "- Message: ${conflict_msg}"
+                echo "- Tracking issue: ${issue_url}"
+              } >> "$GITHUB_STEP_SUMMARY"
+
+              echo "::warning::Upstream sync conflict on master (HTTP 409). Tracking issue: ${issue_url}"
+            else
+              {
+                echo "### Upstream sync conflict on \`master\` (HTTP 409)"
+                echo ""
+                echo "- Message: ${conflict_msg}"
+                echo "- Workflow run: ${run_url}"
+                echo "- Tracking issue: not created (Issues are disabled on this repository)"
+              } >> "$GITHUB_STEP_SUMMARY"
+
+              echo "::warning::Upstream sync conflict on master (HTTP 409). Issues are disabled on this repository, so no tracking issue was created. Workflow run: ${run_url}"
             fi
-
-            {
-              echo "### Upstream sync conflict on \`master\` (HTTP 409)"
-              echo ""
-              echo "- Message: ${conflict_msg}"
-              echo "- Tracking issue: ${issue_url}"
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            echo "::warning::Upstream sync conflict on master (HTTP 409). Tracking issue: ${issue_url}"
             exit 0
           fi
 
