@@ -27,11 +27,35 @@ const INDICATOR_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_HELD_KEYS: usize = 16;
 /// 单次上屏文本的最大字节数；超出上限时整条丢弃而不做截断。
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// X11 `XK_Escape` 键码。
+const XK_ESCAPE: i32 = 0xff1b;
+/// 修饰键掩码中的 Ctrl 位，与 TIP 编码约定一致。
+const CONTROL_MASK: i32 = 1 << 2;
+
+/// 判断按键事件是否应在 `vim_mode` 下将当前会话切换为英文模式。
+///
+/// 仅在按键按下且未被 librime 消费时匹配 Escape、Ctrl+[ 或 Ctrl+C，不吞掉按键。
+pub(crate) fn triggers_vim_ascii_switch(
+    keycode: i32,
+    modifiers: i32,
+    released: bool,
+    eaten: bool,
+) -> bool {
+    if released || eaten || (modifiers & RELEASE_MASK) != 0 {
+        return false;
+    }
+    if keycode == XK_ESCAPE {
+        return true;
+    }
+    let ctrl = (modifiers & CONTROL_MASK) != 0;
+    ctrl && matches!(keycode, 0x5b | 0x63 | 0x43)
+}
 
 pub(crate) struct RimeIme {
     session: RimeSession,
     shared: Rc<Shared>,
     inline_preedit: bool,
+    vim_mode: bool,
     held: Vec<i32>,
     /// 处于隐私输入框时，记录进入前的 `private_mode`，离开后恢复，避免覆盖用户自己的设置。
     outer_private_mode: Option<bool>,
@@ -48,11 +72,17 @@ struct PendingIndicator {
 }
 
 impl RimeIme {
-    pub fn new(session: RimeSession, shared: Rc<Shared>, inline_preedit: bool) -> Self {
+    pub fn new(
+        session: RimeSession,
+        shared: Rc<Shared>,
+        inline_preedit: bool,
+        vim_mode: bool,
+    ) -> Self {
         Self {
             session,
             shared,
             inline_preedit,
+            vim_mode,
             held: Vec::new(),
             outer_private_mode: None,
             view: KeyEventResponse::default(),
@@ -252,13 +282,25 @@ impl Engine for RimeIme {
     fn process(&mut self, action: Action) -> Reaction<Output> {
         self.load_mode();
         let mode = self.mode();
-        let is_key_down = matches!(action, Action::Key(key) if !key.released);
+        let key_down = match &action {
+            Action::Key(key) if !key.released => Some((key.keycode, key.modifiers)),
+            _ => None,
+        };
+        let is_key_down = key_down.is_some();
         let mut response = match action {
             Action::Key(key) => self.key(key),
             Action::Candidate(action) => self.click(action),
             Action::SetMode(mode) => self.session.set_ascii_mode_response(mode.is_ascii()),
             Action::Unknown => KeyEventResponse::default(),
         };
+        if self.vim_mode
+            && let Some((keycode, modifiers)) = key_down
+            && triggers_vim_ascii_switch(keycode, modifiers, false, response.eaten)
+            && !self.session.is_ascii_mode()
+        {
+            self.session.set_ascii_mode(true);
+            response.ascii_mode = Some(true);
+        }
         self.store_mode();
 
         let handled = response.eaten || !(is_key_down || action == Action::Unknown);
@@ -311,4 +353,50 @@ pub(super) fn allocate(next: &Cell<u64>) -> u64 {
     let id = next.get();
     next.set(id.wrapping_add(1).max(1));
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vim_mode_switch_matches_unhandled_keydown_escape_ctrl_bracket_and_ctrl_c() {
+        assert!(triggers_vim_ascii_switch(XK_ESCAPE, 0, false, false));
+        assert!(triggers_vim_ascii_switch(
+            b'[' as i32,
+            CONTROL_MASK,
+            false,
+            false
+        ));
+        assert!(triggers_vim_ascii_switch(
+            b'c' as i32,
+            CONTROL_MASK,
+            false,
+            false
+        ));
+        assert!(triggers_vim_ascii_switch(
+            b'C' as i32,
+            CONTROL_MASK,
+            false,
+            false
+        ));
+
+        // 已消费按键（例如取消组字）与抬起事件均不得触发切换。
+        assert!(!triggers_vim_ascii_switch(XK_ESCAPE, 0, false, true));
+        assert!(!triggers_vim_ascii_switch(XK_ESCAPE, 0, true, false));
+        assert!(!triggers_vim_ascii_switch(
+            XK_ESCAPE,
+            RELEASE_MASK,
+            false,
+            false
+        ));
+        assert!(!triggers_vim_ascii_switch(b'[' as i32, 0, false, false));
+        assert!(!triggers_vim_ascii_switch(b'c' as i32, 0, false, false));
+        assert!(!triggers_vim_ascii_switch(
+            b'a' as i32,
+            CONTROL_MASK,
+            false,
+            false
+        ));
+    }
 }

@@ -153,6 +153,21 @@ impl ConfigSnapshot {
             .ok_or_else(|| format!("configuration value {option} must be a boolean"))
     }
 
+    /// 查询可选的应用布尔选项；应用未指定时返回 `Ok(None)`，类型非布尔时返回错误。
+    pub fn optional_app_bool(
+        &self,
+        executable: &str,
+        option: &str,
+    ) -> Result<Option<bool>, String> {
+        match self.application_value(executable, option)? {
+            Some(value) => value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("configuration value {option} must be a boolean")),
+            None => Ok(None),
+        }
+    }
+
     /// 判断是否有任何应用需要外置 preedit 能力。
     ///
     /// 除全局设置外，也检查所有 `app_options` 覆盖；只要任一应用显式关闭
@@ -432,6 +447,30 @@ mod tests {
             assert!(!config.app_bool("explicit.exe", "ascii_mode").unwrap());
             assert!(!config.app_bool("explicit.exe", "inline_preedit").unwrap());
         }
+    }
+
+    #[test]
+    fn optional_app_bool_defaults_to_none_and_validates_type() {
+        let config = super::ConfigSnapshot::new(serde_json::json!({
+            "app_options": {
+                "gvim.exe": {"vim_mode": true},
+                "code.exe": {"vim_mode": false},
+                "bad.exe": {"vim_mode": "yes"}
+            }
+        }));
+        assert_eq!(
+            config.optional_app_bool("GVIM.EXE", "vim_mode").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            config.optional_app_bool("code.exe", "vim_mode").unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            config.optional_app_bool("other.exe", "vim_mode").unwrap(),
+            None
+        );
+        assert!(config.optional_app_bool("bad.exe", "vim_mode").is_err());
     }
     use super::*;
     #[test]

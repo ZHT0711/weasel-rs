@@ -10,7 +10,10 @@ mod config;
 mod folder_picker;
 mod form;
 mod frame;
+mod importer;
 mod metadata;
+mod preview;
+mod running_apps;
 mod save;
 mod updater;
 mod wasm_modules;
@@ -154,10 +157,18 @@ impl State {
             for (key, title) in [
                 ("ascii_mode", "默认英文模式"),
                 ("inline_preedit", "内联预编辑"),
+                ("vim_mode", "Vim 模式"),
             ] {
-                let checked = snapshot
-                    .app_bool(name, key)
-                    .map_err(|error| format!("{name}.{key}: {error}"))?;
+                let checked = if key == "vim_mode" {
+                    snapshot
+                        .optional_app_bool(name, key)
+                        .map_err(|error| format!("{name}.{key}: {error}"))?
+                        .unwrap_or(false)
+                } else {
+                    snapshot
+                        .app_bool(name, key)
+                        .map_err(|error| format!("{name}.{key}: {error}"))?
+                };
                 options.push(AppOption {
                     key: key.into(),
                     title: title.into(),
@@ -169,13 +180,17 @@ impl State {
                             "用户指定；恢复继承会清除此覆盖。"
                         } else if config.get(key).is_some() {
                             "程序配置已指定此应用选项。"
+                        } else if key == "vim_mode" {
+                            "未指定：默认关闭。"
                         } else {
                             "未指定：继承全局设置，随全局设置变化。"
                         },
                         if key == "ascii_mode" {
                             "首次激活时使用英文模式；启用共享中英文状态时以共享状态为准。"
-                        } else {
+                        } else if key == "inline_preedit" {
                             "在应用文本框内显示预编辑；关闭时由支持此功能的主题显示。"
+                        } else {
+                            "未处于组字状态时，按 Escape、Ctrl+[ 或 Ctrl+C 自动切换为英文模式并透传给宿主程序。"
                         }
                     )
                     .into(),
@@ -332,8 +347,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     folder_picker::install(&window, paths.user_data.clone());
     let state = Rc::new(RefCell::new(None::<State>));
+    let preview_session = Rc::new(RefCell::new(preview::PreviewSession::new(
+        paths.executable_directory.clone(),
+    )));
+    let pending_import = Rc::new(RefCell::new(None::<importer::ImportPreview>));
     {
         let state = state.clone();
+        let preview_session = preview_session.clone();
+        let weak = window.as_weak();
+        window.on_preview(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let guard = state.borrow();
+            let Some(state) = guard.as_ref() else {
+                return;
+            };
+            if !state.invalid.is_empty() || !state.module_errors.is_empty() {
+                ui.set_status("当前存在无效字段，请修复后再预览外观。".into());
+                return;
+            }
+            let effective = state.document.effective();
+            match preview_session.borrow_mut().launch(&effective) {
+                Ok(message) => ui.set_status(message.into()),
+                Err(error) => ui.set_status(error.into()),
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let preview_session = preview_session.clone();
         let weak = window.as_weak();
         window.on_changed(move |index, selected, text| {
             let Some(ui) = weak.upgrade() else {
@@ -394,6 +437,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(error) = wasm_modules::show(state, &ui) {
                             ui.set_status(error.into());
                         }
+                        if state.invalid.is_empty() && state.module_errors.is_empty() {
+                            preview_session
+                                .borrow_mut()
+                                .schedule_sync(state.document.effective());
+                        }
                     }
                 }
                 Err(error) => {
@@ -443,6 +491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_status("正在读取配置描述…".into());
     {
         let state = state.clone();
+        let preview_session = preview_session.clone();
         let weak = window.as_weak();
         window.on_module_action(move |kind, id, key, value| {
             let Some(ui) = weak.upgrade() else {
@@ -494,11 +543,175 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = wasm_modules::show(state, &ui) {
                 return error.into();
             }
+            if state.invalid.is_empty() && state.module_errors.is_empty() {
+                preview_session
+                    .borrow_mut()
+                    .schedule_sync(state.document.effective());
+            }
             state.set_status_or_validation(
                 &ui,
                 "有未保存修改；新增模块或变更路径后需重新打开设置加载描述。",
             );
             "".into()
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = window.as_weak();
+        window.on_refresh_running_apps(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let existing: HashSet<String> = state
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.document.effective()["app_options"].as_object().cloned())
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            let candidates: Vec<slint::SharedString> = running_apps::list_candidates(&existing)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            ui.set_running_apps(Rc::new(VecModel::from(candidates)).into());
+        });
+    }
+    {
+        let state = state.clone();
+        let pending_import = pending_import.clone();
+        let weak = window.as_weak();
+        window.on_import_weasel(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.set_import_set_user_data_dir(false);
+            let Some(dir) = importer::detect_default_weasel_dir() else {
+                *pending_import.borrow_mut() = None;
+                clear_import_ui(&ui);
+                return;
+            };
+            let guard = state.borrow();
+            let Some(state) = guard.as_ref() else {
+                return;
+            };
+            load_import_preview(&ui, &dir, &state.document, &pending_import);
+        });
+    }
+    {
+        let state = state.clone();
+        let pending_import = pending_import.clone();
+        let weak = window.as_weak();
+        window.on_import_browse_folder(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_picking_directory() {
+                return;
+            }
+            let Some(owner) = folder_picker::window_hwnd(&ui) else {
+                ui.set_import_error("无法获取设置窗口句柄。".into());
+                return;
+            };
+            let initial = pending_import
+                .borrow()
+                .as_ref()
+                .map(|preview| preview.source_dir.clone())
+                .or_else(importer::detect_default_weasel_dir);
+            ui.set_picking_directory(true);
+            let weak = ui.as_weak();
+            let state = state.clone();
+            let pending_import = pending_import.clone();
+            if let Err(error) = slint::spawn_local(async move {
+                let picked = folder_picker::pick_folder(
+                    owner,
+                    "选择官方小狼毫配置文件夹",
+                    "选择此文件夹",
+                    initial.as_deref(),
+                )
+                .await;
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                ui.set_picking_directory(false);
+                match picked {
+                    Ok(Some(path)) if !path.is_empty() => {
+                        let guard = state.borrow();
+                        if let Some(state) = guard.as_ref() {
+                            load_import_preview(
+                                &ui,
+                                std::path::Path::new(&path),
+                                &state.document,
+                                &pending_import,
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => ui.set_import_error(format!("无法选择文件夹：{error}").into()),
+                }
+            }) {
+                ui.set_picking_directory(false);
+                ui.set_import_error(format!("无法启动文件夹选择器：{error}").into());
+            }
+        });
+    }
+    {
+        let pending_import = pending_import.clone();
+        let weak = window.as_weak();
+        window.on_import_cancel(move || {
+            *pending_import.borrow_mut() = None;
+            if let Some(ui) = weak.upgrade() {
+                clear_import_ui(&ui);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let pending_import = pending_import.clone();
+        let preview_session = preview_session.clone();
+        let weak = window.as_weak();
+        window.on_import_confirm(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Some(preview) = pending_import.borrow_mut().take() else {
+                return;
+            };
+            let set_user_data_dir = ui.get_import_set_user_data_dir();
+            let mut guard = state.borrow_mut();
+            let Some(state) = guard.as_mut() else {
+                return;
+            };
+            if let Err(error) =
+                importer::apply_import(&mut state.document, &preview, set_user_data_dir)
+            {
+                ui.set_status(format!("导入失败：{error}").into());
+                return;
+            }
+            state.changed.insert(0);
+            let model = ui.get_fields();
+            for (i, entry) in state.fields.iter().enumerate() {
+                if let Some(mut row) = model.row_data(i) {
+                    row.sync(entry, &state.document.patch);
+                    model.set_row_data(i, row);
+                }
+            }
+            state.invalid.clear();
+            ui.set_invalid(!state.module_errors.is_empty());
+            state.update_visibility(&ui);
+            if let Err(error) = state.show_apps(&ui) {
+                ui.set_status(error.into());
+                return;
+            }
+            ui.set_dirty(true);
+            if state.invalid.is_empty() && state.module_errors.is_empty() {
+                preview_session
+                    .borrow_mut()
+                    .schedule_sync(state.document.effective());
+            }
+            state.set_status_or_validation(
+                &ui,
+                "已将官方小狼毫配置导入草稿；请核对后点击“仅保存”或“保存并应用”。",
+            );
+            clear_import_ui(&ui);
         });
     }
     {
@@ -648,7 +861,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     broker::install(&window, broker_handle, broker_receiver);
     backdrop::apply(&window);
     slint::run_event_loop()?;
+    preview_session.borrow_mut().shutdown();
     Ok(())
+}
+
+fn clear_import_ui(ui: &SettingsWindow) {
+    ui.set_import_source_dir("".into());
+    ui.set_import_source_files("".into());
+    ui.set_import_mapped_summary("".into());
+    ui.set_import_skipped_summary("".into());
+    ui.set_import_error("".into());
+    ui.set_import_can_confirm(false);
+    ui.set_import_set_user_data_dir(false);
+}
+
+fn load_import_preview(
+    ui: &SettingsWindow,
+    dir: &std::path::Path,
+    doc: &config::Document,
+    slot: &RefCell<Option<importer::ImportPreview>>,
+) {
+    ui.set_import_source_dir(dir.display().to_string().into());
+    match importer::inspect_folder(dir, doc) {
+        Ok(preview) => {
+            ui.set_import_source_files(preview.source_files.join(" + ").into());
+            ui.set_import_mapped_summary(preview.mapped_items.join("\n").into());
+            ui.set_import_skipped_summary(preview.skipped_items.join("\n").into());
+            ui.set_import_error("".into());
+            ui.set_import_can_confirm(preview.has_changes());
+            *slot.borrow_mut() = Some(preview);
+        }
+        Err(error) => {
+            ui.set_import_source_files("".into());
+            ui.set_import_mapped_summary("".into());
+            ui.set_import_skipped_summary("".into());
+            ui.set_import_error(error.into());
+            ui.set_import_can_confirm(false);
+            *slot.borrow_mut() = None;
+        }
+    }
 }
 
 /// 根据当前无效配置总数及隐藏分区中的错误数生成底部状态提示。
@@ -678,7 +929,6 @@ fn request_window_close(ui: &SettingsWindow) -> CloseRequestResponse {
     let _ = slint::quit_event_loop();
     CloseRequestResponse::HideWindow
 }
-
 /// 收尾应用选项编辑：成功时标记配置已修改并刷新行，失败时展示原始错误。
 fn finish_app_edit(state: &mut State, ui: &SettingsWindow, result: Result<(), String>) {
     match result {

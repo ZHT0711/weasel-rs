@@ -21,20 +21,19 @@ const EXIT_FAILURE: u32 = 1;
 
 /// 解析启动参数、取得模式专属进程实例并运行预览或实时渲染服务。
 fn main() {
-    let preview = match weasel_common::service_owner::take_launch_args(std::env::args_os().skip(1))
+    let launch = match weasel_common::service_owner::take_launch_args(std::env::args_os().skip(1))
         .map_err(|error| error.to_string())
         .and_then(preview::parse_args)
     {
-        Ok(preview) => preview,
+        Ok(launch) => launch,
         Err(error) => {
             eprintln!("weasel-renderer: {error}");
             std::process::exit(1);
         }
     };
-    let component = if preview != theme_api::UiMode::Live {
-        "renderer-preview"
-    } else {
-        "renderer"
+    let component = match &launch {
+        preview::LaunchMode::Live => "renderer",
+        preview::LaunchMode::Preview { .. } => "renderer-preview",
     };
     let _instance = match weasel_common::process::SingleInstance::acquire(component) {
         Ok(instance) => instance,
@@ -44,11 +43,10 @@ fn main() {
         }
     };
     diagnostics::initialize();
-    diagnostics::record(format_args!("starting (mode={preview:?})"));
-    let result = if preview != theme_api::UiMode::Live {
-        preview::run(preview)
-    } else {
-        rpc::run()
+    diagnostics::record(format_args!("starting (mode={launch:?})"));
+    let result = match launch {
+        preview::LaunchMode::Live => rpc::run(),
+        preview::LaunchMode::Preview { config_path } => preview::run(config_path),
     };
     if let Err(error) = result {
         diagnostics::record(format_args!("{error}"));

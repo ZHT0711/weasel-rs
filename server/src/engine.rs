@@ -142,6 +142,8 @@ pub(crate) enum Work {
 struct ClientSession {
     /// 是否由渲染器显示预编辑文本，而非写入宿主输入框。
     inline_preedit: bool,
+    /// 是否在未消费的 Escape、Ctrl+[ 或 Ctrl+C 按下时自动切换到英文模式。
+    vim_mode: bool,
     /// 所属客户端连接的身份。
     connection_id: u64,
     /// 响应和布局更新所使用的连接。
@@ -525,6 +527,10 @@ impl Engine {
                             .shared
                             .app_setting(executable, "inline_preedit")
                             .unwrap_or(true),
+                        vim_mode: self
+                            .shared
+                            .optional_app_setting(executable, "vim_mode")
+                            .unwrap_or(false),
                         connection_id,
                         connection: connection.clone(),
                         alive,
@@ -598,7 +604,20 @@ impl Engine {
                         if let Some(ascii) = self.shared.global_ascii.get() {
                             client.session.set_ascii_mode(ascii);
                         }
+                        let before_ascii = client.session.is_ascii_mode();
                         let mut response = client.session.process_key(&key_event);
+                        if client.vim_mode
+                            && crate::input::triggers_vim_ascii_switch(
+                                key_event.keycode,
+                                key_event.modifiers,
+                                (key_event.modifiers & librime::RELEASE_MASK) != 0,
+                                response.eaten,
+                            )
+                            && !client.session.is_ascii_mode()
+                        {
+                            client.session.set_ascii_mode(true);
+                            response.ascii_mode = Some(true);
+                        }
                         if self.shared.global_ascii.get().is_some()
                             && let Some(ascii) = response.ascii_mode
                         {
@@ -611,7 +630,7 @@ impl Engine {
                             && (!client.last_response.candidates.is_empty()
                                 || (client.last_response.external_preedit
                                     && client.last_response.composing));
-                        let previous_ascii = client.last_response.ascii_mode;
+                        let previous_ascii = client.last_response.ascii_mode.or(Some(before_ascii));
                         let anchor_reset = reset_anchor_for_new_composition(
                             &client.last_response,
                             &response,

@@ -14,6 +14,7 @@ mod listener;
 mod service;
 
 pub(crate) use hub::Hub;
+pub(crate) use ime::triggers_vim_ascii_switch;
 pub(crate) use listener::listen;
 pub(crate) use service::{Service, Shared};
 

@@ -95,6 +95,11 @@
               "description": "是否在该宿主编辑框内联显示预编辑文本；未指定时继承全局 inline_preedit，主题不支持外部预编辑时仍回退内联",
               "type": "boolean",
               "title": "内联预编辑"
+            },
+            "vim_mode": {
+              "description": "未处于组字状态时，按 Escape、Ctrl+[ 或 Ctrl+C 自动切换为英文模式并将按键透传给宿主程序",
+              "type": "boolean",
+              "title": "Vim 模式"
             }
           },
           "additionalProperties": false

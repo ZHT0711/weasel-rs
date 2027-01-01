@@ -14,7 +14,7 @@ use weasel_common::{
     comrt::{ComApartment, WinRtApartment},
     settings::parse_user_data_dir,
 };
-use windows_core::{Error, HSTRING, Result, WIN32_ERROR, w};
+use windows_core::{Error, HSTRING, Result, WIN32_ERROR};
 
 pub fn install(window: &SettingsWindow, default: PathBuf) {
     window.set_default_directory(default.to_string_lossy().as_ref().into());
@@ -57,7 +57,13 @@ pub fn install(window: &SettingsWindow, default: PathBuf) {
                 ui.set_status("无法获取设置窗口句柄。".into());
                 return;
             };
-            let result = pick(owner, initial.as_deref()).await;
+            let result = pick_folder(
+                owner,
+                "选择用户方案文件夹",
+                "使用此文件夹",
+                initial.as_deref(),
+            )
+            .await;
             ui.set_picking_directory(false);
             match result {
                 Ok(Some(path)) if !path.is_empty() => {
@@ -114,11 +120,17 @@ fn probe_directory(
     Some(rx)
 }
 
-async fn pick(owner: HWND, initial: Option<&Path>) -> Result<Option<String>> {
+/// 从设置窗口中打开文件夹选择对话框（优先 Windows App SDK，回退系统对话框）。
+pub async fn pick_folder(
+    owner: HWND,
+    title: &str,
+    commit_text: &str,
+    initial: Option<&Path>,
+) -> Result<Option<String>> {
     if let Ok(_sta) = WinRtApartment::initialize_sta()
         && let Some(runtime) = runtime::Runtime::attach()
         && let Some(id) = runtime.window_id(owner)
-        && let Ok(picker) = configure(id, initial)
+        && let Ok(picker) = configure(id, title, commit_text, initial)
     {
         // 只有尚未启动时才回退。显示后取消不会再弹出第二个窗口。
         match picker.PickSingleFolderAsync() {
@@ -135,15 +147,31 @@ async fn pick(owner: HWND, initial: Option<&Path>) -> Result<Option<String>> {
             Err(_) => {}
         }
     }
-    pick_shell(owner, initial)
+    pick_shell(owner, title, commit_text, initial)
 }
 
-fn configure(id: WindowId, initial: Option<&Path>) -> Result<FolderPicker> {
+pub fn window_hwnd(ui: &SettingsWindow) -> Option<HWND> {
+    ui.window()
+        .with_winit_window(|window| {
+            let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+                return None;
+            };
+            Some(HWND(handle.hwnd.get() as *mut _))
+        })
+        .flatten()
+}
+
+fn configure(
+    id: WindowId,
+    title: &str,
+    commit_text: &str,
+    initial: Option<&Path>,
+) -> Result<FolderPicker> {
     let picker = FolderPicker::CreateInstance(id)?;
     // 系统单独保留方案选择器的视图和上次位置。有效的草稿路径始终优先。
     let _ = picker.SetSettingsIdentifier(&"WeaselRS.UserDataDir".into());
-    picker.SetTitle(&"选择用户方案文件夹".into())?;
-    picker.SetCommitButtonText(&"使用此文件夹".into())?;
+    picker.SetTitle(&HSTRING::from(title))?;
+    picker.SetCommitButtonText(&HSTRING::from(commit_text))?;
     if let Some(path) = initial {
         picker.SetSuggestedFolder(&HSTRING::from(path.as_os_str()))?;
     }
@@ -154,7 +182,12 @@ fn cancelled() -> windows_core::HRESULT {
     WIN32_ERROR(ERROR_CANCELLED as u32).to_hresult()
 }
 
-fn pick_shell(owner: HWND, initial: Option<&Path>) -> Result<Option<String>> {
+fn pick_shell(
+    owner: HWND,
+    title: &str,
+    commit_text: &str,
+    initial: Option<&Path>,
+) -> Result<Option<String>> {
     let _sta = ComApartment::initialize_sta()?;
     unsafe {
         let dialog: IFileDialog =
@@ -171,8 +204,14 @@ fn pick_shell(owner: HWND, initial: Option<&Path>) -> Result<Option<String>> {
                     | FOS_NOCHANGEDIR,
             )
             .ok()?;
-        dialog.SetTitle(w!("选择用户方案文件夹")).ok()?;
-        dialog.SetOkButtonLabel(w!("使用此文件夹")).ok()?;
+        let title_h = HSTRING::from(title);
+        let commit_h = HSTRING::from(commit_text);
+        dialog
+            .SetTitle(windows_core::PCWSTR(title_h.as_ptr()))
+            .ok()?;
+        dialog
+            .SetOkButtonLabel(windows_core::PCWSTR(commit_h.as_ptr()))
+            .ok()?;
         if let Some(path) = initial
             && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                 &HSTRING::from(path.as_os_str()),

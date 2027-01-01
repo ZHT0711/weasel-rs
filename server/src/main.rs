@@ -214,7 +214,7 @@ fn normalize_server_settings(root: &mut serde_json::Value) -> Vec<String> {
         let default_options = default_apps
             .get(&name)
             .and_then(serde_json::Value::as_object);
-        for option in ["ascii_mode", "inline_preedit"] {
+        for option in ["ascii_mode", "inline_preedit", "vim_mode"] {
             if options.get(option).is_some_and(|value| !value.is_boolean()) {
                 if let Some(default) = default_options.and_then(|values| values.get(option)) {
                     options.insert(option.into(), default.clone());
@@ -779,5 +779,18 @@ mod control_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn normalize_server_settings_accepts_boolean_vim_mode_and_strips_invalid() {
+        let mut root: serde_json::Value =
+            serde_json::from_str(include_str!("../../weasel.json")).unwrap();
+        root["app_options"]["gvim.exe"] = serde_json::json!({ "vim_mode": true });
+        root["app_options"]["bad.exe"] = serde_json::json!({ "vim_mode": "yes" });
+        let warnings = normalize_server_settings(&mut root);
+        assert_eq!(root["app_options"]["gvim.exe"]["vim_mode"], true);
+        assert!(root["app_options"]["bad.exe"].get("vim_mode").is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("app_options.bad.exe.vim_mode"));
     }
 }
