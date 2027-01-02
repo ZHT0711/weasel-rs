@@ -36,7 +36,7 @@ if (-not $toolchainMatch.Success) {
 }
 $toolchain = $toolchainMatch.Groups[1].Value
 
-rustup toolchain install $toolchain --profile minimal
+rustup toolchain install $toolchain --profile minimal --component rustfmt
 if ($LASTEXITCODE -ne 0) { throw "Failed to install Rust $toolchain." }
 rustup default $toolchain
 if ($LASTEXITCODE -ne 0) { throw "Failed to select Rust $toolchain." }

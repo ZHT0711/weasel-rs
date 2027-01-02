@@ -83,17 +83,9 @@ try {
     # environment; otherwise LIB/INCLUDE would point at ARM64 libraries.
     Remove-Item Env:\WEASEL_TIP_ENTRY_DLL -ErrorAction SilentlyContinue
     Write-Host 'Building x86 TIP.'
-    $tipOutput = & $cargoCommand build --release --locked -p weasel-tip `
-        --target i686-pc-windows-msvc --target-dir $targetDirectory 2>&1
-    $tipExit = $LASTEXITCODE
-    $tipOutput | ForEach-Object { Write-Host $_ }
-    if ($tipExit -ne 0) {
-        if ($env:GITHUB_ACTIONS -eq 'true') {
-            $tail = ($tipOutput | Select-Object -Last 20 | ForEach-Object { "$_" }) -join ' | '
-            Write-Host "::error::x86 TIP tail: $tail"
-        }
-        throw 'x86 TIP build failed.'
-    }
+    & $cargoCommand build --release --locked -p weasel-tip `
+        --target i686-pc-windows-msvc --target-dir $targetDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'x86 TIP build failed.' }
 
     if ($Architecture -eq 'arm64') {
         Import-MsvcArm64Environment
@@ -234,9 +226,6 @@ try {
     Write-Host "  server:          $(Join-Path $targetDirectory "$serverTarget\release\weasel-server.exe")"
     Write-Host "  x86 TIP:        $(Join-Path $targetDirectory 'i686-pc-windows-msvc\release\weasel_tip.dll')"
 } catch {
-    if ($env:GITHUB_ACTIONS -eq 'true') {
-        Write-Host "::error::$($_.Exception.Message)"
-    }
     Write-Error -ErrorRecord $_ -ErrorAction Continue
     exit 1
 } finally {
