@@ -83,9 +83,17 @@ try {
     # environment; otherwise LIB/INCLUDE would point at ARM64 libraries.
     Remove-Item Env:\WEASEL_TIP_ENTRY_DLL -ErrorAction SilentlyContinue
     Write-Host 'Building x86 TIP.'
-    & $cargoCommand build --release --locked -p weasel-tip `
-        --target i686-pc-windows-msvc --target-dir $targetDirectory
-    if ($LASTEXITCODE -ne 0) { throw 'x86 TIP build failed.' }
+    $tipOutput = & $cargoCommand build --release --locked -p weasel-tip `
+        --target i686-pc-windows-msvc --target-dir $targetDirectory 2>&1
+    $tipExit = $LASTEXITCODE
+    $tipOutput | ForEach-Object { Write-Host $_ }
+    if ($tipExit -ne 0) {
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            $tail = ($tipOutput | Select-Object -Last 20 | ForEach-Object { "$_" }) -join ' | '
+            Write-Host "::error::x86 TIP tail: $tail"
+        }
+        throw 'x86 TIP build failed.'
+    }
 
     if ($Architecture -eq 'arm64') {
         Import-MsvcArm64Environment
