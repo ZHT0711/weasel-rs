@@ -167,6 +167,18 @@ impl Document {
 }
 
 #[cfg(test)]
+pub(crate) fn temp_doc() -> (tempfile::TempDir, Document) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths {
+        executable_directory: dir.path().to_path_buf(),
+        user_data: dir.path().join("user"),
+        logs: dir.path().join("logs"),
+    };
+    let doc = Document::load(&paths).unwrap();
+    (dir, doc)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     impl Document {

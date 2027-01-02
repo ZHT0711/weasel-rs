@@ -102,14 +102,16 @@ pub fn load(paths: &RuntimePaths, document: &Document) -> Result<Catalog, String
         )?,
     });
     let mut budget = 64 * 1024 * 1024;
-    for (id, defaults, rich) in [
+    for (id, label, defaults, rich) in [
         (
             "abc",
+            "智能 ABC",
             include_bytes!("../../themes/abc/src/config.json").as_slice(),
             include_bytes!("../../themes/abc/src/config.richschema.json").as_slice(),
         ),
         (
             "eleven",
+            "Windows 11",
             include_bytes!("../../themes/eleven/src/config.json").as_slice(),
             include_bytes!("../../themes/eleven/src/config.richschema.json").as_slice(),
         ),
@@ -125,7 +127,7 @@ pub fn load(paths: &RuntimePaths, document: &Document) -> Result<Catalog, String
             embedded(defaults, rich)?
         };
         catalog.sections.push(Section {
-            title: format!("主题设置 - {id}"),
+            title: format!("主题设置 - {label}"),
             mount: vec!["themeSettings".into(), id.into()],
             metadata,
         });

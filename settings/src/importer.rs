@@ -780,18 +780,7 @@ fn strip_comment(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weasel_common::process::RuntimePaths;
-
-    fn temp_doc() -> (tempfile::TempDir, Document) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths {
-            executable_directory: dir.path().to_path_buf(),
-            user_data: dir.path().join("user"),
-            logs: dir.path().join("logs"),
-        };
-        let doc = Document::load(&paths).unwrap();
-        (dir, doc)
-    }
+    use crate::config::temp_doc;
 
     #[test]
     fn imports_base_and_custom_slash_patch_with_clamping_and_skipped_report() {

@@ -51,14 +51,14 @@
         "title": "模式提示时长"
       },
       "allow_rime_in_secure_fields": {
-        "description": "关闭时，密码字段默认绕过 Rime，仍可通过语言栏手动切换到中文；重新进入字段时恢复默认直通。开启后，密码字段默认沿用当前输入模式。宿主明确禁用输入法的区域不受此选项影响。",
+        "description": "开启后，在密码框等安全输入区域默认沿用当前输入模式；关闭时默认直通英文，但仍可通过语言栏手动切换到中文。应用明确禁用输入法的区域不受此选项影响。",
         "type": "boolean",
         "title": "允许 Rime 处理安全输入区域"
       },
       "show_tray_icon": {
-        "description": "在系统托盘区显示小狼毫图标。隐藏后仍可右键输入法状态指示器打开同一菜单。",
+        "description": "在任务栏右下角系统托盘区显示小狼毫RS 图标，便于随时打开设置、重新部署或查看日志。关闭后仍可右键点击输入法语言栏图标打开同一菜单。",
         "type": "boolean",
-        "title": "显示托盘图标"
+        "title": "显示系统托盘图标"
       },
       "user_data_dir": {
         "type": "string",
@@ -67,12 +67,12 @@
         "pattern": "^(?:[A-Za-z]:[\\\\/][^:*?\"<>|\\x00-\\x1f]*)?$"
       },
       "inline_preedit": {
-        "description": "是否在宿主编辑框内联显示预编辑文本",
+        "description": "是否在输入框光标处直接显示正在拼写的编码或候选文本；关闭后将改由候选窗外部显示（需主题支持）。",
         "type": "boolean",
         "title": "内联预编辑"
       },
       "preedit_type": {
-        "description": "预编辑显示内容：composition 为编码，preview 为当前有效候选文本；外部显示时需要主题支持",
+        "description": "预编辑区域显示的内容：可选择显示原始输入编码，或直接预览当前选中的候选文本；外部显示时需主题支持。",
         "type": "string",
         "enum": [
           "composition",
@@ -81,7 +81,7 @@
         "title": "预编辑内容"
       },
       "app_options": {
-        "description": "按宿主程序文件名配置新输入会话的默认选项",
+        "description": "按应用程序文件名（如 cmd.exe、Code.exe）单独配置新输入会话的默认选项。",
         "type": "object",
         "additionalProperties": {
           "type": "object",
@@ -175,7 +175,14 @@
   "ui": {
     "fields": {
       "/theme": {
-        "order": 0
+        "order": 0,
+        "choices": [
+          "Windows 11（现代）",
+          "Windows 10（经典）",
+          "智能 ABC（复古）",
+          "无候选窗（隐藏）",
+          "自定义 WASM 主题"
+        ]
       },
       "/ascii_mode": {
         "order": 10
@@ -201,10 +208,14 @@
         "order": 30
       },
       "/preedit_type": {
-        "order": 40
+        "order": 40,
+        "choices": [
+          "输入编码",
+          "首选候选预览"
+        ]
       },
       "/show_tray_icon": {
-        "order": 45
+        "order": 8
       },
       "/user_data_dir": {
         "order": 5,

@@ -1,6 +1,7 @@
 //! Windows 可执行组件共用的进程路径与生命周期原语。
 
 use std::{
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
@@ -12,15 +13,12 @@ use crate::bindings::{
 use crate::windows_security::{LocalSecurityDescriptor, RuntimeIdentity};
 use windows_strings::{HSTRING, PCWSTR, w};
 
-/// 使用 Windows Shell 的默认关联程序打开绝对文件或目录路径。
-pub fn open_path(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Shell target must be an absolute path",
-        ));
-    }
-    let target = HSTRING::from(path.as_os_str());
+/// `ShellExecuteW` 返回值不大于此阈值时表示执行失败。
+pub const SHELL_EXECUTE_ERROR_THRESHOLD: isize = 32;
+
+/// 使用 Windows Shell 的 `"open"` 动词打开目标路径或 URL，失败时返回 `ShellExecuteW` 错误码。
+pub fn shell_open(target: &OsStr) -> Result<(), isize> {
+    let target = HSTRING::from(target);
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -32,12 +30,22 @@ pub fn open_path(path: &Path) -> io::Result<()> {
         )
     };
     let code = result.0 as isize;
-    if code <= 32 {
-        return Err(io::Error::other(format!(
-            "ShellExecuteW failed with shell error {code}"
-        )));
+    if code <= SHELL_EXECUTE_ERROR_THRESHOLD {
+        return Err(code);
     }
     Ok(())
+}
+
+/// 使用 Windows Shell 的默认关联程序打开绝对文件或目录路径。
+pub fn open_path(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Shell target must be an absolute path",
+        ));
+    }
+    shell_open(path.as_os_str())
+        .map_err(|code| io::Error::other(format!("ShellExecuteW failed with shell error {code}")))
 }
 
 /// 返回当前进程映像所在目录。

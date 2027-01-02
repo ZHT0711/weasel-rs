@@ -151,6 +151,7 @@ pub fn generate() {
             "Windows.Win32.WM_NCCREATE", "Windows.Win32.WM_NCDESTROY", "Windows.Win32.WM_PAINT",
             "Windows.Win32.WM_ERASEBKGND", "Windows.Win32.WM_SIZE", "Windows.Win32.WM_DPICHANGED",
             "Windows.Win32.WM_LBUTTONDOWN", "Windows.Win32.WM_LBUTTONUP", "Windows.Win32.WM_MOUSEMOVE",
+            "Windows.Win32.WM_MOUSEWHEEL",
             "Windows.Win32.WM_MOUSELEAVE", "Windows.Win32.WM_CAPTURECHANGED", "Windows.Win32.WM_CANCELMODE",
             "Windows.Win32.WM_MOUSEACTIVATE", "Windows.Win32.MA_NOACTIVATE", "Windows.Win32.WM_TIMER",
             "Windows.Win32.WM_CLOSE", "Windows.Win32.PostQuitMessage",

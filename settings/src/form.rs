@@ -471,4 +471,98 @@ mod tests {
             assert_eq!(colors, vec![(expected_system, true); expected_count]);
         }
     }
+
+    #[test]
+    fn built_in_schemas_localize_enum_choices_and_keep_raw_values() {
+        let general = Metadata::from_parts(
+            serde_json::from_str(include_str!("../../weasel.json")).unwrap(),
+            serde_json::from_str(include_str!("../../weasel.richschema.json")).unwrap(),
+        )
+        .unwrap();
+        let mut general_fields = Vec::new();
+        collect(
+            &general.richschema["schema"],
+            &general,
+            &general.richschema["ui"],
+            &[],
+            &[],
+            &general.defaults,
+            &json!({}),
+            &mut general_fields,
+            0,
+        )
+        .unwrap();
+
+        let theme = general_fields
+            .iter()
+            .find(|entry| entry.key == "theme")
+            .unwrap();
+        match &theme.field {
+            Field::Choice(options) => {
+                let values: Vec<_> = options.iter().map(|c| c.value.as_str().unwrap()).collect();
+                assert_eq!(values, vec!["eleven", "ten", "abc", "void", "wasm"]);
+                for option in options {
+                    assert_ne!(option.label, option.value.as_str().unwrap());
+                }
+            }
+            _ => panic!("theme should be a choice field"),
+        }
+
+        let preedit_type = general_fields
+            .iter()
+            .find(|entry| entry.key == "preedit_type")
+            .unwrap();
+        match &preedit_type.field {
+            Field::Choice(options) => {
+                let values: Vec<_> = options.iter().map(|c| c.value.as_str().unwrap()).collect();
+                assert_eq!(values, vec!["composition", "preview"]);
+                for option in options {
+                    assert_ne!(option.label, option.value.as_str().unwrap());
+                }
+            }
+            _ => panic!("preedit_type should be a choice field"),
+        }
+
+        let tray_index = general_fields
+            .iter()
+            .position(|entry| entry.key == "show_tray_icon")
+            .unwrap();
+        assert!(tray_index <= 3);
+
+        let eleven = Metadata::from_parts(
+            serde_json::from_str(include_str!("../../themes/eleven/src/config.json")).unwrap(),
+            serde_json::from_str(include_str!(
+                "../../themes/eleven/src/config.richschema.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut eleven_fields = Vec::new();
+        collect(
+            &eleven.richschema["schema"],
+            &eleven,
+            &eleven.richschema["ui"],
+            &["themeSettings".into(), "eleven".into()],
+            &[],
+            &eleven.defaults,
+            &json!({}),
+            &mut eleven_fields,
+            0,
+        )
+        .unwrap();
+        let font_size = eleven_fields
+            .iter()
+            .find(|entry| entry.key == "fontSize")
+            .unwrap();
+        match &font_size.field {
+            Field::NumberChoice { presets, .. } => {
+                let values: Vec<_> = presets.iter().map(|c| c.value.as_str().unwrap()).collect();
+                assert_eq!(values, vec!["small", "medium", "large", "extraLarge"]);
+                for option in presets {
+                    assert_ne!(option.label, option.value.as_str().unwrap());
+                }
+            }
+            _ => panic!("fontSize should be a number choice field"),
+        }
+    }
 }

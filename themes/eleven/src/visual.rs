@@ -6,6 +6,7 @@
 use crate::theme_api::{CandidateView, EventSink, UiAction};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
+use weasel_theme_support::wheel::WheelAccumulator;
 use windows_core::HSTRING;
 use windows_version::OsVersion;
 
@@ -201,6 +202,8 @@ struct InteractionState {
     quick_actions: [ActionSlotState; QUICK_ACTION_COUNT],
     /// 候选行池中每个槽位的可见性、启用态、选中态与指针态。
     rows: Vec<RowSlotState>,
+    /// 滚轮增量累加器，用于在隐藏前折叠高精度滚轮事件。
+    wheel: WheelAccumulator,
 }
 
 /// 单个持久化快捷操作按钮的 XAML 句柄及其缓存状态。
@@ -443,6 +446,7 @@ impl CandidateTheme {
         for slot in &mut interaction.rows {
             slot.pointer = PointerVisualState::Rest;
         }
+        interaction.wheel.reset();
         self.showing_mode_indicator.set(None);
     }
 
@@ -641,6 +645,56 @@ impl CandidateTheme {
             buttons: [previous, next, emoji],
             divider,
         });
+        Ok(())
+    }
+
+    /// 在候选面板容器上注册持久化滚轮翻页回调，不抢占焦点或中断组字。
+    pub fn init_wheel_paging(
+        &self,
+        candidate_panel: &Grid,
+        revokers: &mut Vec<windows_core::EventRevoker>,
+    ) -> windows_core::Result<()> {
+        let wheel_state = Arc::clone(&self.interaction);
+        revokers.push(candidate_panel.PointerWheelChanged(move |_, args| {
+            let Some(args) = args.as_ref() else {
+                return;
+            };
+            let Ok(point) = args.GetCurrentPoint(None) else {
+                return;
+            };
+            let Ok(props) = point.Properties() else {
+                return;
+            };
+            if props.IsHorizontalMouseWheel().unwrap_or(false) {
+                return;
+            }
+            let Ok(delta) = props.MouseWheelDelta() else {
+                return;
+            };
+            let pending = {
+                let mut state = wheel_state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((action, steps)) = state.wheel.push(delta) else {
+                    let _ = args.SetHandled(true);
+                    return;
+                };
+                let slot = match action {
+                    UiAction::NavigatePrevious => QUICK_ACTION_PREVIOUS,
+                    UiAction::NavigateNext => QUICK_ACTION_NEXT,
+                    _ => return,
+                };
+                if state.quick_actions[slot].enabled {
+                    state.events.clone().map(|events| (events, action, steps))
+                } else {
+                    None
+                }
+            };
+            let _ = args.SetHandled(true);
+            if let Some((events, action, steps)) = pending {
+                for _ in 0..steps {
+                    events.send(action);
+                }
+            }
+        })?);
         Ok(())
     }
 

@@ -180,6 +180,8 @@ pub struct Window {
     preview: bool,
     /// 最近同步到运行时的系统深浅色状态。
     dark: Cell<bool>,
+    /// 滚轮增量累加器，用于折叠高精度滚轮事件。
+    wheel: Cell<weasel_theme_support::wheel::WheelAccumulator>,
     /// 当前排定的动画帧截止时间；None 表示无待处理帧。
     wake_deadline: Cell<Option<f64>>,
     /// 窗口是否已显示，用于首次显示前刷新画布。
@@ -453,6 +455,7 @@ impl Window {
             placement: Cell::new(Default::default()),
             preview,
             dark: Cell::new(appearance::is_dark()),
+            wheel: Cell::new(weasel_theme_support::wheel::WheelAccumulator::default()),
             wake_deadline: Cell::new(None),
             shown: Cell::new(false),
             auxiliary: RefCell::new(BTreeMap::new()),
@@ -1056,6 +1059,8 @@ impl Window {
         }
         let had_content = self.app.borrow_mut().content.take().is_some();
         self.drag.set(None);
+        self.wheel
+            .set(weasel_theme_support::wheel::WheelAccumulator::default());
         self.cancel();
         let mut app = self.app.borrow_mut();
         if had_content {
@@ -1123,6 +1128,35 @@ impl Window {
             self.invalidate();
         }
         self.health()
+    }
+
+    /// 处理垂直滚轮消息并按最近快照的翻页可用态派发翻页动作。
+    fn handle_wheel(&self, wp: WPARAM) {
+        let mut wheel = self.wheel.get();
+        let paging = wheel.push(weasel_theme_support::wheel::wparam_wheel_delta(wp.0));
+        self.wheel.set(wheel);
+        let Some((action, steps)) = paging else {
+            return;
+        };
+        let pending = {
+            let app = self.app.borrow();
+            app.content.as_ref().and_then(|content| {
+                if content.last.mode_indicator.is_some() || content.last.items.is_empty() {
+                    return None;
+                }
+                let allowed = match action {
+                    UiAction::NavigatePrevious => content.last.can_page_previous,
+                    UiAction::NavigateNext => content.last.can_page_next,
+                    _ => false,
+                };
+                allowed.then(|| content.events.clone())
+            })
+        };
+        if let Some(events) = pending {
+            for _ in 0..steps {
+                events.send(action);
+            }
+        }
     }
 
     /// 将屏幕客户区鼠标坐标换算为内容空间 DIP，并将输入事件送入 WASM 运行时。
@@ -1539,6 +1573,10 @@ unsafe fn aux_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     win32::track_mouse_leave(hwnd);
                     return LRESULT(0);
                 }
+                WM_MOUSEWHEEL => {
+                    surface.owner().handle_wheel(wp);
+                    return LRESULT(0);
+                }
                 WM_MOUSELEAVE if surface.drag.get().is_some() => return LRESULT(0),
                 WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
                     surface.drag.set(None);
@@ -1707,6 +1745,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         window.fail(e);
                     }
                     win32::track_mouse_leave(hwnd);
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    window.handle_wheel(wp);
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE if window.drag.get().is_some() => {

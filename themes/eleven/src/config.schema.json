@@ -10,7 +10,7 @@
       "default": "Microsoft YaHei UI"
     },
     "fontSize": {
-      "description": "DIP: small=14, medium=18, large=22, extraLarge=28",
+      "description": "候选文字大小预设（小 14、中 18、大 22、特大 28，单位 DIP），或选择自定义数值。",
       "oneOf": [
         {
           "enum": [
@@ -51,7 +51,7 @@
       "pattern": "^(system|#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8}))$"
     },
     "color": {
-      "description": "system 或 RGB/ARGB 十六进制颜色",
+      "description": "跟随系统配色，或填写十六进制颜色值（如 #0078D4）",
       "oneOf": [
         {
           "$ref": "#/$defs/value"
