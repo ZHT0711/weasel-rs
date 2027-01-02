@@ -226,6 +226,9 @@ try {
     Write-Host "  server:          $(Join-Path $targetDirectory "$serverTarget\release\weasel-server.exe")"
     Write-Host "  x86 TIP:        $(Join-Path $targetDirectory 'i686-pc-windows-msvc\release\weasel_tip.dll')"
 } catch {
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        Write-Host "::error::$($_.Exception.Message)"
+    }
     Write-Error -ErrorRecord $_ -ErrorAction Continue
     exit 1
 } finally {

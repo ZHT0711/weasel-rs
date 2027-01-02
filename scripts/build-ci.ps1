@@ -44,6 +44,11 @@ try {
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$version"
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "architecture=$Architecture"
     }
+} catch {
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        Write-Host "::error::$($_.Exception.Message)"
+    }
+    throw
 } finally {
     Pop-Location
 }
