@@ -368,10 +368,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let effective = state.document.effective();
-            match preview_session.borrow_mut().launch(&effective) {
-                Ok(message) => ui.set_status(message.into()),
-                Err(error) => ui.set_status(error.into()),
-            }
+            ui.set_status("正在准备外观预览…".into());
+            preview_session.borrow_mut().launch(effective, weak.clone());
         });
     }
     {

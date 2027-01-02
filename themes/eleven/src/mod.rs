@@ -347,6 +347,9 @@ unsafe fn create_initialized(
     theme
         .init_quick_actions(&quick_actions, &mut revokers)
         .map_err(|error| format!("quick action initialization failed: {error}"))?;
+    theme
+        .init_wheel_paging(&content, &mut revokers)
+        .map_err(|error| format!("wheel paging initialization failed: {error}"))?;
     apply_dwm_theme_handles(window, xaml_window);
 
     Ok(Box::new(UiState {

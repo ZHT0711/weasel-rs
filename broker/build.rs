@@ -43,7 +43,6 @@ fn main() {
             "Windows.Win32.WAIT_TIMEOUT",
             "Windows.Win32.WAIT_FAILED",
             "Windows.Win32.INFINITE",
-            "Windows.Win32.ShellExecuteW",
             "Windows.Win32.ShellExecuteExW",
             "Windows.Win32.SEE_MASK_NOCLOSEPROCESS",
             "Windows.Win32.SEE_MASK_NOASYNC",

@@ -399,6 +399,19 @@ impl D2dWindowHandler for App {
         let hit = self.hit(x, y);
         self.gesture.motion(hit)
     }
+
+    fn wheel(&mut self, action: UiAction) -> Option<(EventSink, UiAction)> {
+        let content = self.content.as_ref()?;
+        if content.snapshot.mode_indicator.is_some() {
+            return None;
+        }
+        let allowed = match action {
+            UiAction::NavigatePrevious => content.snapshot.can_page_previous,
+            UiAction::NavigateNext => content.snapshot.can_page_next,
+            _ => false,
+        };
+        allowed.then(|| (content.events.clone(), action))
+    }
 }
 
 impl ThemeBackend for Ten {

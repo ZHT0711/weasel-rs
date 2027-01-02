@@ -11,6 +11,7 @@ pub mod d2d_bindings;
 pub mod d2d_window;
 pub mod effect;
 pub mod presentation;
+pub mod wheel;
 pub mod win32;
 pub mod diagnostics {
     pub fn record(message: std::fmt::Arguments<'_>) {

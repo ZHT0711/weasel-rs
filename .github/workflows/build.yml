@@ -50,13 +50,13 @@ jobs:
 
       - name: Check formatting
         run: |
-          rustup component add --toolchain stable rustfmt
+          rustup component add rustfmt
           if ($LASTEXITCODE -ne 0) { throw 'Failed to install rustfmt.' }
           cargo fmt --all --check
 
       - name: Lint with clippy
         run: |
-          rustup component add --toolchain stable clippy
+          rustup component add clippy
           if ($LASTEXITCODE -ne 0) { throw 'Failed to install clippy.' }
           cargo clippy --workspace --all-targets --locked -- -D warnings
 

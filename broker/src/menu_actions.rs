@@ -1,19 +1,15 @@
 //! 执行打开设置、帮助和目录等 Shell 菜单操作。
 //!
 //! 这些动作在独立线程中处理，避免阻塞托盘消息循环；调用边界也确保它们不在文本输入处理器（TIP）中运行。
-use crate::bindings::*;
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 use weasel_common::comrt::ComApartment;
 use weasel_common::{
     command_menu::*,
-    process::RuntimePaths,
+    process::{RuntimePaths, shell_open},
     task_dialog::{TaskDialog, TaskDialogIcon},
     user_error::UserError,
 };
-use windows_strings::{HSTRING, PCWSTR, w};
 
-/// `ShellExecuteW` 返回值不大于此阈值时表示执行失败。
-const SHELL_EXECUTE_ERROR_THRESHOLD: isize = 32;
 /// `ERROR_FILE_NOT_FOUND` / `SE_ERR_FNF`：找不到指定的文件或程序。
 const SE_ERR_FNF: isize = 2;
 /// `ERROR_PATH_NOT_FOUND` / `SE_ERR_PNF`：找不到指定的目录路径。
@@ -76,7 +72,7 @@ fn shell_execute_error(code: isize) -> UserError {
 ///
 /// 设置程序缺失时打开配置目录。只有用户文件夹命令需要使用已生效的 Rime 路径。
 /// 路径发现、目录创建或不支持的命令以错误返回，调用方负责向用户展示。
-fn target(command: u32, user_dir: Option<PathBuf>) -> Result<HSTRING, UserError> {
+fn target(command: u32, user_dir: Option<PathBuf>) -> Result<OsString, UserError> {
     match command {
         SETTINGS => {
             let paths = RuntimePaths::discover().map_err(|error| {
@@ -88,10 +84,10 @@ fn target(command: u32, user_dir: Option<PathBuf>) -> Result<HSTRING, UserError>
             if !executable.is_file() {
                 return target(USER_DIRECTORY, None);
             }
-            Ok(HSTRING::from(executable.as_os_str()))
+            Ok(executable.into_os_string())
         }
-        HELP => Ok(HSTRING::from("https://rime.im/docs/")),
-        FORUM => Ok(HSTRING::from("https://rime.im/discuss/")),
+        HELP => Ok(OsString::from("https://rime.im/docs/")),
+        FORUM => Ok(OsString::from("https://rime.im/discuss/")),
         USER_DIRECTORY | PROGRAM_DIRECTORY | LOG_DIRECTORY => {
             let paths = RuntimePaths::discover().map_err(|error| {
                 UserError::new("无法确定程序或数据目录。")
@@ -110,7 +106,7 @@ fn target(command: u32, user_dir: Option<PathBuf>) -> Result<HSTRING, UserError>
                         .with_detail(format!("{}: {error}", path.display()))
                 })?;
             }
-            Ok(HSTRING::from(path.as_os_str()))
+            Ok(path.into_os_string())
         }
         _ => Err(UserError::new("不支持的菜单命令。")
             .with_detail(format!("Unsupported command id: {command}"))),
@@ -131,20 +127,7 @@ pub fn open(command: u32, user_dir: Option<PathBuf>) {
                         .with_hint("请稍后重试。")
                         .with_detail(error.to_string())
                 })?;
-                let result = unsafe {
-                    ShellExecuteW(
-                        None,
-                        w!("open"),
-                        PCWSTR(target.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    )
-                };
-                let code = result.0 as isize;
-                if code <= SHELL_EXECUTE_ERROR_THRESHOLD {
-                    return Err(shell_execute_error(code));
-                }
+                shell_open(&target).map_err(shell_execute_error)?;
                 Ok(())
             })();
             if let Err(error) = result {

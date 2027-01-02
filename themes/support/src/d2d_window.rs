@@ -7,6 +7,7 @@
 use crate::d2d::{self, Recovery};
 use crate::d2d_bindings::*;
 use crate::theme_api::{EventSink, UiAction};
+use crate::wheel::{WheelAccumulator, wparam_wheel_delta};
 use crate::win32::{self, PaintGuard, PopupWindowConfig};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -100,6 +101,11 @@ pub trait D2dWindowHandler {
 
     /// 处理 DIP 坐标 `(x, y)` 处的鼠标移动；返回悬停状态是否发生变化。
     fn motion(&mut self, x: f32, y: f32) -> bool;
+
+    /// 处理滚轮翻页动作；允许翻页时返回需发出的事件接收端与 UI 操作。
+    fn wheel(&mut self, _action: UiAction) -> Option<(EventSink, UiAction)> {
+        None
+    }
 }
 
 /// 窗口过程回调可访问的稳定 Direct2D 窗口宿主分配。
@@ -119,6 +125,8 @@ pub struct D2dWindow<H: D2dWindowHandler> {
     recovery: RefCell<Recovery>,
     /// 防止定位期间由同步 DPI 消息引发递归定位。
     positioning: Cell<bool>,
+    /// 滚轮增量累加器，用于平滑折叠高精度滚轮事件。
+    wheel: Cell<WheelAccumulator>,
     /// 窗口创建与消息行为配置。
     config: D2dWindowConfig,
 }
@@ -133,6 +141,7 @@ impl<H: D2dWindowHandler> D2dWindow<H> {
             error: RefCell::new(None),
             recovery: RefCell::new(Recovery::default()),
             positioning: Cell::new(false),
+            wheel: Cell::new(WheelAccumulator::default()),
             config,
         });
         let (hwnd, dpi) = unsafe {
@@ -258,6 +267,7 @@ impl<H: D2dWindowHandler> D2dWindow<H> {
     /// 清除内容、停止恢复定时器并隐藏 HWND。
     pub fn hide(&self) {
         self.cancel();
+        self.wheel.set(WheelAccumulator::default());
         self.handler.borrow_mut().clear_content();
         self.recovery.borrow_mut().waiting = false;
         unsafe {
@@ -402,6 +412,22 @@ unsafe fn dispatch<H: D2dWindowHandler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     win32::track_mouse_leave(hwnd);
                     if changed {
                         window.invalidate();
+                    }
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    let mut wheel = window.wheel.get();
+                    let paging = wheel.push(wparam_wheel_delta(wp.0));
+                    window.wheel.set(wheel);
+                    if let Some((action, steps)) = paging {
+                        for _ in 0..steps {
+                            let event = window.handler.borrow_mut().wheel(action);
+                            if let Some((sender, event)) = event {
+                                sender.send(event);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                     return LRESULT(0);
                 }
